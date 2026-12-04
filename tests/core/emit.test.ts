@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest"
 
-import { actor, IllegalTransition, machine, type After } from "../../src/index.ts"
+import { actor, IllegalTransition, machine, type Emit } from "../../src/index.ts"
 import { verify } from "../../src/verify.ts"
 import { shop, type Cart } from "../shop.ts"
 
@@ -41,8 +41,8 @@ test("a refused step leaves the running effect running", () => {
       closed: {
         to: [],
         on: {
-          open: (state, _, after) => {
-            after(() => {})
+          open: (state, _, emit) => {
+            emit(() => {})
             return state
           },
         },
@@ -112,8 +112,8 @@ test("a step that leaves the graph drops its outputs", () => {
         to: [],
         // The cast stands in for JavaScript callers and `any` data.
         on: {
-          push: ((_: unknown, __: unknown, after: After) => {
-            after(() => lines.push("toast: Closed"))
+          push: ((_: unknown, __: unknown, emit: Emit) => {
+            emit(() => lines.push("toast: Closed"))
             return { _tag: "closed" }
           }) as never,
         },
@@ -141,16 +141,16 @@ test("restoring, subscribing, `verify` and `can` run no outputs", () => {
   expect(lines).toEqual([])
 })
 
-test("calling `after` once its handler has returned throws", () => {
-  let late: After | undefined
+test("calling `emit` once its handler has returned throws", () => {
+  let late: Emit | undefined
   const counter = machine<{ _tag: "count"; n: number }, { _tag: "add" }>()({
     initial: { _tag: "count", n: 0 },
     states: {
       count: {
         to: [],
         on: {
-          add: (state, _, after) => {
-            late = after
+          add: (state, _, emit) => {
+            late = emit
             return { ...state, n: state.n + 1 }
           },
         },
@@ -160,7 +160,7 @@ test("calling `after` once its handler has returned throws", () => {
 
   counter.transition(counter.initial, { _tag: "add" })
 
-  expect(() => late?.(() => {})).toThrow("`after` was called once its handler returned")
+  expect(() => late?.(() => {})).toThrow("`emit` was called once its handler returned")
 })
 
 test("a throwing output stops the outputs left and leaves `send` once `enter` has started", () => {
@@ -189,8 +189,8 @@ test("an output that throws during an effect's send is reported, not turned into
       uploading: {
         to: ["done", "failed"],
         on: {
-          finish: (_, __, after) => {
-            after(() => {
+          finish: (_, __, emit) => {
+            emit(() => {
               throw toast
             })
             return { _tag: "done" }
