@@ -11,15 +11,35 @@ export type Scope<E extends Tagged> = {
 /** For each state tag, the other states it may move to. Staying in the same tag is always allowed. */
 export type Graph<S extends Tagged> = { readonly [K in S["_tag"]]: ReadonlyArray<S["_tag"]> }
 
-/** Queues a side effect to run once, after this step commits. Never runs on restore, in `verify` or in `can`. */
-export type After = (run: () => void) => void
+/** A handler's third argument. It queues side effects that belong to one event. */
+export type Emit = {
+  /**
+   * Queues `run` as an output of this step, for a side effect that belongs to the event: a toast,
+   * an analytics event, a focus change. The actor runs it once per `send`, after the listeners see
+   * the new state and before the next state's `enter` starts. A guard that returns `state` still
+   * runs its outputs, so it can explain the refusal.
+   *
+   * It never runs in `transition`, `verify`, `can` or on restore, and a step that throws
+   * `IllegalTransition` drops it. Call it while the handler runs: a later call throws.
+   *
+   * Work that belongs to the state, such as a request, goes in `enter`: it runs on every entry,
+   * including from a restored state, and its `signal` aborts when the machine leaves.
+   *
+   * @example
+   * pay: (state, _, emit) => {
+   *   emit(() => track("pay"))
+   *   return { _tag: "paying", items: state.items }
+   * }
+   */
+  (run: () => void): void
+}
 
 type Outputs = ReadonlyArray<() => void>
 
 /**
  * What one event did. `ignored`: the state has no handler for it. `refused`: a guard returned
  * `state`. `stayed`: the machine kept its tag and its running effect. `entered`: the machine
- * entered a state, so its effect starts. `outputs` holds what the handler queued with `after`.
+ * entered a state, so its effect starts. `outputs` holds what the handler queued with `emit`.
  */
 export type Step<S extends Tagged> =
   | { readonly _tag: "ignored" }
@@ -35,15 +55,26 @@ type Node<
 > = {
   /** The other states this one may move to. `[]` marks a final state. */
   readonly to: To
+  /**
+   * Each handler takes the current state and the event and returns the next state. Returning
+   * `state` refuses the event. Keep handlers pure, because `verify` and `can` call them too, and
+   * queue side effects with `emit`, the third argument.
+   */
   readonly on?: {
     readonly [T in E["_tag"]]?: (
       state: Of<S, K>,
       event: Of<E, T>,
-      after: After,
+      emit: Emit,
     ) => Of<S, K | To[number]>
   }
   /** Events whose same-tag result restarts `enter`. Any other same-tag result keeps it running. */
   readonly reenter?: ReadonlyArray<E["_tag"]>
+  /**
+   * Starts work that belongs to this state, such as a request or a timer. Runs each time the machine
+   * enters the state, including when an actor starts from a restored state, once someone
+   * subscribes. `signal` aborts when the machine leaves, and `send` reports results as events. A
+   * side effect of one event, such as a toast, goes through the handler's `emit` instead.
+   */
   readonly enter?: (state: Of<S, K>, scope: Scope<E>) => void | Promise<void>
   /** Turns an error thrown or rejected by `enter` into an event. Without it, the error is unhandled. */
   readonly catch?: (error: unknown) => E
@@ -59,7 +90,7 @@ export type Machine<S extends Tagged, E extends Tagged, G extends Graph<S> = Gra
   readonly initial: S
   readonly graph: G
   /**
-   * Pure: it collects what handlers queue with `after` and runs none of it. Throws
+   * Pure: it collects what handlers queue with `emit` and runs none of it. Throws
    * `IllegalTransition` when a handler returns a state its `to` doesn't list.
    */
   readonly transition: (state: S, event: E) => Step<S>
@@ -106,7 +137,7 @@ export class IllegalTransition extends Error {
 
 type Loose<S extends Tagged, E extends Tagged> = {
   readonly to: ReadonlyArray<string>
-  readonly on?: Readonly<Record<string, ((state: S, event: E, after: After) => S) | undefined>>
+  readonly on?: Readonly<Record<string, ((state: S, event: E, emit: Emit) => S) | undefined>>
   readonly reenter?: ReadonlyArray<string>
   readonly enter?: (state: S, scope: Scope<E>) => void | Promise<void>
   readonly catch?: (error: unknown) => E
@@ -134,7 +165,7 @@ export const machine =
       let next: S
       try {
         next = handler(state, event, (run) => {
-          if (!open) throw new Error("`after` was called once its handler returned")
+          if (!open) throw new Error("`emit` was called once its handler returned")
           outputs.push(run)
         })
       } finally {

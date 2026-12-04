@@ -91,7 +91,7 @@ At runtime, `searchMachine.graph` holds the same map, `{ idle: ["loading"], load
 | `{ _tag: "stayed", state, outputs }`  | the handler kept the tag; the running effect keeps running            |
 | `{ _tag: "entered", state, outputs }` | the handler changed the tag, or the event is in the state's `reenter` |
 
-`stayed` always carries a new object, so "no handler", "the guard said no" and "the data changed" stay apart. `outputs` holds the side effects the handler queued with `after`, described under [Effects](#effects); `transition` never runs them.
+`stayed` always carries a new object, so "no handler", "the guard said no" and "the data changed" stay apart. `outputs` holds the side effects the handler queued with `emit`, described under [Effects](#effects); `transition` never runs them.
 
 `can(state, event)` asks whether the event would change the state. It is `false` when the step is `ignored` or `refused`, so a control can disable itself from the machine's own rules instead of repeating them:
 
@@ -109,9 +109,9 @@ const pay = { _tag: "pay" } as const
 A disabled control never sends its event, so its guard never runs. When the user should learn why they can't do something, keep the control enabled and let the guard explain itself with an output:
 
 ```ts
-pay: (state, _, after) => {
+pay: (state, _, emit) => {
   if (state.items.length === 0) {
-    after(() => toast("Your cart is empty"))
+    emit(() => toast("Your cart is empty"))
     return state // refused: no new state, but the toast runs
   }
   return { _tag: "paying", items: state.items }
@@ -159,7 +159,7 @@ Without `catch`, an error from `enter` surfaces as an unhandled rejection. It ne
 
 ### Side effects that run once per step
 
-`enter` runs every time the machine arrives in a state, including when an actor starts from a restored state, so it suits work that belongs to the state, such as a request. A side effect that belongs to one step, such as a toast, an analytics event or a focus change, goes through the handler's third argument, `after`:
+`enter` runs every time the machine arrives in a state, including when an actor starts from a restored state, so it suits work that belongs to the state, such as a request. A side effect that belongs to one step, such as a toast, an analytics event or a focus change, goes through the handler's third argument, `emit`:
 
 ```ts
 const cartMachine = ({ toast, track }: Deps) =>
@@ -169,12 +169,12 @@ const cartMachine = ({ toast, track }: Deps) =>
       cart: {
         to: ["paying"],
         on: {
-          add: (state, event, after) => {
-            after(() => toast(`Added ${event.item}`))
+          add: (state, event, emit) => {
+            emit(() => toast(`Added ${event.item}`))
             return { ...state, items: [...state.items, event.item] }
           },
-          pay: (state, _, after) => {
-            after(() => track("pay", { items: state.items.length }))
+          pay: (state, _, emit) => {
+            emit(() => track("pay", { items: state.items.length }))
             return { _tag: "paying", items: state.items }
           },
         },
@@ -184,7 +184,7 @@ const cartMachine = ({ toast, track }: Deps) =>
   })
 ```
 
-`after` only queues the function. `transition` collects the queue into `step.outputs` and stays pure, so `verify` can explore every state and `can` can run during render without firing a toast. The actor runs the outputs once per `send`, in the order queued, after the listeners have seen the new state and before the new state's `enter` starts. They never run on restore, on subscribe, in `verify` or in `can`, and a step that throws `IllegalTransition` drops them. Calling `after` once its handler has returned throws.
+`emit` only queues the function. `transition` collects the queue into `step.outputs` and stays pure, so `verify` can explore every state and `can` can run during render without firing a toast. The actor runs the outputs once per `send`, in the order queued, after the listeners have seen the new state and before the new state's `enter` starts. They never run on restore, on subscribe, in `verify` or in `can`, and a step that throws `IllegalTransition` drops them. Calling `emit` once its handler has returned throws.
 
 ## Frameworks
 
@@ -362,7 +362,7 @@ A write that fails, such as `localStorage` over its quota, never comes out of `s
 
 ### What runs on restore
 
-Restoring runs no handler, so no `after` function runs: the `track("pay")` call from the step that reached `paying` doesn't fire again. `enter` does run again, on the first subscribe, as it does for any actor created from a given state. A restored `paying` state starts its charge again, so carry an idempotency key in the state and send it with the request. Make the key where the event is sent, so `transition` stays pure:
+Restoring runs no handler, so no output runs: the `track("pay")` call from the step that reached `paying` doesn't fire again. `enter` does run again, on the first subscribe, as it does for any actor created from a given state. A restored `paying` state starts its charge again, so carry an idempotency key in the state and send it with the request. Make the key where the event is sent, so `transition` stays pure:
 
 ```ts
 // In the view: send({ _tag: "pay", attempt: crypto.randomUUID() })
@@ -469,7 +469,7 @@ const report = verify(jobMachine, {
 | Export                                          | Signature                                                                                                |
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | `machine<State, Event>()(def)`                  | `{ initial, graph, transition(state, event) => Step, can(state, event), enter(state, scope) }`           |
-| handler                                         | `(state, event, after) => state`; `after(run)` queues `run` for once the step commits                    |
+| handler                                         | `(state, event, emit) => state`; `emit(run)` queues `run` for once the step commits                      |
 | `actor(machine, from?)`                         | `{ get(), send(event), can(event), subscribe(listener) }`, a Svelte store; `from` is a state or a `Slot` |
 | `Slot<State>`                                   | `{ load() => State \| undefined, save(state) }`                                                          |
 | `IllegalTransition`                             | `Error` with `_tag`, `from` and `to`                                                                     |

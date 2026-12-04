@@ -20,17 +20,17 @@ export const shop = (log: (line: string) => void) =>
       cart: {
         to: ["paying"],
         on: {
-          add: (state, _, after) => {
-            after(() => log("toast: Added"))
+          add: (state, _, emit) => {
+            emit(() => log("toast: Added"))
             return { ...state, items: state.items + 1 }
           },
-          pay: (state, _, after) => {
+          pay: (state, _, emit) => {
             if (state.items === 0) {
-              after(() => log("toast: Your cart is empty"))
+              emit(() => log("toast: Your cart is empty"))
               return state
             }
-            after(() => log("toast: Paying"))
-            after(() => log("track: pay"))
+            emit(() => log("toast: Paying"))
+            emit(() => log("track: pay"))
             return { _tag: "paying", items: state.items }
           },
         },
