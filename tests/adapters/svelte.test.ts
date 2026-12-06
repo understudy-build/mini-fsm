@@ -7,7 +7,10 @@ import { compile } from "svelte/compiler"
 import { render } from "svelte/server"
 import { afterEach, expect, test, vi } from "vitest"
 
+import { createActor } from "../../src/adapters/svelte.ts"
+import { actor } from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
+import { cartMachine } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 import Cart from "./Cart.svelte"
 import Search from "./Search.svelte"
@@ -58,6 +61,19 @@ test("a control follows what the machine can take", () => {
   flushSync()
 
   expect(pay).toHaveProperty("disabled", false)
+})
+
+test("`createActor` exposes reactive state, send, and can for a shared actor", () => {
+  const shared = actor(cartMachine, { onOutput: () => {} })
+  const view = createActor(shared)
+
+  expect(view.state).toEqual({ _tag: "cart", items: 0 })
+  expect(view.can({ _tag: "pay" })).toBe(false)
+
+  view.send({ _tag: "add" })
+
+  expect(view.state).toEqual({ _tag: "cart", items: 1 })
+  expect(view.can({ _tag: "pay" })).toBe(true)
 })
 
 // Vite compiles `.svelte` files for the DOM in this environment, so the test builds the server

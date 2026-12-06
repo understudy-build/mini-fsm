@@ -1,55 +1,100 @@
 export type Tagged = { readonly _tag: string }
 
-type Of<U extends Tagged, K extends U["_tag"]> = Extract<U, { readonly _tag: K }>
+/** Narrows a tagged union `U` to the variant(s) whose `_tag` matches `K`. */
+export type Of<U extends Tagged, K extends U["_tag"]> = Extract<U, { readonly _tag: K }>
 
-/** What a state's `enter` effect gets. `signal` aborts when the machine leaves the state. */
+/** Extracts the `State` union from a `Machine` or `Actor`. */
+export type StateOf<M> = M extends { readonly initial: infer S extends Tagged } ? S : never
+
+/** Extracts the `Event` union from a `Machine` or `Actor`. */
+export type EventOf<M> = M extends {
+  readonly can: (state: never, event: infer E extends Tagged) => boolean
+}
+  ? E
+  : M extends { readonly can: (event: infer E extends Tagged) => boolean }
+    ? E
+    : never
+
+/** Extracts the `Output` type from a `Machine` (`never` when the machine emits no outputs). */
+export type OutputOf<M> = M extends {
+  readonly transition: (state: never, event: never) => Step<Tagged, infer O>
+}
+  ? O
+  : never
+
+/** What a state's `run` activity gets. `signal` aborts when the machine leaves the state. */
 export type Scope<E extends Tagged> = {
   readonly send: (event: E) => void
   readonly signal: AbortSignal
 }
 
 /** For each state tag, the other states it may move to. Staying in the same tag is always allowed. */
-export type Graph<S extends Tagged> = { readonly [K in S["_tag"]]: ReadonlyArray<S["_tag"]> }
-
-/** A handler's third argument. It queues side effects that belong to one event. */
-export type Emit = {
-  /**
-   * Queues `run` as an output of this step, for a side effect that belongs to the event: a toast,
-   * an analytics event, a focus change. The actor runs it once per `send`, after the listeners see
-   * the new state and before the next state's `enter` starts. A guard that returns `state` still
-   * runs its outputs, so it can explain the refusal.
-   *
-   * It never runs in `transition`, `verify`, `can` or on restore, and a step that throws
-   * `IllegalTransition` drops it. Call it while the handler runs: a later call throws.
-   *
-   * Work that belongs to the state, such as a request, goes in `enter`: it runs on every entry,
-   * including from a restored state, and its `signal` aborts when the machine leaves.
-   *
-   * @example
-   * pay: (state, _, emit) => {
-   *   emit(() => track("pay"))
-   *   return { _tag: "paying", items: state.items }
-   * }
-   */
-  (run: () => void): void
+export type Graph<S extends Tagged> = {
+  readonly [K in S["_tag"]]: ReadonlyArray<Exclude<S["_tag"], K>>
 }
 
-type Outputs = ReadonlyArray<() => void>
+/** A handler's third argument when the machine declares an `Output` type `O`. */
+export type Emit<O> = {
+  /**
+   * Queues `output` as a one-shot output of this transition, such as a toast, analytics event,
+   * focus move, or outbox message. `transition` collects it into `step.outputs` and stays pure;
+   * the actor passes it to `onOutput` once per `send`, after listeners see the new state and
+   * before the next state's `run` starts. A guard that returns `state` still emits its outputs.
+   *
+   * Outputs never run on restore, on subscribe, in `verify` or in `can`, and a step that throws
+   * `IllegalTransition` drops them. Call `emit` while the handler runs: a later call throws.
+   */
+  (output: O): void
+}
 
 /**
  * What one event did. `ignored`: the state has no handler for it. `refused`: a guard returned
- * `state`. `stayed`: the machine kept its tag and its running effect. `entered`: the machine
- * entered a state, so its effect starts. `outputs` holds what the handler queued with `emit`.
+ * `state`. `stayed`: the machine kept its tag and its running activity. `entered`: the machine
+ * entered a state (or restarted it via `restart`), so its `run` activity starts.
  */
-export type Step<S extends Tagged> =
+export type Step<S extends Tagged, O = never> =
   | { readonly _tag: "ignored" }
-  | { readonly _tag: "refused"; readonly outputs: Outputs }
-  | { readonly _tag: "stayed"; readonly state: S; readonly outputs: Outputs }
-  | { readonly _tag: "entered"; readonly state: S; readonly outputs: Outputs }
+  | { readonly _tag: "refused"; readonly outputs: ReadonlyArray<O> }
+  | { readonly _tag: "stayed"; readonly state: S; readonly outputs: ReadonlyArray<O> }
+  | { readonly _tag: "entered"; readonly state: S; readonly outputs: ReadonlyArray<O> }
+
+export type StepRecord<S extends Tagged, E extends Tagged, O = never> = {
+  readonly prev: S
+  readonly event: E
+  readonly step: Step<S, O>
+}
+
+type StateHandler<
+  S extends Tagged,
+  E extends Tagged,
+  O,
+  K extends S["_tag"],
+  To extends ReadonlyArray<S["_tag"]>,
+  T extends E["_tag"],
+> = [O] extends [never]
+  ? (state: Of<S, K>, event: Of<E, T>) => Of<S, K | To[number]>
+  : (state: Of<S, K>, event: Of<E, T>, emit: Emit<O>) => Of<S, K | To[number]>
+
+/** Tags allowed as targets by every state in `G` (De Morgan intersection of `K | G[K]`). */
+type GlobalTargets<S extends Tagged, G extends Graph<S>> = Exclude<
+  S["_tag"],
+  { readonly [K in S["_tag"]]: Exclude<S["_tag"], K | G[K][number]> }[S["_tag"]]
+>
+
+type GlobalHandler<
+  S extends Tagged,
+  E extends Tagged,
+  O,
+  G extends Graph<S>,
+  T extends E["_tag"],
+> = [O] extends [never]
+  ? (state: S, event: Of<E, T>) => Of<S, NoInfer<GlobalTargets<S, G>>>
+  : (state: S, event: Of<E, T>, emit: Emit<O>) => Of<S, NoInfer<GlobalTargets<S, G>>>
 
 type Node<
   S extends Tagged,
   E extends Tagged,
+  O,
   K extends S["_tag"],
   To extends ReadonlyArray<S["_tag"]>,
 > = {
@@ -57,57 +102,73 @@ type Node<
   readonly to: To
   /**
    * Each handler takes the current state and the event and returns the next state. Returning
-   * `state` refuses the event. Keep handlers pure, because `verify` and `can` call them too, and
-   * queue side effects with `emit`, the third argument.
+   * `state` refuses the event. Keep handlers pure, because `verify` and `can` call them too;
+   * queue one-shot effects through `emit` when the machine declares an `Output` type.
    */
-  readonly on?: {
-    readonly [T in E["_tag"]]?: (
-      state: Of<S, K>,
-      event: Of<E, T>,
-      emit: Emit,
-    ) => Of<S, K | To[number]>
-  }
-  /** Events whose same-tag result restarts `enter`. Any other same-tag result keeps it running. */
-  readonly reenter?: ReadonlyArray<E["_tag"]>
-  /**
-   * Starts work that belongs to this state, such as a request or a timer. Runs each time the machine
-   * enters the state, including when an actor starts from a restored state, once someone
-   * subscribes. `signal` aborts when the machine leaves, and `send` reports results as events. A
-   * side effect of one event, such as a toast, goes through the handler's `emit` instead.
-   */
-  readonly enter?: (state: Of<S, K>, scope: Scope<E>) => void | Promise<void>
-  /** Turns an error thrown or rejected by `enter` into an event. Without it, the error is unhandled. */
-  readonly catch?: (error: unknown) => E
-}
+  readonly on?: { readonly [T in E["_tag"]]?: StateHandler<S, E, O, K, To, T> }
+  /** Events whose same-tag result restarts `run`. Any other same-tag result keeps it running. */
+  readonly restart?: ReadonlyArray<E["_tag"]>
+} & (
+  | { readonly run?: never; readonly catch?: never }
+  | {
+      /**
+       * Ongoing work that belongs to this state, such as a request or a timer. Runs each time the
+       * machine enters the state, including when an actor starts from a restored state, once
+       * someone subscribes. `signal` aborts when the machine leaves, and `send` reports results
+       * as events. One-shot transition effects belong in `emit` instead.
+       */
+      readonly run: (state: Of<S, K>, scope: Scope<E>) => void | Promise<void>
+      /** Turns an error thrown or rejected by `run` into an event. Without it, the error is unhandled. */
+      readonly catch?: (error: unknown) => E
+    }
+)
 
-export type Definition<S extends Tagged, E extends Tagged, G extends Graph<S>> = {
+export type Definition<S extends Tagged, E extends Tagged, O, G extends Graph<S>> = {
   readonly initial: S
+  /**
+   * Machine-wide handlers shared across every state. A state's own `on` overrides a top-level
+   * handler for the same event. Return types are checked against every state's `to`.
+   */
+  readonly on?: { readonly [T in E["_tag"]]?: GlobalHandler<S, E, O, G, T> }
   /** Every state tag must appear, so adding a state to the union fails the build until it is handled. */
-  readonly states: { readonly [K in keyof G & S["_tag"]]: Node<S, E, K, G[K]> }
+  readonly states: { readonly [K in keyof G & S["_tag"]]: Node<S, E, O, K, G[K]> }
 }
 
-export type Machine<S extends Tagged, E extends Tagged, G extends Graph<S> = Graph<S>> = {
+export type Machine<
+  S extends Tagged,
+  E extends Tagged,
+  O = never,
+  G extends Graph<S> = Graph<S>,
+> = {
   readonly initial: S
   readonly graph: G
   /**
-   * Pure: it collects what handlers queue with `emit` and runs none of it. Throws
-   * `IllegalTransition` when a handler returns a state its `to` doesn't list.
+   * Pure: collects what handlers queue with `emit` into `step.outputs` and runs none of it.
+   * Throws `IllegalTransition` when a handler returns a state its `to` does not list.
    */
-  readonly transition: (state: S, event: E) => Step<S>
+  readonly transition: <Current extends S>(
+    state: Current,
+    event: E,
+  ) => Step<Of<S, Current["_tag"] | G[Current["_tag"]][number]>, O>
   /**
    * Whether `event` would change `state`: false when the state has no handler for it or a guard
    * returns `state`. Use it to disable the control that sends the event. Runs no outputs.
    */
   readonly can: (state: S, event: E) => boolean
-  /** Starts the state's effect. Never throws: errors become events through `catch`, or go unhandled. */
-  readonly enter: (state: S, scope: Scope<E>) => void
+  /**
+   * Runs the state's `run` activity and returns a Promise that settles when it finishes. Errors
+   * become events through `catch`, or reject if uncaught and the signal has not aborted.
+   */
+  readonly run: (state: S, scope: Scope<E>) => Promise<void>
 }
 
 export type Actor<S extends Tagged, E extends Tagged> = {
+  /** Pre-load initial state, used by SSR/hydration before client storage takes over. */
+  readonly initial: S
   readonly get: () => S
   readonly send: (event: E) => void
-  /** `machine.can` against the current state. */
-  readonly can: (event: E) => boolean
+  /** `machine.can` against the current state (or `at`, when checking a rendered snapshot). */
+  readonly can: (event: E, at?: S) => boolean
   /** Svelte store contract: calls `listener` now, then on every change. */
   readonly subscribe: (listener: (state: S) => void) => () => void
 }
@@ -120,127 +181,174 @@ export type Slot<S, Saved = S> = {
   /** The saved state, or undefined when there is none or it no longer decodes. */
   readonly load: () => S | undefined
   readonly save: (state: Saved) => void
+  readonly clear?: () => void
 }
 
-/** A handler returned a state its `to` doesn't list. Typed code can't reach it; casts and JavaScript can. */
+export type ActorOptions<S extends Tagged, E extends Tagged, O = never> = {
+  /** Starting state (also the fallback when `slot` is empty or discards saved data). */
+  readonly initial?: S
+  /** Persistence slot loaded once at creation and saved on each committing step. */
+  readonly slot?: Slot<S>
+  /** Runs for every step, including `ignored` and `refused`, for logging or devtools. */
+  readonly onStep?: (record: StepRecord<S, E, O>) => void
+} & ([O] extends [never]
+  ? { readonly onOutput?: never }
+  : {
+      /** Runs each one-shot output emitted by a handler, once per `send`, in queue order. */
+      readonly onOutput: (output: O) => void
+    })
+
+export type ActorArgs<S extends Tagged, E extends Tagged, O> = [O] extends [never]
+  ? [options?: NoInfer<ActorOptions<S, E, O>>]
+  : [options: NoInfer<ActorOptions<S, E, O>>]
+
+/** A handler returned a state its `to` does not list. Typed code cannot reach it; casts and JS can. */
 export class IllegalTransition extends Error {
   readonly _tag = "IllegalTransition"
+  override readonly name = "IllegalTransition"
   readonly from: string
   readonly to: string
+  readonly event: string
 
-  constructor(from: string, to: string) {
-    super(`${from} cannot move to ${to}`)
+  constructor(from: string, to: string, event: string) {
+    super(`${from} cannot move to ${to} on ${event}`)
     this.from = from
     this.to = to
+    this.event = event
   }
 }
 
-type Loose<S extends Tagged, E extends Tagged> = {
+type LooseHandler<S extends Tagged, E extends Tagged, O> = (state: S, event: E, emit: Emit<O>) => S
+
+type LooseNode<S extends Tagged, E extends Tagged, O> = {
   readonly to: ReadonlyArray<string>
-  readonly on?: Readonly<Record<string, ((state: S, event: E, emit: Emit) => S) | undefined>>
-  readonly reenter?: ReadonlyArray<string>
-  readonly enter?: (state: S, scope: Scope<E>) => void | Promise<void>
+  readonly on?: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
+  readonly restart?: ReadonlyArray<string>
+  readonly run?: (state: S, scope: Scope<E>) => void | Promise<void>
   readonly catch?: (error: unknown) => E
 }
 
 /**
- * Curried so `State` and `Event` are explicit while the graph is inferred from each `to`:
- * `machine<State, Event>()({ ... })`.
+ * Curried so `State`, `Event`, and optional `Output` are explicit while the graph is inferred
+ * from each `to`: `machine<State, Event>()({ ... })` or `machine<State, Event, Output>()({ ... })`.
  */
 export const machine =
-  <S extends Tagged, E extends Tagged>(): (<const G extends Graph<S>>(
-    definition: Definition<S, E, G>,
-  ) => Machine<S, E, G>) =>
+  <S extends Tagged, E extends Tagged, O = never>(): (<const G extends Graph<S>>(
+    definition: Definition<S, E, O, G>,
+  ) => Machine<S, E, O, G>) =>
   (definition) => {
     // Lookup by `_tag` guarantees each handler only sees the variants it was typed for.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    const states = definition.states as unknown as Readonly<Record<string, Loose<S, E>>>
+    const states = definition.states as unknown as Readonly<Record<string, LooseNode<S, E, O>>>
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    const globalOn = definition.on as unknown as
+      | Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
+      | undefined
+
+    for (const [tag, node] of Object.entries(states)) {
+      if (!node.restart) continue
+      for (const eventTag of node.restart) {
+        if (!node.on?.[eventTag] && !globalOn?.[eventTag]) {
+          throw new Error(
+            `State "${tag}" lists "${eventTag}" in \`restart\`, but has no handler for it`,
+          )
+        }
+      }
+    }
+
     const graph = Object.fromEntries(Object.entries(states).map(([tag, node]) => [tag, node.to]))
-    const transition = (state: S, event: E): Step<S> => {
+    const transition = (state: S, event: E): Step<S, O> => {
       const node = states[state._tag]
-      const handler = node?.on?.[event._tag]
+      const handler = node?.on?.[event._tag] ?? globalOn?.[event._tag]
       if (!node || !handler) return { _tag: "ignored" }
-      const outputs: Array<() => void> = []
+      const outputs: Array<O> = []
       let open = true
       let next: S
       try {
-        next = handler(state, event, (run) => {
+        next = handler(state, event, (output) => {
           if (!open) throw new Error("`emit` was called once its handler returned")
-          outputs.push(run)
+          outputs.push(output)
         })
       } finally {
         open = false
       }
-      // A guard that returns `state` refuses, even for a `reenter` event.
+      // A guard that returns `state` refuses, even for a `restart` event.
       if (next === state) return { _tag: "refused", outputs }
       if (next._tag !== state._tag) {
-        if (!node.to.includes(next._tag)) throw new IllegalTransition(state._tag, next._tag)
+        if (!node.to.includes(next._tag)) {
+          throw new IllegalTransition(state._tag, next._tag, event._tag)
+        }
         return { _tag: "entered", state: next, outputs }
       }
       return {
-        _tag: node.reenter?.includes(event._tag) ? "entered" : "stayed",
+        _tag: node.restart?.includes(event._tag) ? "entered" : "stayed",
         state: next,
         outputs,
       }
     }
+
     return {
       initial: definition.initial,
       // `fromEntries` drops the keys, which are exactly the tags `G` maps.
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       graph: graph as never,
-      transition,
+      // Runtime `transition` returns only `K | G[K][number]` (enforced by types and `IllegalTransition`).
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      transition: transition as never,
       // `stayed` or `entered`.
       can: (state, event) => "state" in transition(state, event),
-      enter: (state, scope) => {
+      run: (state, scope) => {
         const node = states[state._tag]
-        if (!node?.enter) return
-        const run = node.enter
+        if (!node?.run) return Promise.resolve()
+        const activity = node.run
         // `new Promise` turns a synchronous throw into a rejection, so both take one path.
-        new Promise<void>((resolve) => resolve(run(state, scope))).catch((error: unknown) => {
-          // The state is gone: its late errors are dropped, like its late sends.
-          if (scope.signal.aborted) return
-          if (!node.catch) throw error
-          scope.send(node.catch(error))
-        })
+        return new Promise<void>((resolve) => resolve(activity(state, scope))).catch(
+          (error: unknown) => {
+            // The state is gone: its late errors are dropped, like its late sends.
+            if (scope.signal.aborted) return
+            if (!node.catch) throw error
+            scope.send(node.catch(error))
+          },
+        )
       },
     }
   }
 
 /**
- * Effects run only while someone subscribes: the first subscriber starts the current
- * state's effect, the last unsubscribe aborts it. An actor nobody subscribes to is inert,
+ * Activities run only while someone subscribes: the first subscriber starts the current
+ * state's `run`, the last unsubscribe aborts it. An actor nobody subscribes to is inert,
  * so creating and discarding one (React StrictMode, SSR) has no side effects.
- *
- * `from` is a state, or a slot the actor loads once now and saves every new state to.
  */
-export const actor = <S extends Tagged, E extends Tagged>(
-  fsm: Machine<S, E>,
-  from: NoInfer<S | Slot<S>> = fsm.initial,
+export const actor = <S extends Tagged, E extends Tagged, O = never>(
+  fsm: Machine<S, E, O>,
+  ...[options]: ActorArgs<S, E, O>
 ): Actor<S, E> => {
-  let slot: Slot<S> | undefined
-  // States always have `_tag`, and slots never do. Loading runs no handler, so no output runs.
-  let state = "_tag" in from ? from : ((slot = from).load() ?? fsm.initial)
+  const initial = options?.initial ?? fsm.initial
+  const slot = options?.slot
+  const onStep = options?.onStep
+  const onOutput = options?.onOutput
+  let state = slot?.load() ?? initial
   let running: AbortController | undefined
   const listeners = new Set<(state: S) => void>()
-  const queue: E[] = []
+  const queue: Array<{ readonly event: E; readonly signal?: AbortSignal }> = []
 
   const leave = () => {
     running?.abort()
     running = undefined
   }
 
-  const enter = () => {
+  const start = () => {
     const controller = new AbortController()
     running = controller
-    fsm.enter(state, {
+    void fsm.run(state, {
       signal: controller.signal,
       // A late send from a state the machine already left is dropped.
       send: (event) => {
         if (controller.signal.aborted) return
         try {
-          send(event)
+          enqueue(event, controller.signal)
         } catch (error) {
-          // A listener or handler bug isn't the effect failing: report it instead of reaching `catch`.
+          // A listener or handler bug is not the activity failing: report it instead of reaching `catch`.
           queueMicrotask(() => {
             throw error
           })
@@ -249,34 +357,44 @@ export const actor = <S extends Tagged, E extends Tagged>(
     })
   }
 
-  // Leave, commit, save, notify, run outputs, then enter: listeners never see a state its effect has
-  // not settled into, outputs see the committed state, and an effect never starts for a state
-  // listeners have not seen. A refused step only runs its outputs. The first throw, from `save`, a
-  // listener or an output, stops the rest and leaves `send` once the effect has started. A listener
-  // or an output may subscribe or unsubscribe, so the effect starts for whoever subscribes at the end.
+  // Leave, commit, save, observe, notify, run outputs, then start: listeners never see a state
+  // its activity has not settled into, outputs see the committed state, and an activity never
+  // starts for a state listeners have not seen. A refused step only runs `onStep` and `onOutput`.
+  // The first throw stops the rest and leaves `send` once the activity has started.
   const step = (event: E) => {
-    const result = fsm.transition(state, event)
-    if (result._tag === "ignored") return
+    const prev = state
+    const result = fsm.transition(prev, event)
+    if (result._tag === "ignored") {
+      onStep?.({ prev, event, step: result })
+      return
+    }
     if (result._tag === "entered") leave()
     try {
       if (result._tag !== "refused") {
         state = result.state
         slot?.save(state)
+      }
+      onStep?.({ prev, event, step: result })
+      if (result._tag !== "refused") {
         for (const listener of listeners) listener(state)
       }
-      for (const run of result.outputs) run()
+      if (onOutput) {
+        for (const output of result.outputs) onOutput(output)
+      }
     } finally {
-      if (listeners.size > 0 && !running) enter()
+      if (listeners.size > 0 && !running) start()
     }
   }
 
-  // Run to completion: a send from inside an effect or a listener waits for the current step.
-  const send = (event: E) => {
-    queue.push(event)
+  // Run to completion: a send from inside an activity, listener, or output waits for the current
+  // step. Checks `signal.aborted` again on dequeue so a second sync send from an exited state drops.
+  const enqueue = (event: E, signal?: AbortSignal) => {
+    queue.push(signal ? { event, signal } : { event })
     if (queue.length > 1) return
     try {
       while (queue.length > 0) {
-        step(queue[0]!)
+        const item = queue[0]!
+        if (!item.signal?.aborted) step(item.event)
         queue.shift()
       }
     } finally {
@@ -284,18 +402,26 @@ export const actor = <S extends Tagged, E extends Tagged>(
     }
   }
 
+  const send = (event: E) => enqueue(event)
+
   const subscribe = (listener: (state: S) => void) => {
     const entry = (next: S) => listener(next)
-    // Call first: a throwing listener is never added, and it sees the state its effect starts from.
+    // Call first: a throwing listener is never added, and it sees the state its activity starts from.
     entry(state)
     listeners.add(entry)
-    // A step in progress starts the effect itself, once its listeners and outputs have run.
-    if (queue.length === 0 && !running) enter()
+    // A step in progress starts the activity itself, once its listeners and outputs have run.
+    if (queue.length === 0 && !running) start()
     return () => {
       listeners.delete(entry)
       if (listeners.size === 0) leave()
     }
   }
 
-  return { get: () => state, send, can: (event) => fsm.can(state, event), subscribe }
+  return {
+    initial,
+    get: () => state,
+    send,
+    can: (event, at) => fsm.can(at ?? state, event),
+    subscribe,
+  }
 }

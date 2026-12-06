@@ -6,20 +6,28 @@ export type Trace<S extends Tagged, E extends Tagged> = ReadonlyArray<{
 }>
 
 /**
- * `verified`: the search checked every state the events can reach, and every invariant held;
- * `unreached` lists the tags none of them reach, and `stuck` the tags of reached states that list
- * a way out in `to` but that every sample event leaves as they are. `partial`: no invariant broke,
- * but `depth` cut the search off with states left to check. `broken`: the shortest trace that
- * breaks `invariant`.
+ * `verified`: the search finished, every state tag was reached, no non-final state was stuck,
+ * and every invariant held. `incomplete`: every invariant held and the search finished, but some
+ * tags were `unreached` or `stuck`. `partial`: no invariant broke, but `depth` or `maxStates` cut
+ * the search off with states left to explore. `broken`: the shortest trace that breaks `invariant`.
  */
 export type Report<S extends Tagged, E extends Tagged> =
   | {
       readonly _tag: "verified"
       readonly states: number
+    }
+  | {
+      readonly _tag: "incomplete"
+      readonly states: number
       readonly unreached: ReadonlyArray<S["_tag"]>
       readonly stuck: ReadonlyArray<S["_tag"]>
     }
-  | { readonly _tag: "partial"; readonly states: number; readonly depth: number }
+  | {
+      readonly _tag: "partial"
+      readonly states: number
+      readonly reason: "depth" | "maxStates"
+      readonly limit: number
+    }
   | {
       readonly _tag: "broken"
       readonly invariant: string
@@ -36,34 +44,39 @@ const json = (state: unknown) =>
   )
 
 /**
- * Sends every one of `events` in every state the machine can reach from `machine.initial`,
- * breadth first, so a broken invariant comes with its shortest trace. Each event may arrive in
- * any state, as it can from a network. States are compared by `key`, JSON with sorted keys by
- * default, so keep them plain data.
+ * Sends every sample event in every state the machine can reach from `from` (`machine.initial` by
+ * default), breadth first, so a broken invariant comes with its shortest trace. `events` may be a
+ * static list or a function of the current state. States are compared by `key`, JSON with sorted
+ * keys by default, so keep them plain data.
  */
-export const verify = <S extends Tagged, E extends Tagged>(
-  fsm: Machine<S, E>,
+export const verify = <S extends Tagged, E extends Tagged, O = never>(
+  fsm: Machine<S, E, O>,
   {
     events,
     invariants = {},
+    from = fsm.initial,
     depth = 12,
+    maxStates = 10_000,
     key = json,
   }: {
-    // Infer `E` from the machine alone, so inline events keep their literal tags.
-    readonly events: ReadonlyArray<NoInfer<E>>
-    readonly invariants?: Readonly<Record<string, (state: S) => boolean>>
+    // Infer `S` and `E` from the machine alone, so inline events keep their literal tags.
+    readonly events: NoInfer<ReadonlyArray<E> | ((state: S) => ReadonlyArray<E>)>
+    readonly invariants?: Readonly<Record<string, (state: NoInfer<S>) => boolean>>
+    readonly from?: NoInfer<S>
     readonly depth?: number
-    readonly key?: (state: S) => string
+    readonly maxStates?: number
+    readonly key?: (state: NoInfer<S>) => string
   },
 ): Report<S, E> => {
   const broken = (state: S) => Object.keys(invariants).find((name) => !invariants[name]!(state))
-  const initial = fsm.initial
+  const eventsFor = typeof events === "function" ? events : () => events
+  const initial = from
   const first = broken(initial)
   if (first !== undefined) return { _tag: "broken", invariant: first, initial, trace: [] }
 
   const seen = new Map([[key(initial), initial]])
   const next = (state: S) =>
-    events.flatMap((event) => {
+    eventsFor(state).flatMap((event) => {
       const step = fsm.transition(state, event)
       return !("state" in step) || seen.has(key(step.state)) ? [] : [{ event, state: step.state }]
     })
@@ -75,9 +88,13 @@ export const verify = <S extends Tagged, E extends Tagged>(
     const found: typeof frontier = []
     for (const { state, trace } of frontier) {
       for (const move of next(state)) {
+        const moveKey = key(move.state)
         // Two events can lead to the same new state.
-        if (seen.has(key(move.state))) continue
-        seen.set(key(move.state), move.state)
+        if (seen.has(moveKey)) continue
+        if (seen.size >= maxStates) {
+          return { _tag: "partial", states: seen.size, reason: "maxStates", limit: maxStates }
+        }
+        seen.set(moveKey, move.state)
         const path = [...trace, move]
         const invariant = broken(move.state)
         if (invariant !== undefined) return { _tag: "broken", invariant, initial, trace: path }
@@ -89,7 +106,7 @@ export const verify = <S extends Tagged, E extends Tagged>(
 
   // States left at `depth` with nowhere new to go still finish the search.
   if (frontier.some(({ state }) => next(state).length > 0)) {
-    return { _tag: "partial", states: seen.size, depth }
+    return { _tag: "partial", states: seen.size, reason: "depth", limit: depth }
   }
   const reached = new Set([...seen.values()].map((state) => state._tag))
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
@@ -99,15 +116,23 @@ export const verify = <S extends Tagged, E extends Tagged>(
   const stuck = [...seen.values()].filter(
     (state) =>
       fsm.graph[state._tag as S["_tag"]].length > 0 &&
-      events.every((event) => {
+      eventsFor(state).every((event) => {
         const step = fsm.transition(state, event)
         return !("state" in step) || key(step.state) === key(state)
       }),
   )
+  const unreached = tags.filter((tag) => !reached.has(tag))
+  const stuckTags = [...new Set(stuck.map((state) => state._tag))]
+  if (unreached.length > 0 || stuckTags.length > 0) {
+    return {
+      _tag: "incomplete",
+      states: seen.size,
+      unreached,
+      stuck: stuckTags,
+    }
+  }
   return {
     _tag: "verified",
     states: seen.size,
-    unreached: tags.filter((tag) => !reached.has(tag)),
-    stuck: [...new Set(stuck.map((state) => state._tag))],
   }
 }

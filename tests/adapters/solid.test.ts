@@ -4,10 +4,11 @@ import * as solid from "solid-js"
 import { createRenderEffect, createRoot, flush } from "solid-js"
 import { afterEach, expect, test, vi } from "vitest"
 
-import { createMachine } from "../../src/adapters/solid.ts"
+import { createActor, createMachine } from "../../src/adapters/solid.ts"
+import { actor } from "../../src/index.ts"
 import { createPersister } from "../../src/persist.ts"
 import { searchMachine } from "../search.ts"
-import { CartZod, shop } from "../shop.ts"
+import { CartZod, cartMachine } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 
 afterEach(() => {
@@ -42,6 +43,23 @@ test("tracks state and aborts the request in flight on dispose", async () => {
   expect(requests[2]!.signal.aborted).toBe(true)
 })
 
+test("`createActor` binds an existing shared actor", () => {
+  const shared = actor(cartMachine, { onOutput: () => {} })
+  const root = createRoot((dispose) => {
+    const [state, send, can] = createActor(shared)
+    return { state, send, can, dispose }
+  })
+  flush()
+
+  expect(root.can({ _tag: "pay" })).toBe(false)
+  root.send({ _tag: "add" })
+  flush()
+
+  expect(root.state()).toEqual({ _tag: "cart", items: 1 })
+  expect(root.can({ _tag: "pay" })).toBe(true)
+  root.dispose()
+})
+
 // No JSX compiler in the tests: the effect renders the control by hand.
 const button = (name: string, onclick: () => void) => {
   const element = document.createElement("button")
@@ -54,7 +72,7 @@ const button = (name: string, onclick: () => void) => {
 
 test("a control follows what the machine can take", () => {
   const root = createRoot((dispose) => {
-    const [, send, can] = createMachine(shop(() => {}))
+    const [, send, can] = createMachine(cartMachine, { onOutput: () => {} })
     button("Add", () => send({ _tag: "add" }))
     const pay = button("Pay", () => send({ _tag: "pay" }))
     createRenderEffect(
@@ -85,10 +103,10 @@ test("while hydrating, `state` is the state the server rendered, and moves to th
   const persist = createPersister(localStorage)
   sharedConfig.hydrating = true
   const root = createRoot((dispose) => {
-    const [state] = createMachine(
-      shop(() => {}),
-      persist("cart", CartZod),
-    )
+    const [state] = createMachine(cartMachine, {
+      slot: persist("cart", CartZod),
+      onOutput: () => {},
+    })
     return { state, dispose }
   })
   sharedConfig.hydrating = false
@@ -104,10 +122,10 @@ test("a client-only render has the saved state from the start", () => {
   const persist = createPersister(localStorage)
 
   const root = createRoot((dispose) => {
-    const [state] = createMachine(
-      shop(() => {}),
-      persist("cart", CartZod),
-    )
+    const [state] = createMachine(cartMachine, {
+      slot: persist("cart", CartZod),
+      onOutput: () => {},
+    })
     return { state, dispose }
   })
 
