@@ -2,13 +2,14 @@
 import { fireEvent, screen } from "@testing-library/dom"
 import { flushPromises, mount } from "@vue/test-utils"
 import { afterEach, expect, test, vi } from "vitest"
-import { createSSRApp, defineComponent, h } from "vue"
+import { createSSRApp, defineComponent, effectScope, h } from "vue"
 import { renderToString } from "vue/server-renderer"
 
-import { useMachine } from "../../src/adapters/vue.ts"
+import { useActor, useMachine } from "../../src/adapters/vue.ts"
+import { actor } from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
 import { searchMachine } from "../search.ts"
-import { CartZod, shop } from "../shop.ts"
+import { CartZod, cartMachine } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 
 afterEach(() => {
@@ -57,8 +58,45 @@ test("unmount aborts the request in flight", async () => {
   expect(requests[0]!.signal.aborted).toBe(true)
 })
 
+test("works inside an `effectScope` outside a component and aborts on scope stop", async () => {
+  const requests = fakeFetch()
+  const warned = vi.spyOn(console, "warn")
+  const scope = effectScope()
+  const result = scope.run(() => useMachine(searchMachine))!
+
+  const [state, send] = result
+  send({ _tag: "search", query: "ts" })
+  expect(state.value).toEqual({ _tag: "loading", query: "ts" })
+  expect(requests).toHaveLength(1)
+
+  scope.stop()
+  expect(requests[0]!.signal.aborted).toBe(true)
+  expect(warned).not.toHaveBeenCalled()
+})
+
+test("`useActor` binds an existing shared actor", async () => {
+  const shared = actor(cartMachine, { onOutput: () => {} })
+  const View = defineComponent(() => {
+    const [state, send, can] = useActor(shared)
+    return () =>
+      h("div", [
+        h("button", { type: "button", onClick: () => send({ _tag: "add" }) }, "Add"),
+        h("button", { type: "button", disabled: !can({ _tag: "pay" }) }, "Pay"),
+        h("p", state.value._tag === "paid" ? "Paid" : String(state.value.items)),
+      ])
+  })
+
+  const wrapper = mount(View)
+  expect(wrapper.get("p").text()).toBe("0")
+
+  await wrapper.get("button").trigger("click")
+  expect(wrapper.get("p").text()).toBe("1")
+  expect(shared.get()).toEqual({ _tag: "cart", items: 1 })
+  wrapper.unmount()
+})
+
 const Shop = defineComponent(() => {
-  const [, send, can] = useMachine(shop(() => {}))
+  const [, send, can] = useMachine(cartMachine, { onOutput: () => {} })
   return () =>
     h("div", [
       h("button", { type: "button", onClick: () => send({ _tag: "add" }) }, "Add"),
@@ -81,11 +119,12 @@ test("a control follows what the machine can take", async () => {
   expect(pay).toHaveProperty("disabled", false)
 })
 
-const cart = shop(() => {})
-
 const Cart = (persist: Persist) =>
   defineComponent(() => {
-    const [state] = useMachine(cart, persist("cart", CartZod))
+    const [state] = useMachine(cartMachine, {
+      slot: persist("cart", CartZod),
+      onOutput: () => {},
+    })
     return () =>
       h(
         "p",
@@ -93,13 +132,19 @@ const Cart = (persist: Persist) =>
       )
   })
 
-test("the server renders the state before loading, and hydration then shows the saved state", async () => {
+test("the server skips slot loading, renders initial, and hydration then shows the saved state", async () => {
   localStorage.setItem("cart", JSON.stringify({ version: 0, state: { _tag: "cart", items: 2 } }))
+  const loadSpy = vi.fn<(key: string) => string | null>(() => localStorage.getItem("cart"))
+  const ssrStorage = {
+    getItem: loadSpy,
+    setItem: (k: string, v: string) => localStorage.setItem(k, v),
+    removeItem: (k: string) => localStorage.removeItem(k),
+  }
   const container = document.createElement("div")
-  // The server's slot has data too, like a cookie slot or Node's own `localStorage`.
-  container.innerHTML = await renderToString(createSSRApp(Cart(createPersister(localStorage))))
+  container.innerHTML = await renderToString(createSSRApp(Cart(createPersister(ssrStorage))))
   document.body.append(container)
   expect(container.textContent).toBe("cart: 0 items")
+  expect(loadSpy).not.toHaveBeenCalled()
   const logged = vi.spyOn(console, "error")
   const warned = vi.spyOn(console, "warn")
 

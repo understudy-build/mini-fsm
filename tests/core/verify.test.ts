@@ -57,7 +57,7 @@ test("finds the shortest trace that breaks an invariant", () => {
   ])
 })
 
-test("verifies a machine once every reachable state holds its invariants", () => {
+test("verifies a machine once every state is reached, none is stuck, and every invariant holds", () => {
   // Inline, as in the README: the event literals must type against the machine's events.
   const report = verify(fixed, {
     events: [{ _tag: "start" }, { _tag: "fail" }, { _tag: "retry" }],
@@ -67,14 +67,15 @@ test("verifies a machine once every reachable state holds its invariants", () =>
   expect(report).toEqual({
     _tag: "verified",
     states: 8,
-    unreached: [],
-    stuck: [],
   })
 })
 
-test("a search that runs out of states exactly at depth still verifies", () => {
-  // The last state, `dead`, is seven events deep and has no way out.
-  expect(verify(fixed, { events, invariants, depth: 7 })).toMatchObject({ _tag: "verified" })
+test("a search that runs out of states exactly at depth or maxStates still verifies", () => {
+  // The last state, `dead`, is seven events deep and there are 8 reachable states in total.
+  expect(verify(fixed, { events, invariants, depth: 7, maxStates: 8 })).toEqual({
+    _tag: "verified",
+    states: 8,
+  })
 })
 
 test("a search cut off by depth is partial, not verified", () => {
@@ -82,20 +83,38 @@ test("a search cut off by depth is partial, not verified", () => {
   expect(verify(buggy, { events, invariants, depth: 6 })).toEqual({
     _tag: "partial",
     states: 7,
-    depth: 6,
+    reason: "depth",
+    limit: 6,
   })
 })
 
-test("names the states the sample events never reach", () => {
+test("a search cut off by maxStates is partial with reason maxStates", () => {
+  type Counter = { readonly _tag: "counting"; readonly n: number }
+  const counter = machine<Counter, { readonly _tag: "inc" }>()({
+    initial: { _tag: "counting", n: 0 },
+    states: {
+      counting: { to: [], on: { inc: (state) => ({ ...state, n: state.n + 1 }) } },
+    },
+  })
+
+  expect(verify(counter, { events: [{ _tag: "inc" }], depth: 100, maxStates: 5 })).toEqual({
+    _tag: "partial",
+    states: 5,
+    reason: "maxStates",
+    limit: 5,
+  })
+})
+
+test("reports incomplete when sample events leave states unreached or stuck", () => {
   expect(verify(searchMachine, { events: [{ _tag: "resolve", items: [] }] })).toEqual({
-    _tag: "verified",
+    _tag: "incomplete",
     states: 1,
     unreached: ["loading", "success", "failure"],
     stuck: ["idle"],
   })
 })
 
-test("names a state that lists a way out but no sample event takes", () => {
+test("reports incomplete for a state that lists a way out but no sample event takes", () => {
   type Order = { _tag: "cart" } | { _tag: "pending" } | { _tag: "done" }
   const order = machine<Order, { _tag: "pay" } | { _tag: "confirm" }>()({
     initial: { _tag: "cart" },
@@ -108,14 +127,14 @@ test("names a state that lists a way out but no sample event takes", () => {
   })
 
   expect(verify(order, { events: [{ _tag: "pay" }, { _tag: "confirm" }] })).toEqual({
-    _tag: "verified",
+    _tag: "incomplete",
     states: 2,
     unreached: ["done"],
     stuck: ["pending"],
   })
 })
 
-test("names a state whose guard refuses or rebuilds it for every sample event", () => {
+test("supports `from` to verify starting from a non-initial state", () => {
   type Order =
     | { _tag: "cart"; items: number }
     | { _tag: "pending"; paid: boolean }
@@ -136,17 +155,57 @@ test("names a state whose guard refuses or rebuilds it for every sample event", 
 
   expect(order.transition(order.initial, { _tag: "pay" })._tag).toBe("refused")
   expect(verify(order, { events: [{ _tag: "pay" }, { _tag: "confirm" }] })).toEqual({
-    _tag: "verified",
+    _tag: "incomplete",
     states: 1,
     unreached: ["pending", "done"],
     stuck: ["cart"],
   })
   expect(
-    verify(
-      { ...order, initial: { _tag: "pending", paid: false } },
-      { events: [{ _tag: "pay" }, { _tag: "confirm" }] },
-    ),
-  ).toMatchObject({ _tag: "verified", stuck: ["pending"] })
+    verify(order, {
+      from: { _tag: "pending", paid: false },
+      events: [{ _tag: "pay" }, { _tag: "confirm" }],
+    }),
+  ).toEqual({
+    _tag: "incomplete",
+    states: 1,
+    unreached: ["cart", "done"],
+    stuck: ["pending"],
+  })
+})
+
+test("supports state-dependent `events` function", () => {
+  type Confirm =
+    | { readonly _tag: "idle" }
+    | { readonly _tag: "pending"; readonly token: string }
+    | { readonly _tag: "done" }
+  type ConfirmEvent =
+    | { readonly _tag: "start" }
+    | { readonly _tag: "confirm"; readonly token: string }
+  const confirm = machine<Confirm, ConfirmEvent>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["pending"], on: { start: () => ({ _tag: "pending", token: "tok-42" }) } },
+      pending: {
+        to: ["done"],
+        on: {
+          confirm: (state, event) => (event.token === state.token ? { _tag: "done" } : state),
+        },
+      },
+      done: { to: [] },
+    },
+  })
+
+  expect(
+    verify(confirm, {
+      events: (state) =>
+        state._tag === "pending"
+          ? [
+              { _tag: "confirm", token: state.token },
+              { _tag: "confirm", token: "wrong" },
+            ]
+          : [{ _tag: "start" }],
+    }),
+  ).toEqual({ _tag: "verified", states: 3 })
 })
 
 test("counts states equal up to key order once", () => {
@@ -162,7 +221,7 @@ test("counts states equal up to key order once", () => {
     },
   })
 
-  expect(verify(dial, { events: [{ _tag: "turn" }, { _tag: "twist" }] })).toMatchObject({
+  expect(verify(dial, { events: [{ _tag: "turn" }, { _tag: "twist" }] })).toEqual({
     _tag: "verified",
     states: 2,
   })

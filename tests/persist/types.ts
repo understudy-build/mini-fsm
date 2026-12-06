@@ -3,39 +3,59 @@
 import { expectTypeOf } from "vitest"
 import { z } from "zod"
 
-import { useMachine as useReact } from "../../src/adapters/react.ts"
-import { createMachine as createSolid } from "../../src/adapters/solid.ts"
-import { createMachine as createSvelte } from "../../src/adapters/svelte.ts"
-import { useMachine as useVue } from "../../src/adapters/vue.ts"
+import { useActor as useReactActor, useMachine as useReact } from "../../src/adapters/react.ts"
+import {
+  createActor as createSolidActor,
+  createMachine as createSolid,
+} from "../../src/adapters/solid.ts"
+import {
+  createActor as createSvelteActor,
+  createMachine as createSvelte,
+} from "../../src/adapters/svelte.ts"
+import { useActor as useVueActor, useMachine as useVue } from "../../src/adapters/vue.ts"
 import { actor, type Slot, type Tagged } from "../../src/index.ts"
 import { createPersister } from "../../src/persist.ts"
-import { CartEffect, CartZod, shop, type Cart } from "../shop.ts"
+import { CartEffect, CartZod, cartMachine, type Cart } from "../shop.ts"
 
 const persist = createPersister(undefined)
-const cart = shop(() => {})
+const noop = () => {}
 type Resumable = Exclude<Cart, { _tag: "paid" }>
 
-// The slot loads what the schema decodes, and saves any tagged state, `paid` included.
+// The slot loads what the schema decodes, saves any tagged state, and exposes `clear`.
 expectTypeOf(persist("cart", CartEffect).load).returns.toEqualTypeOf<Resumable | undefined>()
 expectTypeOf(persist("cart", CartZod).save).parameter(0).toEqualTypeOf<Tagged>()
+expectTypeOf(persist("cart", CartZod).clear).toEqualTypeOf<() => void>()
 
 // Schemas that leave out `paid` fit the machine without a cast.
-actor(cart, persist("cart", CartZod))
-actor(cart, persist("cart", CartEffect))
-useReact(cart, persist("cart", CartZod))
-useVue(cart, persist("cart", CartZod))
-createSolid(cart, persist("cart", CartEffect))
-createSvelte(cart, persist("cart", CartEffect))
+actor(cartMachine, { slot: persist("cart", CartZod), onOutput: noop })
+actor(cartMachine, { slot: persist("cart", CartEffect), onOutput: noop })
+useReact(cartMachine, { slot: persist("cart", CartZod), onOutput: noop })
+useVue(cartMachine, { slot: persist("cart", CartZod), onOutput: noop })
+createSolid(cartMachine, { slot: persist("cart", CartEffect), onOutput: noop })
+createSvelte(cartMachine, { slot: persist("cart", CartEffect), onOutput: noop })
 
-// `from` still takes a state, and the adapters still infer `State` from the machine.
-expectTypeOf(useReact(cart, { _tag: "paid" })[0]).toEqualTypeOf<Cart>()
+// `initial` and `slot` can be combined, and `useActor` / `createActor` preserve `State`.
+const shared = actor(cartMachine, {
+  initial: { _tag: "cart", items: 3 },
+  slot: persist("cart", CartZod, { version: 2 }),
+  onOutput: noop,
+})
+expectTypeOf(useReactActor(shared)[0]).toEqualTypeOf<Cart>()
+expectTypeOf(useVueActor(shared)[0].value).toEqualTypeOf<Cart>()
+expectTypeOf(createSolidActor(shared)[0]()).toEqualTypeOf<Cart>()
+expectTypeOf(createSvelteActor(shared).state).toEqualTypeOf<Cart>()
 
-// @ts-expect-error the schema decodes a state the machine doesn't have
-actor(cart, persist("cart", z.object({ _tag: z.literal("lost") })))
+// `initial` still takes a state, and adapters still infer `State` from the machine.
+expectTypeOf(
+  useReact(cartMachine, { initial: { _tag: "paid" }, onOutput: noop })[0],
+).toEqualTypeOf<Cart>()
+
+// @ts-expect-error the schema decodes a state the machine does not have
+actor(cartMachine, { slot: persist("cart", z.object({ _tag: z.literal("lost") })), onOutput: noop })
 
 const partial: Slot<Resumable> = { load: () => undefined, save: () => {} }
 // @ts-expect-error a hand-built slot whose `save` only takes some states would miss `paid`
-actor(cart, partial)
+actor(cartMachine, { slot: partial, onOutput: noop })
 
 // @ts-expect-error the schema must decode a tagged state
 persist("cart", z.number())
