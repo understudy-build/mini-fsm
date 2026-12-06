@@ -1,5 +1,29 @@
 # @understudy-build/mini-fsm
 
+## 0.6.0
+
+### Minor Changes
+
+- [#12](https://github.com/understudy-build/mini-fsm/pull/12) [`e4b9580`](https://github.com/understudy-build/mini-fsm/commit/e4b958076948bb251da1b2b28a3833d39d3da048) Thanks [@nicolastoulemont](https://github.com/nicolastoulemont)! - The handler's third argument is now `emit`: `(state, event, emit) =>`. It works as `after` did: it queues an output, `transition` collects it into `step.outputs`, and only the actor runs it. The new name matches the `outputs` it fills.
+
+  Breaking changes:
+
+  - The `After` type is now `Emit`.
+  - Calling `emit` once its handler has returned throws ``"`emit` was called once its handler returned"``.
+
+- [#14](https://github.com/understudy-build/mini-fsm/pull/14) [`4c74e3a`](https://github.com/understudy-build/mini-fsm/commit/4c74e3aad37a9a7c2fe29731608d08388238a6b7) Thanks [@nicolastoulemont](https://github.com/nicolastoulemont)! - Redesign the core, `/persist`, `/verify`, and framework adapter APIs for stronger compile-time invariants, typed outputs, shared actors, and safer persistence.
+
+  Breaking changes:
+
+  - Rename state `enter` / `reenter` and `machine.enter` to `run` / `restart` and `machine.run` (which now returns `Promise<void>`). `machine` throws at construction time if `restart` names an unhandled event, forbids self-tags in `to`, and forbids `catch` without `run`.
+  - Make `emit` carry typed data via an optional third type parameter `machine<State, Event, Output = never>()`. Machines that declare `Output` require `onOutput` on `actor` and adapters; machines without `Output` omit `emit` from handlers.
+  - Replace `actor(machine, from?)` and adapter `from?` with an options object `{ initial?, slot?, onStep?, onOutput? }`. `Actor` now exposes `initial` and `can(event, at?)`.
+  - Add top-level `on` handlers on `machine`, narrowed `transition(state, event)` return types, and exported `Of`, `StateOf`, `EventOf`, and `OutputOf` type helpers.
+  - Add `IllegalTransition.event` and set `IllegalTransition.name = "IllegalTransition"`.
+  - In `/persist`: accept `"local"` and `"session"` targets (SSR- and `SecurityError`-safe), allow per-key `{ version }` overrides, rename `discard` to `onDiscard`, add `load` and `json.error` discard reasons, clear keys automatically when saving states outside the schema, and expose `clear()` on slots.
+  - In `/verify`: return `{ _tag: "incomplete", states, unreached, stuck }` when any state is unreached or stuck so `verified` guarantees full coverage; add `from`, `maxStates` (`partial` now carries `reason` and `limit`), and state-dependent `events(state)`.
+  - Add `useActor` (React, Vue) and `createActor` (Solid, Svelte), add Vue `effectScope` support, and skip `slot` reads during Vue and Solid SSR.
+
 ## 0.5.0
 
 ### Minor Changes
