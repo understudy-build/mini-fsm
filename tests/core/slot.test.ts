@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
 
 import { actor, type Slot } from "../../src/index.ts"
-import { shop, type Cart } from "../shop.ts"
+import { cartMachine, formatOutput, shop, type Cart } from "../shop.ts"
 
 /** A slot over one saved value that records every save. */
 const memory = (saved?: Cart) => {
@@ -10,15 +10,16 @@ const memory = (saved?: Cart) => {
   return { slot, saves }
 }
 
-test("restores the saved state without running outputs, and starts its effect on the first subscribe", () => {
+test("restores the saved state without running outputs, and starts its activity on the first subscribe", () => {
   const lines: Array<string> = []
   const { slot, saves } = memory({ _tag: "paying", items: 2 })
 
   const running = actor(
-    shop((line) => lines.push(line)),
-    slot,
+    shop(() => lines.push("charge")),
+    { slot, onOutput: (output) => lines.push(formatOutput(output)) },
   )
   expect(running.get()).toEqual({ _tag: "paying", items: 2 })
+  expect(running.initial).toEqual({ _tag: "cart", items: 0 })
   expect(lines).toEqual([])
 
   running.subscribe(() => {})
@@ -26,23 +27,25 @@ test("restores the saved state without running outputs, and starts its effect on
   expect(saves).toEqual([])
 })
 
-test("an empty slot starts from `initial`", () => {
+test("an empty slot falls back to `options.initial`, then `machine.initial`", () => {
   const { slot } = memory()
 
+  expect(actor(cartMachine, { slot, onOutput: () => {} }).get()).toEqual({ _tag: "cart", items: 0 })
   expect(
-    actor(
-      shop(() => {}),
+    actor(cartMachine, {
+      initial: { _tag: "cart", items: 5 },
       slot,
-    ).get(),
-  ).toEqual({ _tag: "cart", items: 0 })
+      onOutput: () => {},
+    }).get(),
+  ).toEqual({ _tag: "cart", items: 5 })
 })
 
-test("a send with no subscribers saves the new state and starts no effect", () => {
+test("a send with no subscribers saves the new state and starts no activity", () => {
   const lines: Array<string> = []
   const { slot, saves } = memory()
   const running = actor(
-    shop((line) => lines.push(line)),
-    slot,
+    shop(() => lines.push("charge")),
+    { slot, onOutput: (output) => lines.push(formatOutput(output)) },
   )
 
   running.send({ _tag: "add" })
@@ -57,10 +60,7 @@ test("a send with no subscribers saves the new state and starts no effect", () =
 
 test("a refused or ignored event saves nothing", () => {
   const { slot, saves } = memory()
-  const running = actor(
-    shop(() => {}),
-    slot,
-  )
+  const running = actor(cartMachine, { slot, onOutput: () => {} })
 
   running.send({ _tag: "pay" }) // refused: the cart is empty
   running.send({ _tag: "confirm" }) // ignored: `cart` has no handler
@@ -68,15 +68,19 @@ test("a refused or ignored event saves nothing", () => {
   expect(saves).toEqual([])
 })
 
-test("saves before the listeners and outputs run", () => {
+test("saves before `onStep`, listeners, and outputs run", () => {
   const lines: Array<string> = []
   const slot: Slot<Cart> = {
     load: () => undefined,
     save: (state) => void lines.push(`save: ${state._tag}`),
   }
   const running = actor(
-    shop((line) => lines.push(line)),
-    slot,
+    shop(() => lines.push("charge")),
+    {
+      slot,
+      onStep: ({ event, step }) => lines.push(`step: ${event._tag} -> ${step._tag}`),
+      onOutput: (output) => lines.push(formatOutput(output)),
+    },
   )
   running.subscribe((state) => lines.push(`listener: ${state._tag}`))
 
@@ -86,9 +90,11 @@ test("saves before the listeners and outputs run", () => {
   expect(lines).toEqual([
     "listener: cart",
     "save: cart",
+    "step: add -> stayed",
     "listener: cart",
     "toast: Added",
     "save: paying",
+    "step: pay -> entered",
     "listener: paying",
     "toast: Paying",
     "track: pay",
@@ -96,7 +102,7 @@ test("saves before the listeners and outputs run", () => {
   ])
 })
 
-test("a save that throws comes out of `send`, and the state stays committed and its effect starts", () => {
+test("a save that throws comes out of `send`, and the state stays committed and its activity starts", () => {
   const lines: Array<string> = []
   const full = new DOMException("Quota exceeded", "QuotaExceededError")
   const slot: Slot<Cart> = {
@@ -106,8 +112,8 @@ test("a save that throws comes out of `send`, and the state stays committed and 
     },
   }
   const running = actor(
-    shop((line) => lines.push(line)),
-    slot,
+    shop(() => lines.push("charge")),
+    { slot, onOutput: (output) => lines.push(formatOutput(output)) },
   )
   running.subscribe(() => {})
 

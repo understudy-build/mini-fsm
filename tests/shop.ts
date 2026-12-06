@@ -11,26 +11,29 @@ export type CartEvent =
   | { readonly _tag: "add" }
   | { readonly _tag: "pay" }
   | { readonly _tag: "confirm" }
+export type CartOutput =
+  | { readonly _tag: "toast"; readonly message: string }
+  | { readonly _tag: "track"; readonly event: string }
 
-// A factory machine: its handlers queue calls to the dependencies it closes over.
-export const shop = (log: (line: string) => void) =>
-  machine<Cart, CartEvent>()({
+// Static pure machine: one-shot effects are typed outputs, and `paying.run` can be wired or static.
+export const shop = (charge: () => void = () => {}) =>
+  machine<Cart, CartEvent, CartOutput>()({
     initial: { _tag: "cart", items: 0 },
     states: {
       cart: {
         to: ["paying"],
         on: {
           add: (state, _, emit) => {
-            emit(() => log("toast: Added"))
+            emit({ _tag: "toast", message: "Added" })
             return { ...state, items: state.items + 1 }
           },
           pay: (state, _, emit) => {
             if (state.items === 0) {
-              emit(() => log("toast: Your cart is empty"))
+              emit({ _tag: "toast", message: "Your cart is empty" })
               return state
             }
-            emit(() => log("toast: Paying"))
-            emit(() => log("track: pay"))
+            emit({ _tag: "toast", message: "Paying" })
+            emit({ _tag: "track", event: "pay" })
             return { _tag: "paying", items: state.items }
           },
         },
@@ -38,11 +41,26 @@ export const shop = (log: (line: string) => void) =>
       paying: {
         to: ["paid"],
         on: { confirm: () => ({ _tag: "paid" }) },
-        enter: () => log("charge"),
+        run: () => charge(),
       },
       paid: { to: [] },
     },
   })
+
+export const cartMachine = shop()
+
+export const formatOutput = (output: CartOutput): string => {
+  switch (output._tag) {
+    case "toast":
+      return `toast: ${output.message}`
+    case "track":
+      return `track: ${output.event}`
+    default: {
+      const unreachable: never = output
+      throw new Error(`Unhandled output: ${JSON.stringify(unreachable)}`)
+    }
+  }
+}
 
 // What a reload may resume: `paid` is left out, so a finished order starts a new cart.
 export const CartZod = z.discriminatedUnion("_tag", [

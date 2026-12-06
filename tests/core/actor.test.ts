@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest"
 
-import { actor, machine } from "../../src/index.ts"
-import { searchMachine, type State } from "../search.ts"
+import { actor, IllegalTransition, machine, type StepRecord } from "../../src/index.ts"
+import { searchMachine, type Event, type State } from "../search.ts"
 import { fakeFetch } from "../utils.ts"
 
 afterEach(() => {
@@ -22,7 +22,7 @@ test("ignores an event the current state does not handle", () => {
   expect(seen).toEqual([{ _tag: "idle" }])
 })
 
-test("runs no effect until someone subscribes", async () => {
+test("runs no activity until someone subscribes", async () => {
   const requests = fakeFetch()
   const search = actor(searchMachine)
 
@@ -66,9 +66,38 @@ test("drops a late send from a state the machine already left", async () => {
   expect(search.get()).toEqual({ _tag: "success", query: "ab", items: ["abc"] })
 })
 
-test("the last unsubscribe aborts the running effect", () => {
+test("drops a second synchronous send from `run` once the first leaves the state", () => {
+  type Flow = { _tag: "a" } | { _tag: "b" } | { _tag: "c" }
+  type FlowEvent = { _tag: "goB" } | { _tag: "goC" } | { _tag: "goA" }
+  const flow = machine<Flow, FlowEvent>()({
+    initial: { _tag: "a" },
+    states: {
+      a: { to: ["b"], on: { goB: () => ({ _tag: "b" }) } },
+      b: {
+        to: ["c"],
+        on: { goC: () => ({ _tag: "c" }) },
+        run: (_, { send }) => {
+          send({ _tag: "goC" })
+          // Sent synchronously from `b` before `goC` runs: must drop once `goC` leaves `b`.
+          send({ _tag: "goA" })
+        },
+      },
+      c: { to: ["a"], on: { goA: () => ({ _tag: "a" }) } },
+    },
+  })
+  const running = actor(flow)
+  const seen: Array<string> = []
+  running.subscribe((state) => seen.push(state._tag))
+
+  running.send({ _tag: "goB" })
+
+  expect(running.get()).toEqual({ _tag: "c" })
+  expect(seen).toEqual(["a", "b", "c"])
+})
+
+test("the last unsubscribe aborts the running activity", () => {
   const requests = fakeFetch()
-  const search = actor(searchMachine, { _tag: "loading", query: "ts" })
+  const search = actor(searchMachine, { initial: { _tag: "loading", query: "ts" } })
   const stopFirst = search.subscribe(() => {})
   const stopSecond = search.subscribe(() => {})
 
@@ -78,7 +107,7 @@ test("the last unsubscribe aborts the running effect", () => {
   expect(requests[0]!.signal.aborted).toBe(true)
 })
 
-test("a listener that unsubscribes as the machine enters a state leaves no effect running", async () => {
+test("a listener that unsubscribes as the machine enters a state leaves no activity running", async () => {
   const requests = fakeFetch()
   const search = actor(searchMachine)
   const stop = search.subscribe((state) => {
@@ -96,7 +125,7 @@ test("a listener that unsubscribes as the machine enters a state leaves no effec
   expect(search.get()).toEqual({ _tag: "success", query: "ts", items: ["typescript"] })
 })
 
-test("a listener that hands over to another one during a step starts one effect", () => {
+test("a listener that hands over to another one during a step starts one activity", () => {
   const requests = fakeFetch()
   const search = actor(searchMachine)
   const stop = search.subscribe((state) => {
@@ -111,7 +140,7 @@ test("a listener that hands over to another one during a step starts one effect"
   expect(requests[0]!.signal.aborted).toBe(false)
 })
 
-test("a send from inside an effect waits for the current step, so listeners see every state in order", () => {
+test("a send from inside `run` waits for the current step, so listeners see every state in order", () => {
   type Light = { _tag: "red" } | { _tag: "green" } | { _tag: "yellow" }
   const light = machine<Light, { _tag: "next" }>()({
     initial: { _tag: "red" },
@@ -121,7 +150,7 @@ test("a send from inside an effect waits for the current step, so listeners see 
       green: {
         to: ["yellow"],
         on: { next: () => ({ _tag: "yellow" }) },
-        enter: (_, { send }) => send({ _tag: "next" }),
+        run: (_, { send }) => send({ _tag: "next" }),
       },
       yellow: { to: [] },
     },
@@ -156,7 +185,7 @@ test("exposes the graph each state declared", () => {
   })
 })
 
-test("throws when a handler the compiler can't see leaves the graph", () => {
+test("throws when a handler the compiler cannot see leaves the graph", () => {
   type Door = { readonly _tag: "open" } | { readonly _tag: "closed" }
   const door = machine<Door, { readonly _tag: "push" }>()({
     initial: { _tag: "open" },
@@ -167,12 +196,56 @@ test("throws when a handler the compiler can't see leaves the graph", () => {
     },
   })
 
+  expect(() => door.transition({ _tag: "open" }, { _tag: "push" })).toThrow(IllegalTransition)
   expect(() => door.transition({ _tag: "open" }, { _tag: "push" })).toThrow(
-    expect.objectContaining({ _tag: "IllegalTransition", from: "open", to: "closed" }),
+    expect.objectContaining({
+      _tag: "IllegalTransition",
+      name: "IllegalTransition",
+      from: "open",
+      to: "closed",
+      event: "push",
+      message: "open cannot move to closed on push",
+    }),
   )
 })
 
-test("a same-tag update keeps the running effect", () => {
+test("throws eagerly when `restart` names an event the state does not handle", () => {
+  type Door = { _tag: "open" } | { _tag: "closed" }
+  expect(() =>
+    machine<Door, { _tag: "push" }>()({
+      initial: { _tag: "open" },
+      states: {
+        open: { to: ["closed"], restart: ["push"] },
+        closed: { to: [] },
+      },
+    }),
+  ).toThrow('State "open" lists "push" in `restart`, but has no handler for it')
+})
+
+test("a state's own `on` overrides a top-level `on` handler", () => {
+  type Mode = { _tag: "a"; n: number } | { _tag: "b"; n: number }
+  const mode = machine<Mode, { _tag: "ping" }>()({
+    initial: { _tag: "a", n: 0 },
+    on: { ping: () => ({ _tag: "a", n: 10 }) },
+    states: {
+      a: { to: ["b"], on: { ping: (state) => ({ _tag: "b", n: state.n + 1 }) } },
+      b: { to: ["a"] },
+    },
+  })
+
+  expect(mode.transition({ _tag: "a", n: 0 }, { _tag: "ping" })).toEqual({
+    _tag: "entered",
+    state: { _tag: "b", n: 1 },
+    outputs: [],
+  })
+  expect(mode.transition({ _tag: "b", n: 1 }, { _tag: "ping" })).toEqual({
+    _tag: "entered",
+    state: { _tag: "a", n: 10 },
+    outputs: [],
+  })
+})
+
+test("a same-tag update keeps the running activity", () => {
   type Upload = { _tag: "uploading"; pct: number } | { _tag: "done" }
   const started: Array<AbortSignal> = []
   const upload = machine<Upload, { _tag: "progress"; pct: number }>()({
@@ -181,7 +254,7 @@ test("a same-tag update keeps the running effect", () => {
       uploading: {
         to: ["done"],
         on: { progress: (state, event) => ({ ...state, pct: event.pct }) },
-        enter: (_, { signal }) => {
+        run: (_, { signal }) => {
           started.push(signal)
         },
       },
@@ -209,7 +282,41 @@ test("a failed request becomes the event `catch` returns", async () => {
   expect(search.get()).toEqual({ _tag: "failure", query: "ts", error: "Error: Malformed response" })
 })
 
-test("an effect that throws synchronously still leaves listeners on the current state", async () => {
+test("`machine.run` returns a Promise that settles once the activity finishes", async () => {
+  const requests = fakeFetch()
+  const sent: Array<Event> = []
+  const controller = new AbortController()
+
+  const done = searchMachine.run(
+    { _tag: "loading", query: "ts" },
+    { send: (event) => sent.push(event), signal: controller.signal },
+  )
+  requests[0]!.respond(["typescript"])
+  await done
+
+  expect(sent).toEqual([{ _tag: "resolve", items: ["typescript"] }])
+})
+
+test("`machine.run` rejects when the activity fails without `catch`", async () => {
+  type Job = { _tag: "working" }
+  const job = machine<Job, { _tag: "done" }>()({
+    initial: { _tag: "working" },
+    states: {
+      working: {
+        to: [],
+        run: async () => {
+          throw new Error("boom")
+        },
+      },
+    },
+  })
+
+  await expect(
+    job.run({ _tag: "working" }, { send: () => {}, signal: new AbortController().signal }),
+  ).rejects.toThrow("boom")
+})
+
+test("an activity that throws synchronously still leaves listeners on the current state", async () => {
   type Door = { _tag: "open" } | { _tag: "closed" }
   const door = machine<Door, { _tag: "push" } | { _tag: "jammed" }>()({
     initial: { _tag: "open" },
@@ -217,7 +324,7 @@ test("an effect that throws synchronously still leaves listeners on the current 
       open: { to: ["closed"], on: { push: () => ({ _tag: "closed" }) } },
       closed: {
         to: [],
-        enter: () => {
+        run: () => {
           throw new Error("motor")
         },
         catch: () => ({ _tag: "jammed" }),
@@ -235,7 +342,7 @@ test("an effect that throws synchronously still leaves listeners on the current 
   expect(seen).toEqual(["open", "closed"])
 })
 
-test("a subscriber sees the initial state before its effect moves on", () => {
+test("a subscriber sees the initial state before its activity moves on", () => {
   type Boot = { _tag: "checking" } | { _tag: "ready" }
   const boot = machine<Boot, { _tag: "ok" }>()({
     initial: { _tag: "checking" },
@@ -243,7 +350,7 @@ test("a subscriber sees the initial state before its effect moves on", () => {
       checking: {
         to: ["ready"],
         on: { ok: () => ({ _tag: "ready" }) },
-        enter: (_, { send }) => send({ _tag: "ok" }),
+        run: (_, { send }) => send({ _tag: "ok" }),
       },
       ready: { to: [] },
     },
@@ -261,7 +368,22 @@ test("transition reports an event the state has no handler for", () => {
   })
 })
 
-test("a listener that throws during an effect's send is reported, not turned into the effect's failure", async () => {
+test("`onStep` observes ignored, refused, stayed, and entered steps", () => {
+  const records: Array<StepRecord<State, Event>> = []
+  const search = actor(searchMachine, { onStep: (record) => records.push(record) })
+
+  search.send({ _tag: "resolve", items: [] })
+  search.send({ _tag: "search", query: "ts" })
+  search.send({ _tag: "resolve", items: ["a"] })
+
+  expect(records.map((r) => [r.prev._tag, r.event._tag, r.step._tag])).toEqual([
+    ["idle", "resolve", "ignored"],
+    ["idle", "search", "entered"],
+    ["loading", "resolve", "entered"],
+  ])
+})
+
+test("a listener that throws during an activity's send is reported, not turned into the activity's failure", async () => {
   type Upload =
     | { _tag: "uploading"; pct: number }
     | { _tag: "done" }
@@ -278,7 +400,7 @@ test("a listener that throws during an effect's send is reported, not turned int
           progress: (state, event) => ({ ...state, pct: event.pct }),
           fail: (_, event) => ({ _tag: "failed", error: event.error }),
         },
-        enter: async (_, { send }) => {
+        run: async (_, { send }) => {
           await Promise.resolve()
           send({ _tag: "progress", pct: 50 })
         },
@@ -327,9 +449,10 @@ test("cannot take an event the state ignores or a guard refuses", () => {
 
   const running = actor(door)
   expect(running.can({ _tag: "push" })).toBe(false)
+  expect(running.can({ _tag: "push" }, { _tag: "closed", locked: false })).toBe(true)
 })
 
-test("a guard that returns `state` refuses, even for a `reenter` event", () => {
+test("a guard that returns `state` refuses, even for a `restart` event", () => {
   type Dial = { _tag: "on"; level: number }
   const dial = machine<Dial, { _tag: "turn"; level: number }>()({
     initial: { _tag: "on", level: 1 },
@@ -339,7 +462,7 @@ test("a guard that returns `state` refuses, even for a `reenter` event", () => {
         on: {
           turn: (state, event) => (event.level > 3 ? state : { ...state, level: event.level }),
         },
-        reenter: ["turn"],
+        restart: ["turn"],
       },
     },
   })

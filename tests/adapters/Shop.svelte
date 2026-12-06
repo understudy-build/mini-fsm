@@ -1,8 +1,8 @@
 <script lang="ts">
   import { createMachine } from '../../src/adapters/svelte.ts'
-  import { shop } from '../shop.ts'
+  import { cartMachine } from '../shop.ts'
 
-  const cart = createMachine(shop(() => {}))
+  const cart = createMachine(cartMachine, { onOutput: () => {} })
 </script>
 
 <button type="button" onclick={() => cart.send({ _tag: 'add' })}>Add</button>

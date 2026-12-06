@@ -1,22 +1,19 @@
 import { createSubscriber } from "svelte/reactivity"
 
-import { actor, type Machine, type Slot, type Tagged } from "../index.ts"
+import { actor, type Actor, type ActorArgs, type Machine, type Tagged } from "../index.ts"
 
 /**
- * Effects run while an effect or template reads `state` or calls `can`, so server rendering never
- * runs them. Read `state` from the object; destructuring it copies one value and loses reactivity.
- * Svelte has no public way to tell hydration apart, so a slot's saved state renders while hydrating,
- * and Svelte repairs the server's markup where it differs.
+ * Subscribes Svelte 5 runes to an existing `actor`. Activities run while an effect or template
+ * reads `state` or calls `can`, so server rendering never runs them. Read `state` from the object;
+ * destructuring it copies one value and loses reactivity.
  */
-export const createMachine = <S extends Tagged, E extends Tagged>(
-  machine: Machine<S, E>,
-  from?: NoInfer<S | Slot<S>>,
+export const createActor = <S extends Tagged, E extends Tagged>(
+  running: Actor<S, E>,
 ): {
   readonly state: S
   readonly send: (event: E) => void
   readonly can: (event: E) => boolean
 } => {
-  const running = actor(machine, from)
   const track = createSubscriber((update) => running.subscribe(update))
   return {
     get state(): S {
@@ -29,4 +26,19 @@ export const createMachine = <S extends Tagged, E extends Tagged>(
       return running.can(event)
     },
   }
+}
+
+/**
+ * Creates an actor for `fsm` and binds it to Svelte 5 runes.
+ */
+export const createMachine = <S extends Tagged, E extends Tagged, O = never>(
+  fsm: Machine<S, E, O>,
+  ...[options]: ActorArgs<S, E, O>
+): {
+  readonly state: S
+  readonly send: (event: E) => void
+  readonly can: (event: E) => boolean
+} => {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  return createActor(actor(fsm, ...([options] as unknown as ActorArgs<S, E, O>)))
 }

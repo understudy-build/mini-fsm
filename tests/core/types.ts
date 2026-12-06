@@ -4,8 +4,17 @@
 import type { Readable } from "svelte/store"
 import { expectTypeOf } from "vitest"
 
-import { actor, machine } from "../../src/index.ts"
-import { searchMachine, type State } from "../search.ts"
+import {
+  actor,
+  machine,
+  type EventOf,
+  type Machine,
+  type Of,
+  type OutputOf,
+  type StateOf,
+} from "../../src/index.ts"
+import { searchMachine, type Event, type State } from "../search.ts"
+import { cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
 
 type Door = { _tag: "open" } | { _tag: "closed"; locked: boolean } | { _tag: "welded" }
 type Push = { _tag: "push" } | { _tag: "weld" }
@@ -18,7 +27,42 @@ expectTypeOf(actor(searchMachine)).toExtend<Readable<State>>()
 // The graph keeps each state's literal exits.
 expectTypeOf(searchMachine.graph.idle).toEqualTypeOf<readonly ["loading"]>()
 
-// A guard returns `state` to ignore an event, and a final state may still update itself.
+// Exported type helpers extract unions from machines and actors.
+expectTypeOf<StateOf<typeof searchMachine>>().toEqualTypeOf<State>()
+expectTypeOf<EventOf<typeof searchMachine>>().toEqualTypeOf<Event>()
+expectTypeOf<OutputOf<typeof searchMachine>>().toEqualTypeOf<never>()
+expectTypeOf<OutputOf<typeof cartMachine>>().toEqualTypeOf<CartOutput>()
+expectTypeOf<StateOf<ReturnType<typeof actor<Cart, CartEvent, CartOutput>>>>().toEqualTypeOf<Cart>()
+expectTypeOf<
+  EventOf<ReturnType<typeof actor<Cart, CartEvent, CartOutput>>>
+>().toEqualTypeOf<CartEvent>()
+expectTypeOf<Of<State, "loading">>().toEqualTypeOf<{
+  readonly _tag: "loading"
+  readonly query: string
+}>()
+
+// Narrowed `transition` return type from a narrowed state.
+const idleStep = searchMachine.transition({ _tag: "idle" }, { _tag: "search", query: "ts" })
+if (idleStep._tag === "entered" || idleStep._tag === "stayed") {
+  expectTypeOf(idleStep.state).toEqualTypeOf<Of<State, "idle" | "loading">>()
+}
+
+// Specific machines still assign to wide `Machine<S, E>`.
+const acceptWide = <S extends { readonly _tag: string }, E extends { readonly _tag: string }>(
+  _m: Machine<S, E>,
+) => {}
+acceptWide(searchMachine)
+
+// `onOutput` is required when `O` is declared, and disallowed when `O` is `never`.
+// @ts-expect-error cartMachine declares CartOutput so `options.onOutput` is required
+actor(cartMachine)
+// @ts-expect-error cartMachine requires `onOutput` in options
+actor(cartMachine, {})
+actor(cartMachine, { onOutput: (output) => expectTypeOf(output).toEqualTypeOf<CartOutput>() })
+// @ts-expect-error searchMachine emits no outputs so `onOutput` is disallowed
+actor(searchMachine, { onOutput: () => {} })
+
+// A guard returns `state` to refuse an event, and a final state may still update itself.
 door({
   initial: { _tag: "open" },
   states: {
@@ -49,8 +93,18 @@ door({
 door({
   initial: { _tag: "open" },
   states: {
-    // @ts-expect-error `to` only names states: `clsoed` is not one
+    // @ts-expect-error `to` only names other states: `clsoed` is not one
     open: { to: ["clsoed"] },
+    closed: { to: [] },
+    welded: { to: [] },
+  },
+})
+
+door({
+  initial: { _tag: "open" },
+  states: {
+    // @ts-expect-error a state cannot list itself in `to`
+    open: { to: ["open"] },
     closed: { to: [] },
     welded: { to: [] },
   },
@@ -71,7 +125,7 @@ door({
   states: {
     open: { to: [] },
     closed: { to: [] },
-    // @ts-expect-error a final state can't leave
+    // @ts-expect-error a final state cannot leave
     welded: { to: [], on: { push: () => ({ _tag: "open" }) } },
   },
 })
@@ -89,9 +143,32 @@ door({
 door({
   initial: { _tag: "open" },
   states: {
-    // @ts-expect-error `reenter` only names events: `pull` is not one
-    open: { to: [], reenter: ["pull"] },
+    // @ts-expect-error `restart` only names events: `pull` is not one
+    open: { to: [], restart: ["pull"] },
     closed: { to: [] },
+    welded: { to: [] },
+  },
+})
+
+door({
+  initial: { _tag: "open" },
+  states: {
+    // @ts-expect-error `catch` is not allowed without `run`
+    open: { to: [], catch: () => ({ _tag: "push" }) },
+    closed: { to: [] },
+    welded: { to: [] },
+  },
+})
+
+door({
+  initial: { _tag: "open" },
+  on: {
+    // @ts-expect-error `welded` has `to: []`, so a top-level handler cannot move to `closed`
+    push: () => ({ _tag: "closed", locked: false }),
+  },
+  states: {
+    open: { to: ["closed"] },
+    closed: { to: ["open"] },
     welded: { to: [] },
   },
 })

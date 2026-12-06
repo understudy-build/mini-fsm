@@ -5,10 +5,11 @@ import { hydrateRoot } from "react-dom/client"
 import { renderToString } from "react-dom/server"
 import { afterEach, expect, test, vi } from "vitest"
 
-import { useMachine } from "../../src/adapters/react.ts"
+import { useActor, useMachine } from "../../src/adapters/react.ts"
+import { actor, type Actor } from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
 import { searchMachine, type State } from "../search.ts"
-import { CartZod, shop } from "../shop.ts"
+import { CartZod, cartMachine, formatOutput, shop, type Cart, type CartEvent } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 
 afterEach(() => {
@@ -20,7 +21,7 @@ afterEach(() => {
 })
 
 const Search = ({ initial }: { initial?: State }) => {
-  const [state, send] = useMachine(searchMachine, initial)
+  const [state, send] = useMachine(searchMachine, initial ? { initial } : undefined)
   return (
     <div>
       <button type="button" onClick={() => send({ _tag: "search", query: "ts" })}>
@@ -71,8 +72,10 @@ test("StrictMode remount aborts the first request and keeps the second", async (
 })
 
 const Shop = ({ log }: { log: (line: string) => void }) => {
-  const cart = useMemo(() => shop(log), [log])
-  const [state, send, can] = useMachine(cart)
+  const cart = useMemo(() => shop(() => log("charge")), [log])
+  const [state, send, can] = useMachine(cart, {
+    onOutput: (output) => log(formatOutput(output)),
+  })
   return (
     <div>
       <button type="button" onClick={() => send({ _tag: "add" })}>
@@ -96,7 +99,7 @@ test("a control follows what the machine can take", () => {
   expect(pay).toHaveProperty("disabled", false)
 })
 
-test("a machine rebuilt by `useMemo` keeps the state and runs the next step through its new handlers", () => {
+test("inline `onOutput` and a machine rebuilt by `useMemo` stay fresh while keeping state", () => {
   const first: Array<string> = []
   const second: Array<string> = []
   const { rerender } = render(
@@ -115,14 +118,53 @@ test("a machine rebuilt by `useMemo` keeps the state and runs the next step thro
 
   expect(screen.getByText("paying")).toBeTruthy()
   expect(first).toEqual(["toast: Added"])
-  // `enter` runs through the new machine too.
   expect(second).toEqual(["toast: Paying", "track: pay", "charge"])
 })
 
-const cart = shop(() => {})
+const AddButton = ({ target }: { target: Actor<Cart, CartEvent> }) => {
+  const [, send] = useActor(target)
+  return (
+    <button type="button" onClick={() => send({ _tag: "add" })}>
+      Add
+    </button>
+  )
+}
 
-const Cart = ({ persist }: { persist: Persist }) => {
-  const [state] = useMachine(cart, persist("cart", CartZod))
+const Summary = ({ target }: { target: Actor<Cart, CartEvent> }) => {
+  const [state, , can] = useActor(target)
+  return (
+    <div>
+      <p>{state._tag === "paid" ? "Paid" : `${state._tag}: ${state.items}`}</p>
+      <button type="button" disabled={!can({ _tag: "pay" })}>
+        Pay
+      </button>
+    </div>
+  )
+}
+
+test("`useActor` shares one actor across components without a Provider", () => {
+  const shared = actor(cartMachine, { onOutput: () => {} })
+
+  render(
+    <StrictMode>
+      <AddButton target={shared} />
+      <Summary target={shared} />
+    </StrictMode>,
+  )
+  expect(screen.getByText("cart: 0")).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Pay" })).toHaveProperty("disabled", true)
+
+  fireEvent.click(screen.getByRole("button", { name: "Add" }))
+
+  expect(screen.getByText("cart: 1")).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Pay" })).toHaveProperty("disabled", false)
+})
+
+const CartView = ({ persist }: { persist: Persist }) => {
+  const [state] = useMachine(cartMachine, {
+    slot: persist("cart", CartZod),
+    onOutput: () => {},
+  })
   return <p>{state._tag === "paid" ? "Paid" : `${state._tag}: ${state.items} items`}</p>
 }
 
@@ -130,14 +172,14 @@ test("the server renders the state before loading, and hydration then shows the 
   localStorage.setItem("cart", JSON.stringify({ version: 0, state: { _tag: "cart", items: 2 } }))
   const container = document.createElement("div")
   // The server's slot has data too, like a cookie slot or Node's own `localStorage`.
-  container.innerHTML = renderToString(<Cart persist={createPersister(localStorage)} />)
+  container.innerHTML = renderToString(<CartView persist={createPersister(localStorage)} />)
   document.body.append(container)
   expect(container.textContent).toBe("cart: 0 items")
   const recovered: Array<unknown> = []
   const logged = vi.spyOn(console, "error")
 
   const root = await act(async () =>
-    hydrateRoot(container, <Cart persist={createPersister(localStorage)} />, {
+    hydrateRoot(container, <CartView persist={createPersister(localStorage)} />, {
       onRecoverableError: (error) => recovered.push(error),
     }),
   )
