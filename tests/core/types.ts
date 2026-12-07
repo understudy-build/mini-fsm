@@ -9,9 +9,9 @@ import {
   machine,
   type EventOf,
   type Machine,
-  type Of,
   type OutputOf,
   type StateOf,
+  type Variant,
 } from "../../src/index.ts"
 import { searchMachine, type Event, type State } from "../search.ts"
 import { cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
@@ -36,7 +36,7 @@ expectTypeOf<StateOf<ReturnType<typeof actor<Cart, CartEvent, CartOutput>>>>().t
 expectTypeOf<
   EventOf<ReturnType<typeof actor<Cart, CartEvent, CartOutput>>>
 >().toEqualTypeOf<CartEvent>()
-expectTypeOf<Of<State, "loading">>().toEqualTypeOf<{
+expectTypeOf<Variant<State, "loading">>().toEqualTypeOf<{
   readonly _tag: "loading"
   readonly query: string
 }>()
@@ -44,7 +44,7 @@ expectTypeOf<Of<State, "loading">>().toEqualTypeOf<{
 // Narrowed `transition` return type from a narrowed state.
 const idleStep = searchMachine.transition({ _tag: "idle" }, { _tag: "search", query: "ts" })
 if (idleStep._tag === "entered" || idleStep._tag === "stayed") {
-  expectTypeOf(idleStep.state).toEqualTypeOf<Of<State, "idle" | "loading">>()
+  expectTypeOf(idleStep.state).toEqualTypeOf<Variant<State, "idle" | "loading">>()
 }
 
 // Specific machines still assign to wide `Machine<S, E>`.

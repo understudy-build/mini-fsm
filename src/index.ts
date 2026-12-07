@@ -1,7 +1,7 @@
 export type Tagged = { readonly _tag: string }
 
 /** Narrows a tagged union `U` to the variant(s) whose `_tag` matches `K`. */
-export type Of<U extends Tagged, K extends U["_tag"]> = Extract<U, { readonly _tag: K }>
+export type Variant<U extends Tagged, K extends U["_tag"]> = Extract<U, { readonly _tag: K }>
 
 /** Extracts the `State` union from a `Machine` or `Actor`. */
 export type StateOf<M> = M extends { readonly initial: infer S extends Tagged } ? S : never
@@ -72,8 +72,8 @@ type StateHandler<
   To extends ReadonlyArray<S["_tag"]>,
   T extends E["_tag"],
 > = [O] extends [never]
-  ? (state: Of<S, K>, event: Of<E, T>) => Of<S, K | To[number]>
-  : (state: Of<S, K>, event: Of<E, T>, emit: Emit<O>) => Of<S, K | To[number]>
+  ? (state: Variant<S, K>, event: Variant<E, T>) => Variant<S, K | To[number]>
+  : (state: Variant<S, K>, event: Variant<E, T>, emit: Emit<O>) => Variant<S, K | To[number]>
 
 /** Tags allowed as targets by every state in `G` (De Morgan intersection of `K | G[K]`). */
 type GlobalTargets<S extends Tagged, G extends Graph<S>> = Exclude<
@@ -88,8 +88,8 @@ type GlobalHandler<
   G extends Graph<S>,
   T extends E["_tag"],
 > = [O] extends [never]
-  ? (state: S, event: Of<E, T>) => Of<S, NoInfer<GlobalTargets<S, G>>>
-  : (state: S, event: Of<E, T>, emit: Emit<O>) => Of<S, NoInfer<GlobalTargets<S, G>>>
+  ? (state: S, event: Variant<E, T>) => Variant<S, NoInfer<GlobalTargets<S, G>>>
+  : (state: S, event: Variant<E, T>, emit: Emit<O>) => Variant<S, NoInfer<GlobalTargets<S, G>>>
 
 type Node<
   S extends Tagged,
@@ -117,7 +117,7 @@ type Node<
        * someone subscribes. `signal` aborts when the machine leaves, and `send` reports results
        * as events. One-shot transition effects belong in `emit` instead.
        */
-      readonly run: (state: Of<S, K>, scope: Scope<E>) => void | Promise<void>
+      readonly run: (state: Variant<S, K>, scope: Scope<E>) => void | Promise<void>
       /** Turns an error thrown or rejected by `run` into an event. Without it, the error is unhandled. */
       readonly catch?: (error: unknown) => E
     }
@@ -149,7 +149,7 @@ export type Machine<
   readonly transition: <Current extends S>(
     state: Current,
     event: E,
-  ) => Step<Of<S, Current["_tag"] | G[Current["_tag"]][number]>, O>
+  ) => Step<Variant<S, Current["_tag"] | G[Current["_tag"]][number]>, O>
   /**
    * Whether `event` would change `state`: false when the state has no handler for it or a guard
    * returns `state`. Use it to disable the control that sends the event. Runs no outputs.
