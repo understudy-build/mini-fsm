@@ -1,5 +1,13 @@
 # @understudy-build/mini-fsm
 
+## 0.7.0
+
+### Minor Changes
+
+- [#15](https://github.com/understudy-build/mini-fsm/pull/15) [`065366e`](https://github.com/understudy-build/mini-fsm/commit/065366e5ebde51db441ffabadb8aeda88d299ad6) Thanks [@nicolastoulemont](https://github.com/nicolastoulemont)! - The type helper that narrows a tagged union to the variants with a given tag is now `Variant`: `Variant<State, "loading">` reads as the `loading` variant of `State`.
+
+  Breaking change: `Of` is renamed `Variant`. Replace `Of<U, K>` with `Variant<U, K>`; the type is unchanged.
+
 ## 0.6.0
 
 ### Minor Changes
