@@ -78,12 +78,12 @@ Compile-time checks fail the build when:
 
 At construction time, `machine` throws if `restart` names an event the state does not handle. At runtime, untyped code that returns a tag outside `to` throws `IllegalTransition` (`from`, `to`, `event`).
 
-Use `Of` to type a handler shared across a subset of states (when top-level `on` would conflict with a final state):
+Use `Variant` to type a handler shared across a subset of states (when top-level `on` would conflict with a final state):
 
 ```ts
-import type { Of } from "@understudy-build/mini-fsm"
+import type { Variant } from "@understudy-build/mini-fsm"
 
-const search = (_: State, event: Of<Event, "search">): Of<State, "loading"> => ({
+const search = (_: State, event: Variant<Event, "search">): Variant<State, "loading"> => ({
   _tag: "loading",
   query: event.query,
 })
@@ -381,7 +381,7 @@ There is no context, nesting, or parallel states. All data lives on the state va
 | `actor(machine, options?)`                     | `{ initial, get(), send(event), can(event, at?), subscribe(listener) }`                                       |
 | `Slot<State, Saved = State>`                   | `{ load() => State \| undefined, save(state: Saved), clear?() }`                                              |
 | `IllegalTransition`                            | `Error` with `_tag`, `name`, `from`, `to`, `event`                                                            |
-| `Of`, `StateOf`, `EventOf`, `OutputOf`         | type helpers to narrow variants and extract unions from a `Machine` or `Actor`                                |
+| `Variant`, `StateOf`, `EventOf`, `OutputOf`    | type helpers to narrow variants and extract unions from a `Machine` or `Actor`                                |
 | `/persist` `createPersister(target, options?)` | `(key, schema, { version? }) => PersistedSlot`; `target` is `"local"`, `"session"`, `Storage`, or `undefined` |
 | `/verify` `verify(machine, options)`           | `{ _tag: "verified" \| "incomplete" \| "partial" \| "broken", ... }`                                          |
 | `/react` `useMachine` / `useActor`             | `[state, send, can]`                                                                                          |
