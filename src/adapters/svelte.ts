@@ -45,12 +45,9 @@ export const createMachine = <
   R = never,
 >(
   fsm: Machine<S, E, O, R>,
-  ...[options]: ActorArgs<S, E, O, R>
+  ...args: ActorArgs<S, E, O, R>
 ): {
   readonly state: S
   readonly send: (event: EventInput<E>) => void
   readonly can: (event: EventInput<E>) => boolean
-} => {
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  return createActor(actor(fsm, ...([options] as unknown as ActorArgs<S, E, O, R>)))
-}
+} => createActor(actor(fsm, ...args))

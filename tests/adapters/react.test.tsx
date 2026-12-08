@@ -257,3 +257,30 @@ test("lazy `initial` runs once across re-renders and bare event strings work in 
   fireEvent.click(screen.getByRole("button", { name: "b:cart" }))
   expect(screen.getByRole("button", { name: "b:paying" })).toBeTruthy()
 })
+
+test("getter-form `deps: () => R` stays fresh across React re-renders", () => {
+  const calls: Array<string> = []
+  const View = ({ tag }: { tag: string }) => {
+    const [, send] = useMachine(checkoutMachine, {
+      initial: { _tag: "cart", items: 1 },
+      deps: () => ({
+        charge: () => {
+          calls.push(tag)
+          return new Promise(() => {})
+        },
+      }),
+      onOutput: { toast: () => {}, track: () => {} },
+    })
+    return (
+      <button type="button" onClick={() => send("pay")}>
+        Pay
+      </button>
+    )
+  }
+
+  const { rerender } = render(<View tag="v1" />)
+  rerender(<View tag="v2" />)
+  fireEvent.click(screen.getByRole("button", { name: "Pay" }))
+
+  expect(calls).toEqual(["v2"])
+})

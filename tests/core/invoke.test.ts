@@ -612,3 +612,425 @@ test("conditional `after.ms` pauses when returning `undefined` and resumes when 
   })
   stop()
 })
+
+test("`invoke.key` change on a same-tag event returns `entered`, aborts in-flight invoke, and restarts", async () => {
+  type Query =
+    | { readonly _tag: "loading"; readonly q: string }
+    | { readonly _tag: "done"; readonly q: string; readonly items: ReadonlyArray<string> }
+  const calls: Array<{ readonly q: string; readonly signal: AbortSignal }> = []
+  const resolvers: Array<PromiseWithResolvers<ReadonlyArray<string>>> = []
+
+  const search = machine<{
+    state: Query
+    event: { readonly _tag: "search"; readonly q: string }
+    deps: { readonly fetch: (q: string, signal: AbortSignal) => Promise<ReadonlyArray<string>> }
+  }>()({
+    initial: { _tag: "loading", q: "a" },
+    states: {
+      loading: {
+        to: ["done"],
+        on: { search: (_, { q }) => ({ _tag: "loading", q }) },
+        invoke: (task) =>
+          task({
+            key: (s) => s.q,
+            run: ({ q }, { deps, signal }) => deps.fetch(q, signal),
+            done: ({ q }, items) => ({ _tag: "done", q, items }),
+            fail: ({ q }) => ({ _tag: "done", q, items: [] }),
+          }),
+      },
+      done: { to: [] },
+    },
+  })
+
+  expect(search.transition({ _tag: "loading", q: "a" }, { _tag: "search", q: "a" })._tag).toBe(
+    "stayed",
+  )
+  expect(search.transition({ _tag: "loading", q: "a" }, { _tag: "search", q: "ab" })._tag).toBe(
+    "entered",
+  )
+
+  const running = actor(search, {
+    deps: {
+      fetch: (q, signal) => {
+        calls.push({ q, signal })
+        const p = Promise.withResolvers<ReadonlyArray<string>>()
+        resolvers.push(p)
+        return p.promise
+      },
+    },
+  })
+  const stop = running.subscribe(() => {})
+  expect(calls.map((c) => c.q)).toEqual(["a"])
+
+  // Same key keeps invoke running; new key aborts old and starts new.
+  running.send({ _tag: "search", q: "a" })
+  expect(calls).toHaveLength(1)
+  expect(calls[0]!.signal.aborted).toBe(false)
+
+  running.send({ _tag: "search", q: "ab" })
+  expect(calls[0]!.signal.aborted).toBe(true)
+  expect(calls.map((c) => c.q)).toEqual(["a", "ab"])
+
+  resolvers[1]!.resolve(["ab-hit"])
+  await Promise.resolve()
+  expect(running.get()).toEqual({ _tag: "done", q: "ab", items: ["ab-hit"] })
+  stop()
+})
+
+test("refused `done`, `fail`, and `after` stay parked across later `subscribe` and same-tag `stayed` events", async () => {
+  vi.useFakeTimers()
+  let runs = 0
+  let ticks = 0
+  type Park = { readonly _tag: "park"; readonly n: number }
+  const m = machine<{ state: Park; event: { readonly _tag: "touch" } }>()({
+    initial: { _tag: "park", n: 0 },
+    states: {
+      park: {
+        to: [],
+        on: { touch: (s) => ({ _tag: "park", n: s.n + 1 }) },
+        invoke: (task) =>
+          task({
+            run: async () => {
+              runs += 1
+            },
+            done: (s) => s,
+            fail: (s) => s,
+          }),
+        after: {
+          ms: 20,
+          to: (s) => {
+            ticks += 1
+            return s
+          },
+        },
+      },
+    },
+  })
+
+  const running = actor(m)
+  const stop1 = running.subscribe(() => {})
+  await Promise.resolve()
+  vi.advanceTimersByTime(20)
+  expect(runs).toBe(1)
+  expect(ticks).toBe(1)
+
+  // Unrelated same-tag `stayed` event and a second subscriber must not restart refused work.
+  running.send("touch")
+  const stop2 = running.subscribe(() => {})
+  await Promise.resolve()
+  vi.advanceTimersByTime(100)
+  expect(running.get()).toEqual({ _tag: "park", n: 1 })
+  expect(runs).toBe(1)
+  expect(ticks).toBe(1)
+  stop1()
+  stop2()
+})
+
+test("`ensureStarted` does not arm `after` timer if synchronous `run` unsubscribes or stops the actor", () => {
+  vi.useFakeTimers()
+  type Flow =
+    | { readonly _tag: "idle" }
+    | { readonly _tag: "a" }
+    | { readonly _tag: "b" }
+    | { readonly _tag: "c" }
+  const flow = machine<{
+    state: Flow
+    event: { readonly _tag: "start" } | { readonly _tag: "go" }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["a"], on: { start: () => ({ _tag: "a" }) } },
+      a: {
+        to: ["b"],
+        on: { go: () => ({ _tag: "b" }) },
+        run: (_, { send }) => send("go"),
+      },
+      b: {
+        to: ["c"],
+        after: { ms: 50, to: () => ({ _tag: "c" }) },
+      },
+      c: { to: [] },
+    },
+  })
+
+  const running = actor(flow)
+  const unsub = running.subscribe((s) => {
+    if (s._tag === "b") unsub()
+  })
+  running.send("start")
+  expect(running.get()).toEqual({ _tag: "b" })
+  vi.advanceTimersByTime(200)
+  expect(running.get()).toEqual({ _tag: "b" })
+
+  // Also when `run` calls `actor.stop()` synchronously during `subscribe()`.
+  type StopFlow = { readonly _tag: "a" } | { readonly _tag: "b" }
+  const stopFlow = machine<{ state: StopFlow; event: { readonly _tag: "noop" } }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: {
+        to: ["b"],
+        run: () => {
+          stoppedActor.stop()
+        },
+        after: { ms: 50, to: () => ({ _tag: "b" }) },
+      },
+      b: { to: [] },
+    },
+  })
+  const stoppedActor = actor(stopFlow)
+  stoppedActor.subscribe(() => {})
+  vi.advanceTimersByTime(200)
+  expect(stoppedActor.get()).toEqual({ _tag: "a" })
+})
+
+test("unified re-entry: `restart` resets `after`, `after` same-tag restarts `invoke`, and `done` same-tag resets deadline `after`", async () => {
+  vi.useFakeTimers()
+  // 1. `restart` on a state with `after` resets the timer.
+  type Poke = { readonly _tag: "wait"; readonly count: number } | { readonly _tag: "done" }
+  const pokeMachine = machine<{ state: Poke; event: { readonly _tag: "poke" } }>()({
+    initial: { _tag: "wait", count: 0 },
+    states: {
+      wait: {
+        to: ["done"],
+        on: { poke: (s) => ({ _tag: "wait", count: s.count + 1 }) },
+        restart: ["poke"],
+        after: { ms: 50, to: () => ({ _tag: "done" }) },
+      },
+      done: { to: [] },
+    },
+  })
+  const p = actor(pokeMachine)
+  const stopP = p.subscribe(() => {})
+  vi.advanceTimersByTime(40)
+  p.send("poke")
+  vi.advanceTimersByTime(40)
+  expect(p.get()).toEqual({ _tag: "wait", count: 1 })
+  vi.advanceTimersByTime(10)
+  expect(p.get()).toEqual({ _tag: "done" })
+  stopP()
+
+  // 2. `after` returning same-tag aborts & restarts `invoke`, and `done` returning same-tag resets deadline `after`.
+  type Retry =
+    | { readonly _tag: "trying"; readonly attempt: number; readonly more: boolean }
+    | { readonly _tag: "done" }
+  const signals: Array<AbortSignal> = []
+  const resolvers: Array<PromiseWithResolvers<void>> = []
+  const retryMachine = machine<{ state: Retry; event: { readonly _tag: "noop" } }>()({
+    initial: { _tag: "trying", attempt: 1, more: true },
+    states: {
+      trying: {
+        to: ["done"],
+        invoke: (task) =>
+          task({
+            run: (_, { signal }) => {
+              signals.push(signal)
+              const r = Promise.withResolvers<void>()
+              resolvers.push(r)
+              return r.promise
+            },
+            done: (s) =>
+              s.more ? { _tag: "trying", attempt: s.attempt + 1, more: false } : { _tag: "done" },
+            fail: () => ({ _tag: "done" }),
+          }),
+        after: {
+          ms: 100,
+          to: (s) => ({ _tag: "trying", attempt: s.attempt + 1, more: s.more }),
+        },
+      },
+      done: { to: [] },
+    },
+  })
+
+  const r = actor(retryMachine)
+  const stopR = r.subscribe(() => {})
+  expect(signals).toHaveLength(1)
+
+  // Timeout fires at 100ms: aborts attempt 1 invoke and starts attempt 2.
+  vi.advanceTimersByTime(100)
+  expect(signals[0]!.aborted).toBe(true)
+  expect(signals).toHaveLength(2)
+  expect(r.get()).toEqual({ _tag: "trying", attempt: 2, more: true })
+
+  // Attempt 2 settles at 80ms into attempt 3: deadline `after` must reset to a fresh 100ms!
+  vi.advanceTimersByTime(80)
+  resolvers[1]!.resolve()
+  await Promise.resolve()
+  expect(r.get()).toEqual({ _tag: "trying", attempt: 3, more: false })
+  expect(signals).toHaveLength(3)
+
+  vi.advanceTimersByTime(50)
+  expect(signals[2]!.aborted).toBe(false)
+  resolvers[2]!.resolve()
+  await Promise.resolve()
+  expect(r.get()).toEqual({ _tag: "done" })
+  stopR()
+})
+
+test("`deps` getter in `actor` and `deps` inside `run` stay fresh, and scoped `on` returning `undefined` refuses", async () => {
+  const seen: Array<string> = []
+  let version = 1
+  type Stream = { readonly _tag: "idle" } | { readonly _tag: "live" }
+  type StreamEvent = { readonly _tag: "go" } | { readonly _tag: "stop" }
+  const stream = machine<{
+    state: Stream
+    event: StreamEvent
+    output: { readonly _tag: "blocked" }
+    deps: { readonly tag: () => string }
+  }>()({
+    initial: { _tag: "idle" },
+    on: {
+      stop: {
+        from: ["live"],
+        handle: (_, __, emit) => {
+          if (version === 1) {
+            emit({ _tag: "blocked" })
+            return undefined
+          }
+          return { _tag: "idle" }
+        },
+      },
+    },
+    states: {
+      idle: { to: ["live"], on: { go: () => ({ _tag: "live" }) } },
+      live: {
+        to: ["idle"],
+        run: (_, { deps }) => {
+          seen.push(deps.tag())
+        },
+      },
+    },
+  })
+
+  const outputs: Array<string> = []
+  const running = actor(stream, {
+    deps: () => ({ tag: () => `v${version}` }),
+    onOutput: { blocked: () => outputs.push("blocked") },
+  })
+  const stop = running.subscribe(() => {})
+  running.send("go")
+  expect(seen).toEqual(["v1"])
+
+  // Scoped `on` returning `undefined` refuses and still emits outputs.
+  running.send("stop")
+  expect(running.get()).toEqual({ _tag: "live" })
+  expect(outputs).toEqual(["blocked"])
+
+  version = 2
+  running.send("stop")
+  expect(running.get()).toEqual({ _tag: "idle" })
+  running.send("go")
+  expect(seen).toEqual(["v1", "v2"])
+  stop()
+})
+
+test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and non-`machine()` objects throw loudly", async () => {
+  type Bad = { readonly _tag: "a" } | { readonly _tag: "b" }
+  const bad = machine<{
+    state: Bad
+    event: { readonly _tag: "go" }
+    output: { readonly _tag: "note" }
+  }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: {
+        to: [],
+        invoke: (task) =>
+          task({
+            run: async () => "ok",
+            done: ((_: unknown, __: unknown, emit: (o: { readonly _tag: "note" }) => void) => {
+              emit({ _tag: "note" })
+              return { _tag: "b" }
+            }) as never,
+            fail: (() => ({ _tag: "b" })) as never,
+          }),
+      },
+      b: { to: [] },
+    },
+  })
+  expect(() => bad.done({ _tag: "a" }, "ok")).toThrow(
+    expect.objectContaining({ _tag: "IllegalTransition", trigger: "done" }),
+  )
+  expect(() => bad.fail({ _tag: "a" }, new Error("x"))).toThrow(
+    expect.objectContaining({ _tag: "IllegalTransition", trigger: "fail" }),
+  )
+  expect(bad.done({ _tag: "b" }, "ok")).toEqual({ _tag: "ignored" })
+  expect(bad.fail({ _tag: "b" }, new Error("x"))).toEqual({ _tag: "ignored" })
+
+  // Listener throw during `invoke` settlement reports via `queueMicrotask`, not `fail`.
+  let failCalls = 0
+  const boom = new Error("listener boom")
+  const reported: Array<() => void> = []
+  vi.stubGlobal("queueMicrotask", (fn: () => void) => reported.push(fn))
+  const okMachine = machine<{ state: Bad; event: { readonly _tag: "go" } }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: {
+        to: ["b"],
+        invoke: (task) =>
+          task({
+            run: async () => "ok",
+            done: () => ({ _tag: "b" }),
+            fail: () => {
+              failCalls += 1
+              return { _tag: "a" }
+            },
+          }),
+      },
+      b: { to: [] },
+    },
+  })
+  const running = actor(okMachine)
+  running.subscribe((s) => {
+    if (s._tag === "b") throw boom
+  })
+  await Promise.resolve()
+  expect(running.get()).toEqual({ _tag: "b" })
+  expect(failCalls).toBe(0)
+  expect(reported).toHaveLength(1)
+  expect(reported[0]).toThrow(boom)
+
+  // Shallow spread copy of a real machine still works; hand-rolled objects throw loudly.
+  const copied = actor({ ...okMachine })
+  const stopCopied = copied.subscribe(() => {})
+  await Promise.resolve()
+  expect(copied.get()).toEqual({ _tag: "b" })
+  stopCopied()
+
+  expect(() =>
+    actor({
+      initial: { _tag: "a" },
+      graph: { a: [], b: [] },
+      transition: () => ({ _tag: "ignored" }),
+      can: () => false,
+      done: () => ({ _tag: "ignored" }),
+      fail: () => ({ _tag: "ignored" }),
+      after: () => ({ _tag: "ignored" }),
+      run: () => Promise.resolve(),
+    } as never),
+  ).toThrow("Expected a Machine created by `machine()`")
+
+  // `verify` works with `Promise<unknown>` invoking states.
+  const raw = machine<{
+    state: { readonly _tag: "loading" } | { readonly _tag: "done" } | { readonly _tag: "err" }
+    event: { readonly _tag: "noop" }
+  }>()({
+    initial: { _tag: "loading" },
+    states: {
+      loading: {
+        to: ["done", "err"],
+        invoke: (task) =>
+          task({
+            run: async (): Promise<unknown> => "raw",
+            done: () => ({ _tag: "done" }),
+            fail: () => ({ _tag: "err" }),
+          }),
+      },
+      done: { to: [] },
+      err: { to: [] },
+    },
+  })
+  expect(verify(raw, { events: [], invokes: { loading: { done: ["raw"] } } })).toEqual({
+    _tag: "verified",
+    states: 3,
+  })
+})

@@ -41,9 +41,11 @@ export type Report<S extends Tagged, E extends Tagged> =
       readonly trace: Trace<S, E>
     }
 
-export type InvokeSample<A> = ([void] extends [A]
-  ? { readonly done?: ReadonlyArray<A> }
-  : { readonly done: ReadonlyArray<A> }) & {
+export type InvokeSample<A> = (0 extends 1 & A
+  ? { readonly done: ReadonlyArray<A> }
+  : [A] extends [void]
+    ? { readonly done?: ReadonlyArray<A> }
+    : { readonly done: ReadonlyArray<A> }) & {
   readonly fail?: ReadonlyArray<unknown>
 }
 
@@ -82,14 +84,14 @@ const json = (state: unknown) =>
 
 const defaultFail: ReadonlyArray<unknown> = [new Error("fail")]
 
+// oxlint-disable-next-line typescript/no-generated-empty-object-type
+type EmptyRecord = Record<never, never>
+
 /**
  * Explores every reachable state breadth first from `from` (`machine.initial` by default), firing
  * sample `events`, sample `invokes` settlements, and `after` timers, and returns the shortest
  * trace that breaks any invariant. States are compared by `key` (sorted-key JSON by default).
  */
-// oxlint-disable-next-line typescript/no-generated-empty-object-type
-type EmptyRecord = Record<never, never>
-
 export const verify = <
   S extends Tagged,
   E extends Tagged,
