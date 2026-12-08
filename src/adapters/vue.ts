@@ -10,7 +10,14 @@ import {
   type ShallowRef,
 } from "vue"
 
-import { actor, type Actor, type ActorArgs, type Machine, type Tagged } from "../index.ts"
+import {
+  actor,
+  type Actor,
+  type ActorArgs,
+  type EventInput,
+  type Machine,
+  type Tagged,
+} from "../index.ts"
 
 /**
  * Subscribes a Vue component or `effectScope` (such as a Pinia store) to an existing `actor`.
@@ -20,7 +27,11 @@ import { actor, type Actor, type ActorArgs, type Machine, type Tagged } from "..
  */
 export const useActor = <S extends Tagged, E extends Tagged>(
   running: Actor<S, E>,
-): readonly [Readonly<ShallowRef<S>>, (event: E) => void, (event: E) => boolean] => {
+): readonly [
+  Readonly<ShallowRef<S>>,
+  (event: EventInput<E>) => void,
+  (event: EventInput<E>) => boolean,
+] => {
   const instance = getCurrentInstance()
   // The server provides its render context, and Vue gives a component its element before setup
   // only when it hydrates one.
@@ -51,7 +62,11 @@ export const useActor = <S extends Tagged, E extends Tagged>(
 export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
   fsm: Machine<S, E, O, R>,
   ...[options]: ActorArgs<S, E, O, R>
-): readonly [Readonly<ShallowRef<S>>, (event: E) => void, (event: E) => boolean] => {
+): readonly [
+  Readonly<ShallowRef<S>>,
+  (event: EventInput<E>) => void,
+  (event: EventInput<E>) => boolean,
+] => {
   const instance = getCurrentInstance()
   const ssr = Boolean(instance && inject(ssrContextKey, null))
   const resolved = ssr && options?.slot ? { ...options, slot: undefined } : options

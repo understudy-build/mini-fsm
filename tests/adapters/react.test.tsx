@@ -236,3 +236,24 @@ test("the server renders the state before loading, and hydration then shows the 
   expect(logged).not.toHaveBeenCalled()
   root.unmount()
 })
+
+test("lazy `initial` runs once across re-renders and bare event strings work in React", () => {
+  const init = vi.fn<() => Cart>(() => ({ _tag: "cart", items: 1 }))
+  const View = ({ label }: { label: string }) => {
+    const [state, send, can] = useMachine(cartMachine, {
+      initial: init,
+      onOutput: () => {},
+    })
+    return (
+      <button type="button" disabled={!can("pay")} onClick={() => send("pay")}>
+        {label}:{state._tag}
+      </button>
+    )
+  }
+  const { rerender } = render(<View label="a" />)
+  rerender(<View label="b" />)
+
+  expect(init).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByRole("button", { name: "b:cart" }))
+  expect(screen.getByRole("button", { name: "b:paying" })).toBeTruthy()
+})

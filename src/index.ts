@@ -9,6 +9,39 @@ export const matches = <S extends Tagged, const K extends S["_tag"]>(
   ...tags: ReadonlyArray<K>
 ): state is Variant<S, K> => tags.some((tag) => tag === state._tag)
 
+type MatchResult<U extends Tagged, Handlers> = Handlers[U["_tag"] & keyof Handlers] extends (
+  ...args: ReadonlyArray<never>
+) => infer R
+  ? R
+  : never
+
+/** Exhaustively branches on a `Tagged` union by `_tag`, returning the union of all arm results. */
+export const match = <
+  U extends Tagged,
+  Handlers extends { readonly [K in U["_tag"]]: (variant: Variant<U, K>) => unknown },
+>(
+  value: U,
+  handlers: Handlers & { readonly [K in Exclude<keyof Handlers, U["_tag"]>]: never },
+): MatchResult<U, Handlers> => {
+  // Indexed by `value._tag`, guaranteed to match a key in the exhaustive handler map.
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  const map = handlers as unknown as Readonly<
+    Record<string, (variant: U) => MatchResult<U, Handlers>>
+  >
+  return map[value._tag]!(value)
+}
+
+/** Event tags whose union member has no properties other than `_tag`. */
+export type BareEventTag<E extends Tagged> = {
+  readonly [K in E["_tag"]]: Exclude<keyof Variant<E, K>, "_tag"> extends never ? K : never
+}[E["_tag"]]
+
+/** Either a full event object `E`, or a bare tag string for payloadless events. */
+export type EventInput<E extends Tagged> = E | BareEventTag<E>
+
+/** Initial state value or lazy initializer evaluated once when no saved state loads. */
+export type InitialInput<S extends Tagged> = S | (() => S)
+
 /** Named type parameters for `machine<Spec>()`: `state` and `event` are required; `output` and `deps` are optional. */
 export type MachineSpec = {
   readonly state: Tagged
@@ -32,11 +65,11 @@ export type StateOf<M> = M extends { readonly initial: infer S extends Tagged } 
 
 /** Extracts the `Event` union from a `Machine` or `Actor`. */
 export type EventOf<M> = M extends {
-  readonly can: (state: never, event: infer E extends Tagged) => boolean
+  readonly transition: (state: never, event: infer E) => unknown
 }
-  ? E
-  : M extends { readonly can: (event: infer E extends Tagged) => boolean }
-    ? E
+  ? Extract<E, Tagged>
+  : M extends { readonly send: (event: infer E) => void }
+    ? Extract<E, Tagged>
     : never
 
 /** Extracts the `Output` union from a `Machine` (`never` when the machine emits no outputs). */
@@ -73,8 +106,12 @@ export type InvokeScope<R = never> = [R] extends [never]
 
 /** What a state's `run` activity gets. `signal` aborts when the machine leaves the state. */
 export type Scope<E extends Tagged, R = never> = [R] extends [never]
-  ? { readonly send: (event: E) => void; readonly signal: AbortSignal }
-  : { readonly deps: R; readonly send: (event: E) => void; readonly signal: AbortSignal }
+  ? { readonly send: (event: EventInput<E>) => void; readonly signal: AbortSignal }
+  : {
+      readonly deps: R
+      readonly send: (event: EventInput<E>) => void
+      readonly signal: AbortSignal
+    }
 
 /** For each state tag, the other states it may move to. Staying in the same tag is always allowed. */
 export type Graph<S extends Tagged> = {
@@ -151,8 +188,8 @@ export type AfterConfig<
   K extends S["_tag"],
   To extends ReadonlyArray<S["_tag"]>,
 > = {
-  /** Delay in milliseconds, static or derived from the entered state. */
-  readonly ms: number | ((state: Variant<S, K>) => number)
+  /** Delay in milliseconds, static or derived from the entered state (`undefined` skips the timer). */
+  readonly ms: number | ((state: Variant<S, K>) => number | undefined)
   /** Transition to run when the timer fires. */
   readonly to: AfterHandler<S, O, K, To>
   /** When `key` changes on a same-tag update, the timer resets (useful for debouncing). */
@@ -209,8 +246,10 @@ type ScopedHandle<
       emit: Emit<O>,
     ) => SameState<From> | Variant<S, NoInfer<CommonTargets<S, G, From>>>
 
+type ScopedFrom<S extends Tagged> = "*" | ReadonlyArray<S["_tag"]>
+
 type ScopedMap<S extends Tagged, E extends Tagged> = {
-  readonly [T in E["_tag"]]?: ReadonlyArray<S["_tag"]>
+  readonly [T in E["_tag"]]?: ScopedFrom<S>
 }
 
 type Node<
@@ -276,8 +315,11 @@ type ExtractInvokes<S extends Tagged, Inv> = {
   ]: Inv[K]
 }
 
-type FromTags<S extends Tagged, Entry> =
-  Entry extends ReadonlyArray<S["_tag"]> ? Entry[number] : never
+type FromTags<S extends Tagged, Entry> = Entry extends "*"
+  ? S["_tag"]
+  : Entry extends ReadonlyArray<S["_tag"]>
+    ? Entry[number]
+    : never
 
 export type Definition<
   S extends Tagged,
@@ -334,13 +376,13 @@ export type Machine<
    */
   readonly transition: <Current extends S>(
     state: Current,
-    event: E,
+    event: EventInput<E>,
   ) => Step<Variant<S, Current["_tag"] | G[Current["_tag"]][number]>, O>
   /**
    * Whether `event` would change `state`: false when the state has no handler for it or a guard
    * returns `state`. Use it to disable the control that sends the event. Runs no outputs.
    */
-  readonly can: (state: S, event: E) => boolean
+  readonly can: (state: S, event: EventInput<E>) => boolean
   /** Pure: applies the state's `invoke.done` handler without running effects. */
   readonly done: (state: S, result: unknown) => Step<S, O>
   /** Pure: applies the state's `invoke.fail` handler without running effects. */
@@ -360,9 +402,9 @@ export type Actor<S extends Tagged, E extends Tagged> = {
   /** Pre-load initial state, used by SSR/hydration before client storage takes over. */
   readonly initial: S
   readonly get: () => S
-  readonly send: (event: E) => void
+  readonly send: (event: EventInput<E>) => void
   /** `machine.can` against the current state (or `at`, when checking a rendered snapshot). */
-  readonly can: (event: E, at?: S) => boolean
+  readonly can: (event: EventInput<E>, at?: S) => boolean
   /** Svelte store contract: calls `listener` now, then on every change. */
   readonly subscribe: (listener: (state: S) => void) => () => void
   /** Aborts all running activities and timers, including `abortOnUnsubscribe: false` invokes. */
@@ -388,8 +430,8 @@ export type ActorOptions<
   O extends Tagged = never,
   R = never,
 > = {
-  /** Starting state (also the fallback when `slot` is empty or discards saved data). */
-  readonly initial?: S
+  /** Starting state or lazy initializer (also the fallback when `slot` is empty or discards saved data). */
+  readonly initial?: InitialInput<S>
   /** Persistence slot loaded once at creation and saved on each committing step. */
   readonly slot?: Slot<S>
   /** Runs for every step, including `ignored` and `refused`, for logging or devtools. */
@@ -448,7 +490,7 @@ type LooseInvoke<S extends Tagged, O, R> = {
 }
 
 type LooseAfter<S extends Tagged, O> = {
-  readonly ms: number | ((state: S) => number)
+  readonly ms: number | ((state: S) => number | undefined)
   readonly to: (state: S, emit: Emit<O>) => S
   readonly key?: (state: S) => unknown
 }
@@ -463,13 +505,17 @@ type LooseNode<S extends Tagged, E extends Tagged, O, R> = {
   readonly after?: LooseAfter<S, O>
   readonly run?: (
     state: S,
-    scope: { readonly deps?: R; readonly send: (event: E) => void; readonly signal: AbortSignal },
+    scope: {
+      readonly deps?: R
+      readonly send: (event: EventInput<E>) => void
+      readonly signal: AbortSignal
+    },
   ) => void | Promise<void>
   readonly catch?: (error: unknown) => E
 }
 
 type LooseScoped<S extends Tagged, E extends Tagged, O> = {
-  readonly from: ReadonlyArray<string>
+  readonly from: "*" | ReadonlyArray<string>
   readonly handle: LooseHandler<S, E, O>
 }
 
@@ -488,6 +534,14 @@ const compiled = new WeakMap<object, CompiledMachine>()
 const ignoredStep: Step<never> = { _tag: "ignored" }
 const keyChanged = <S>(key: ((state: S) => unknown) | undefined, prev: S, next: S): boolean =>
   Boolean(key && !Object.is(key(prev), key(next)))
+const matchesFrom = (from: "*" | ReadonlyArray<string>, tag: string): boolean =>
+  from === "*" || from.includes(tag)
+const resolveDelay = <S extends Tagged, O>(after: LooseAfter<S, O>, state: S): number | undefined =>
+  typeof after.ms === "function" ? after.ms(state) : after.ms
+const toEvent = <E extends Tagged>(input: EventInput<E>): E =>
+  // A string input is always a bare tag for a payloadless event in `E`.
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  (typeof input === "string" ? { _tag: input } : input) as E
 
 const runCollected = <S extends Tagged, O>(
   node: { readonly to: ReadonlyArray<string> },
@@ -570,7 +624,7 @@ export const machine =
       if (node.restart) {
         for (const eventTag of node.restart) {
           const scoped = scopedOn?.[eventTag]
-          if (!node.on?.[eventTag] && !scoped?.from.includes(tag)) {
+          if (!node.on?.[eventTag] && !(scoped && matchesFrom(scoped.from, tag))) {
             throw new Error(
               `State "${tag}" lists "${eventTag}" in \`restart\`, but has no handler for it`,
             )
@@ -585,12 +639,14 @@ export const machine =
 
     const graph = Object.fromEntries(Object.entries(states).map(([tag, node]) => [tag, node.to]))
 
-    const transition = (state: S, event: E): Step<S, O> => {
+    const transition = (state: S, input: EventInput<E>): Step<S, O> => {
       const node = states[state._tag]
       if (!node) return ignoredStep
+      const event = toEvent(input)
       const scoped = scopedOn?.[event._tag]
       const handler =
-        node.on?.[event._tag] ?? (scoped?.from.includes(state._tag) ? scoped.handle : undefined)
+        node.on?.[event._tag] ??
+        (scoped && matchesFrom(scoped.from, state._tag) ? scoped.handle : undefined)
       if (!handler) return ignoredStep
       return runCollected(
         node,
@@ -632,15 +688,14 @@ export const machine =
 
     const after = (state: S): Step<S, O> => {
       const node = states[state._tag]
-      return node?.after
-        ? runCollected(
-            node,
-            state,
-            "after",
-            (emit) => node.after!.to(state, emit),
-            () => true,
-          )
-        : ignoredStep
+      if (!node?.after || resolveDelay(node.after, state) === undefined) return ignoredStep
+      return runCollected(
+        node,
+        state,
+        "after",
+        (emit) => node.after!.to(state, emit),
+        () => true,
+      )
     }
 
     const fsm = {
@@ -652,7 +707,7 @@ export const machine =
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       transition: transition as never,
       // `stayed` or `entered`.
-      can: (state: S, event: E) => "state" in transition(state, event),
+      can: (state: S, event: EventInput<E>) => "state" in transition(state, event),
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       done: done as never,
       fail,
@@ -668,7 +723,7 @@ export const machine =
               state,
               scope as {
                 readonly deps?: R
-                readonly send: (event: E) => void
+                readonly send: (event: EventInput<E>) => void
                 readonly signal: AbortSignal
               },
             ),
@@ -726,13 +781,20 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
   ...[options]: ActorArgs<S, E, O, R>
 ): Actor<S, E> => {
   const meta = compiled.get(fsm)
-  const initial = options?.initial ?? fsm.initial
   const slot = options?.slot
   const onStep = options?.onStep
   const onOutput = options?.onOutput
   const depsInput = options?.deps
+  let resolvedInitial: S | undefined
+  const getInitial = (): S => {
+    if (resolvedInitial === undefined) {
+      const init = options?.initial
+      resolvedInitial = typeof init === "function" ? init() : (init ?? fsm.initial)
+    }
+    return resolvedInitial
+  }
 
-  let state = slot?.load() ?? initial
+  let state = slot?.load() ?? getInitial()
   let running: { readonly controller: AbortController; readonly detach: boolean } | undefined
   let timer:
     | { readonly id: ReturnType<typeof setTimeout>; readonly token: { cancelled: boolean } }
@@ -791,10 +853,10 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
       return
     }
     running = { controller, detach: false }
-    const sendFromRun = (event: E) => {
+    const sendFromRun = (input: EventInput<E>) => {
       if (controller.signal.aborted) return
       try {
-        enqueue({ _tag: "event", event }, isAborted)
+        enqueue({ _tag: "event", event: toEvent(input) }, isAborted)
       } catch (error) {
         // A listener or handler bug is not the activity failing: report it instead of reaching `catch`.
         reportAsyncError(error)
@@ -813,7 +875,8 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
   const startTimer = () => {
     const after = nodeFor(state)?.after
     if (!after) return
-    const ms = typeof after.ms === "function" ? after.ms(state) : after.ms
+    const ms = resolveDelay(after, state)
+    if (ms === undefined) return
     const token = { cancelled: false }
     timer = {
       id: setTimeout(() => {
@@ -864,7 +927,13 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
         ) {
           leaveActivity(true)
         }
-        if (keyChanged(prevNode?.after?.key, prev, next)) clearTimer()
+        if (
+          prevNode?.after &&
+          (keyChanged(prevNode.after.key, prev, next) ||
+            resolveDelay(prevNode.after, next) === undefined)
+        ) {
+          clearTimer()
+        }
       }
     }
 
@@ -901,7 +970,7 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
     }
   }
 
-  const send = (event: E) => enqueue({ _tag: "event", event })
+  const send = (input: EventInput<E>) => enqueue({ _tag: "event", event: toEvent(input) })
 
   const subscribe = (listener: (state: S) => void) => {
     const entry = (next: S) => listener(next)
@@ -926,7 +995,9 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
   }
 
   return {
-    initial,
+    get initial() {
+      return getInitial()
+    },
     get: () => state,
     send,
     can: (event, at) => fsm.can(at ?? state, event),

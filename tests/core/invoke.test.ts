@@ -1,6 +1,13 @@
 import { afterEach, expect, test, vi } from "vitest"
 
-import { actor, IllegalTransition, machine, matches, type StepRecord } from "../../src/index.ts"
+import {
+  actor,
+  IllegalTransition,
+  machine,
+  match,
+  matches,
+  type StepRecord,
+} from "../../src/index.ts"
 import { verify } from "../../src/verify.ts"
 
 afterEach(() => {
@@ -507,4 +514,101 @@ test("`verify` explores `invoke` samples and `after` timers automatically", () =
     },
   })
   expect(() => bad.after({ _tag: "a" })).toThrow(IllegalTransition)
+})
+
+test("`match`, bare event strings, and lazy `initial` work end to end", () => {
+  const pay = Promise.withResolvers<"paid" | "challenged">()
+  const records: Array<StepRecord<Payment, PaymentEvent, PaymentOutput>> = []
+  const init = vi.fn<() => Payment>(() => ({ _tag: "idle" }))
+
+  // When `slot.load()` hits, lazy `initial()` is not called unless `actor.initial` is read.
+  const restored = actor(paymentMachine, {
+    initial: init,
+    slot: { load: () => ({ _tag: "paying", invoice: "saved" }), save: () => {} },
+    deps: { pay: () => pay.promise, confirm: async () => ({ _tag: "paid" }) },
+    onOutput: () => {},
+  })
+  expect(restored.get()).toEqual({ _tag: "paying", invoice: "saved" })
+  expect(init).not.toHaveBeenCalled()
+  expect(restored.initial).toEqual({ _tag: "idle" })
+  expect(restored.initial).toEqual({ _tag: "idle" })
+  expect(init).toHaveBeenCalledTimes(1)
+
+  // Bare event string normalizes to `{ _tag: "cancel" }` in `StepRecord`.
+  const running = actor(paymentMachine, {
+    deps: { pay: () => pay.promise, confirm: async () => ({ _tag: "paid" }) },
+    onStep: (record) => records.push(record),
+    onOutput: () => {},
+  })
+  running.send({ _tag: "pay", invoice: "inv-9" })
+  expect(running.can("cancel")).toBe(true)
+  expect(
+    match(running.get(), {
+      idle: () => "idle",
+      paying: ({ invoice }) => `paying:${invoice}`,
+      confirming: ({ invoice }) => `confirming:${invoice}`,
+      redirecting: ({ invoice }) => `redirecting:${invoice}`,
+    }),
+  ).toBe("paying:inv-9")
+
+  running.send("cancel")
+  expect(running.get()).toEqual({ _tag: "idle" })
+  expect(records[1]?.trigger).toEqual({ _tag: "event", event: { _tag: "cancel" } })
+})
+
+test("conditional `after.ms` pauses when returning `undefined` and resumes when defined again", () => {
+  vi.useFakeTimers()
+  type Banner = { readonly _tag: "idle" } | { readonly _tag: "open"; readonly pinned: boolean }
+  type BannerEvent =
+    | { readonly _tag: "show" }
+    | { readonly _tag: "pin" }
+    | { readonly _tag: "unpin" }
+
+  const banner = machine<{ state: Banner; event: BannerEvent }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["open"], on: { show: () => ({ _tag: "open", pinned: false }) } },
+      open: {
+        to: ["idle"],
+        on: {
+          pin: () => ({ _tag: "open", pinned: true }),
+          unpin: () => ({ _tag: "open", pinned: false }),
+        },
+        after: {
+          ms: (s) => (s.pinned ? undefined : 1_000),
+          to: () => ({ _tag: "idle" }),
+        },
+      },
+    },
+  })
+
+  const running = actor(banner)
+  const stop = running.subscribe(() => {})
+
+  running.send("show")
+  vi.advanceTimersByTime(500)
+  // Pinning turns `ms` into `undefined`, cancelling the active timer.
+  running.send("pin")
+  vi.advanceTimersByTime(5_000)
+  expect(running.get()).toEqual({ _tag: "open", pinned: true })
+
+  // Unpinning returns a delay again, starting a fresh timer.
+  running.send("unpin")
+  vi.advanceTimersByTime(999)
+  expect(running.get()).toEqual({ _tag: "open", pinned: false })
+  vi.advanceTimersByTime(1)
+  expect(running.get()).toEqual({ _tag: "idle" })
+
+  // `verify` skips `after` while `pinned: true` (so omitting `unpin` reports `open` as stuck).
+  expect(verify(banner, { events: ["show", "pin"] })).toEqual({
+    _tag: "incomplete",
+    states: 3,
+    unreached: [],
+    stuck: ["open"],
+  })
+  expect(verify(banner, { events: ["show", "pin", "unpin"] })).toEqual({
+    _tag: "verified",
+    states: 3,
+  })
+  stop()
 })

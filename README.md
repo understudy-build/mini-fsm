@@ -7,7 +7,7 @@
   mini-fsm
 </h1>
 
-A finite state machine over TypeScript tagged unions, in 4.1 kB minified (1.8 kB gzipped). States, events, and optional outputs are plain objects with a `_tag`. Adapters for React, Vue, Solid 2, and Svelte 5 live at subpaths, alongside `/persist` (Standard Schema storage) and `/verify` (breadth-first model checker).
+A finite state machine over TypeScript tagged unions, in 4.4 kB minified (2.0 kB gzipped). States, events, and optional outputs are plain objects with a `_tag`. Adapters for React, Vue, Solid 2, and Svelte 5 live at subpaths, alongside `/persist` (Standard Schema storage) and `/verify` (breadth-first model checker).
 
 ## Quick start
 
@@ -130,7 +130,7 @@ on: {
 }
 ```
 
-A state's own `on` overrides a scoped handler for the same event. `handle` receives `state` narrowed to `from`, allows returning `state` to refuse, and checks target tags against every state in `from`.
+A state's own `on` overrides a scoped handler for the same event. `handle` receives `state` narrowed to `from` (or use `from: "*"` for machine-wide events), allows returning `state` to refuse, and checks target tags against every state in `from`.
 
 Compile-time checks fail the build when:
 
@@ -155,7 +155,18 @@ At construction time, `machine` throws if `restart` names an event the state doe
 | `{ _tag: "stayed", state, outputs }`  | same tag, new object; running activity/timer keeps going     |
 | `{ _tag: "entered", state, outputs }` | new tag, or activity/timer restarted via `restart` / `key`   |
 
-`can(state, event)` is `true` for `stayed` and `entered`, and `false` for `ignored` and `refused`. It discards outputs, so UI controls can derive `disabled` directly from machine rules. `matches(state, ...tags)` narrows `state` to the listed variants.
+`can(state, event)` is `true` for `stayed` and `entered`, and `false` for `ignored` and `refused`. It discards outputs, so UI controls can derive `disabled` directly from machine rules. Payloadless events (variants with no fields beyond `_tag`) accept bare tag strings everywhere an event is expected (`send("cancel")`, `can("pay")`, `transition(state, "retry")`), while payloaded events still require the object.
+
+Use `matches(state, ...tags)` as a narrowing type guard and `match(state, handlers)` for exhaustive branching returning the union of all arm results:
+
+```tsx
+match(payment, {
+  idle: () => <button onClick={() => send({ _tag: "pay", invoice })}>Pay</button>,
+  paying: ({ invoice }) => <Spinner label={`Paying ${invoice}`} />,
+  confirming: () => <Spinner label="Confirming" />,
+  redirecting: () => <p>Redirecting...</p>,
+})
+```
 
 `machine.graph` exposes the declared `to` map at runtime (for example, `graph[state._tag].length === 0` identifies final states). Effect's `Schema.TaggedStruct` and `Data.TaggedEnum` produce `_tag` directly.
 
@@ -164,7 +175,7 @@ At construction time, `machine` throws if `restart` names an event the state doe
 Side effects split into four channels:
 
 - `invoke` belongs to **single-shot async work** (requests, mutations). It runs `run(state, { deps?, signal })`, requires `fail`, and routes settlement back through `done` or `fail` using the latest state while the entry `signal` is live. Returning the same tag (new object) from `done`/`fail` restarts the invoke; setting `key: (state) => unknown` restarts it on same-tag `on` updates when `Object.is` changes; setting `abortOnUnsubscribe: false` lets an active mutation finish, persist, and emit outputs after unmount without starting any chained state's work (call `actor.stop()` to force-abort).
-- `after` belongs to **declarative timers** (`{ ms, to, key? }`). `ms` accepts a number or `(state) => number` for dynamic backoff. Omitting `key` keeps a deadline timer running across same-tag updates (and coexists with `invoke` for request timeouts); providing `key` resets the timer whenever `key` changes (debouncing).
+- `after` belongs to **declarative timers** (`{ ms, to, key? }`). `ms` accepts a number or `(state) => number | undefined` for dynamic backoff or conditional timers (returning `undefined` pauses or skips scheduling). Omitting `key` keeps a deadline timer running across same-tag updates (and coexists with `invoke` for request timeouts); providing `key` resets the timer whenever `key` changes (debouncing).
 - `run` belongs to **multi-event ongoing activities** (upload progress, WebSockets, DOM observers). It receives `{ deps?, send, signal }`, pairs with optional `catch` and `restart`, and is mutually exclusive with `invoke`.
 - `emit` belongs to **one-shot transition outputs** (toasts, analytics, redirects). Handlers queue typed data into `step.outputs`; actors dispatch each output once per step through `onOutput` (either an exhaustive `{ [tag]: handler }` map or a single `(output) => void` function). Outputs never replay on restore, subscribe, `can`, or `verify`.
 
@@ -252,7 +263,7 @@ const PaymentView = () => {
 }
 ```
 
-`initial` and `slot` are read once like `useState`. Each step, `deps`, `onOutput`, and `onStep` reads the latest render's values, so inline handlers and dependencies stay fresh without `useCallback` or `useMemo`. Share an actor across components with `useActor(sharedActor)`.
+`initial` (which also accepts a lazy `() => State` initializer) and `slot` are read once like `useState`. Each step, `deps`, `onOutput`, and `onStep` reads the latest render's values, so inline handlers and dependencies stay fresh without `useCallback` or `useMemo`. Share an actor across components with `useActor(sharedActor)`.
 
 ### Vue
 
@@ -374,7 +385,7 @@ await db.transaction(async (tx) => {
 import { verify } from "@understudy-build/mini-fsm/verify"
 
 const report = verify(paymentMachine, {
-  events: [{ _tag: "pay", invoice: "inv-1" }, { _tag: "cancel" }],
+  events: [{ _tag: "pay", invoice: "inv-1" }, "cancel"],
   invokes: {
     paying: { done: ["paid", "challenged"] },
     confirming: { done: [{ _tag: "paid" }, { _tag: "redirect", url: "https://bank.example" }] },
@@ -408,6 +419,7 @@ There is no context, nesting, or parallel states. All data lives on the state va
 | `machine<{ state, event, output?, deps? }>()(def)`                 | `{ initial, graph, transition, can, done, fail, after, run }`                                                 |
 | `actor(machine, options?)`                                         | `{ initial, get(), send(event), can(event, at?), subscribe(listener), stop() }`                               |
 | `matches(state, ...tags)`                                          | narrowing type guard `state is Variant<S, K>`                                                                 |
+| `match(value, handlers)`                                           | exhaustive branch over any `Tagged` union, returning the union of arm results                                 |
 | `Slot<State, Saved = State>`                                       | `{ load() => State \| undefined, save(state: Saved), clear?() }`                                              |
 | `IllegalTransition`                                                | `Error` with `_tag`, `name`, `from`, `to`, `trigger`                                                          |
 | `Variant`, `StateOf`, `EventOf`, `OutputOf`, `DepsOf`, `InvokesOf` | type helpers to narrow variants and extract unions and maps from a `Machine` or `Actor`                       |
@@ -418,7 +430,7 @@ There is no context, nesting, or parallel states. All data lives on the state va
 | `/solid` `createMachine` / `createActor`                           | `[Accessor<state>, send, can]`                                                                                |
 | `/svelte` `createMachine` / `createActor`                          | `{ state, send, can }`                                                                                        |
 
-Minified sizes: core 4.1 kB (1.8 kB gz), adapters 271 to 679 B (205 to 384 B gz), `/persist` 0.9 kB (0.5 kB gz), `/verify` 1.8 kB (0.9 kB gz). Zero runtime dependencies.
+Minified sizes: core 4.4 kB (2.0 kB gz), adapters 271 to 679 B (205 to 384 B gz), `/persist` 0.9 kB (0.5 kB gz), `/verify` 1.9 kB (0.9 kB gz). Zero runtime dependencies.
 
 ## Licence
 

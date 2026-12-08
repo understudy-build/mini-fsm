@@ -1,4 +1,4 @@
-import type { Graph, Machine, Tagged } from "./index.ts"
+import type { EventInput, Graph, Machine, Tagged } from "./index.ts"
 
 export type VerifyTrigger<E extends Tagged> =
   | { readonly _tag: "event"; readonly event: E }
@@ -57,7 +57,9 @@ export type VerifyOptions<
   Inv extends Record<string, unknown>,
 > = {
   // Infer `S` and `E` from the machine alone, so inline events keep their literal tags.
-  readonly events: NoInfer<ReadonlyArray<E> | ((state: S) => ReadonlyArray<E>)>
+  readonly events: NoInfer<
+    ReadonlyArray<EventInput<E>> | ((state: S) => ReadonlyArray<EventInput<E>>)
+  >
   readonly invariants?: Readonly<Record<string, (state: NoInfer<S>) => boolean>>
   readonly from?: NoInfer<S>
   readonly depth?: number
@@ -126,8 +128,10 @@ export const verify = <
     state: S,
   ): Array<{ readonly trigger: VerifyTrigger<E>; readonly state: S }> => {
     const moves: Array<{ readonly trigger: VerifyTrigger<E>; readonly state: S }> = []
-    for (const event of eventsFor(state)) {
-      const step = fsm.transition(state, event)
+    for (const input of eventsFor(state)) {
+      const step = fsm.transition(state, input)
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      const event = (typeof input === "string" ? { _tag: input } : input) as E
       if ("state" in step) moves.push({ trigger: { _tag: "event", event }, state: step.state })
     }
     const sample = invokes?.[state._tag]

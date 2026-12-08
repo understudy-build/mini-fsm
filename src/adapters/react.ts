@@ -5,6 +5,8 @@ import {
   type Actor,
   type ActorArgs,
   type DepsInput,
+  type EventInput,
+  type InitialInput,
   type Machine,
   type OutputHandler,
   type Slot,
@@ -19,7 +21,7 @@ import {
  */
 export const useActor = <S extends Tagged, E extends Tagged>(
   running: Actor<S, E>,
-): readonly [S, (event: E) => void, (event: E) => boolean] => {
+): readonly [S, (event: EventInput<E>) => void, (event: EventInput<E>) => boolean] => {
   const state = useSyncExternalStore(running.subscribe, running.get, () => running.initial)
   return [state, running.send, (event) => running.can(event, state)] as const
 }
@@ -32,9 +34,9 @@ export const useActor = <S extends Tagged, E extends Tagged>(
 export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
   fsm: Machine<S, E, O, R>,
   ...[options]: ActorArgs<S, E, O, R>
-): readonly [S, (event: E) => void, (event: E) => boolean] => {
+): readonly [S, (event: EventInput<E>) => void, (event: EventInput<E>) => boolean] => {
   type Opts = {
-    readonly initial?: S
+    readonly initial?: InitialInput<S>
     readonly slot?: Slot<S>
     readonly deps?: DepsInput<R>
     readonly onStep?: (record: StepRecord<S, E, O>) => void

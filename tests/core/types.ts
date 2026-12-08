@@ -11,6 +11,7 @@ import { useMachine as useVue } from "../../src/adapters/vue.ts"
 import {
   actor,
   machine,
+  match,
   matches,
   type DepsOf,
   type EventOf,
@@ -50,11 +51,41 @@ expectTypeOf<Variant<State, "loading">>().toEqualTypeOf<{
   readonly query: string
 }>()
 
-// `matches` narrows a tagged union to the listed variants.
+// `matches` narrows a tagged union to the listed variants, and `match` returns the union of all arm results.
 const checkMatches = (s: State) => {
   if (matches(s, "loading", "failure")) {
     expectTypeOf(s).toEqualTypeOf<Variant<State, "loading" | "failure">>()
+    const subset = match(s, {
+      loading: ({ query }) => query,
+      failure: ({ error }) => error.length,
+    })
+    expectTypeOf(subset).toEqualTypeOf<string | number>()
   }
+  const mixed = match(s, {
+    idle: () => null,
+    loading: ({ query }) => query,
+    success: ({ items }) => items.length,
+    failure: ({ error }): never => {
+      throw new Error(error)
+    },
+  })
+  expectTypeOf(mixed).toEqualTypeOf<string | number | null>()
+
+  // @ts-expect-error missing `failure` arm
+  match(s, {
+    idle: () => 0,
+    loading: () => 1,
+    success: () => 2,
+  })
+
+  match(s, {
+    idle: () => 0,
+    loading: () => 1,
+    success: () => 2,
+    failure: () => 3,
+    // @ts-expect-error unknown state arm
+    extra: () => 4,
+  })
 }
 void checkMatches
 
@@ -198,18 +229,33 @@ const paymentOutputs = {
 actor(paymentMachine, { onOutput: paymentOutputs })
 // @ts-expect-error onOutput is required
 actor(paymentMachine, { deps: fakePaymentDeps })
-actor(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
+const paymentActor = actor(paymentMachine, {
+  initial: () => ({ _tag: "idle" }),
+  deps: fakePaymentDeps,
+  onOutput: paymentOutputs,
+})
+// String shorthand works for bare events (`cancel`), and is rejected for payloaded events (`pay`).
+paymentActor.send("cancel")
+paymentActor.can("cancel")
+paymentMachine.transition({ _tag: "paying", invoice: "1" }, "cancel")
+// @ts-expect-error `pay` requires `{ invoice: string }`
+paymentActor.send("pay")
+// @ts-expect-error `pay` requires `{ invoice: string }`
+paymentActor.can("pay")
+expectTypeOf<EventOf<typeof paymentMachine>>().toEqualTypeOf<PaymentEvent>()
+expectTypeOf<EventOf<typeof paymentActor>>().toEqualTypeOf<PaymentEvent>()
+
 actor(paymentMachine, { deps: () => fakePaymentDeps, onOutput: paymentOutputs })
 useReact(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 useVue(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSolid(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSvelte(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 
-// `verify` requires typed `invokes` samples for machines with `invoke`.
+// `verify` requires typed `invokes` samples for machines with `invoke` and accepts bare event strings.
 // @ts-expect-error invokes is required for paymentMachine
 verify(paymentMachine, { events: [] })
 verify(paymentMachine, {
-  events: [{ _tag: "pay", invoice: "1" }],
+  events: [{ _tag: "pay", invoice: "1" }, "cancel"],
   invokes: {
     paying: { done: ["paid", "challenged"] },
     confirming: { done: [{ _tag: "paid" }, { _tag: "redirect", url: "https://example.com" }] },
@@ -330,6 +376,22 @@ door({
     push: {
       from: ["open", "welded"],
       // @ts-expect-error `welded` has `to: []`, so a scoped handler cannot move to `closed`
+      handle: () => ({ _tag: "closed", locked: false }),
+    },
+  },
+  states: {
+    open: { to: ["closed"] },
+    closed: { to: ["open"] },
+    welded: { to: [] },
+  },
+})
+
+door({
+  initial: { _tag: "open" },
+  on: {
+    push: {
+      from: "*",
+      // @ts-expect-error `welded` has `to: []`, so `from: "*"` cannot move to `closed`
       handle: () => ({ _tag: "closed", locked: false }),
     },
   },

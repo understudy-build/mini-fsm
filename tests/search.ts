@@ -20,7 +20,7 @@ export const searchMachine = machine<{ state: State; event: Event }>()({
   initial: { _tag: "idle" },
   on: {
     search: {
-      from: ["idle", "loading", "success", "failure"],
+      from: "*",
       handle: (_, event) => ({ _tag: "loading", query: event.query }),
     },
   },
