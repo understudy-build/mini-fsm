@@ -78,7 +78,10 @@ test("saves before `onStep`, listeners, and outputs run", () => {
     shop(() => lines.push("charge")),
     {
       slot,
-      onStep: ({ event, step }) => lines.push(`step: ${event._tag} -> ${step._tag}`),
+      onStep: ({ trigger, step }) =>
+        lines.push(
+          `step: ${trigger._tag === "event" ? trigger.event._tag : trigger._tag} -> ${step._tag}`,
+        ),
       onOutput: (output) => lines.push(formatOutput(output)),
     },
   )

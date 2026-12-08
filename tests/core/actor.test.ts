@@ -69,7 +69,7 @@ test("drops a late send from a state the machine already left", async () => {
 test("drops a second synchronous send from `run` once the first leaves the state", () => {
   type Flow = { _tag: "a" } | { _tag: "b" } | { _tag: "c" }
   type FlowEvent = { _tag: "goB" } | { _tag: "goC" } | { _tag: "goA" }
-  const flow = machine<Flow, FlowEvent>()({
+  const flow = machine<{ state: Flow; event: FlowEvent }>()({
     initial: { _tag: "a" },
     states: {
       a: { to: ["b"], on: { goB: () => ({ _tag: "b" }) } },
@@ -142,7 +142,7 @@ test("a listener that hands over to another one during a step starts one activit
 
 test("a send from inside `run` waits for the current step, so listeners see every state in order", () => {
   type Light = { _tag: "red" } | { _tag: "green" } | { _tag: "yellow" }
-  const light = machine<Light, { _tag: "next" }>()({
+  const light = machine<{ state: Light; event: { _tag: "next" } }>()({
     initial: { _tag: "red" },
     states: {
       red: { to: ["green"], on: { next: () => ({ _tag: "green" }) } },
@@ -187,7 +187,7 @@ test("exposes the graph each state declared", () => {
 
 test("throws when a handler the compiler cannot see leaves the graph", () => {
   type Door = { readonly _tag: "open" } | { readonly _tag: "closed" }
-  const door = machine<Door, { readonly _tag: "push" }>()({
+  const door = machine<{ state: Door; event: { readonly _tag: "push" } }>()({
     initial: { _tag: "open" },
     states: {
       // The cast stands in for JavaScript callers and `any` data.
@@ -203,7 +203,7 @@ test("throws when a handler the compiler cannot see leaves the graph", () => {
       name: "IllegalTransition",
       from: "open",
       to: "closed",
-      event: "push",
+      trigger: "push",
       message: "open cannot move to closed on push",
     }),
   )
@@ -212,7 +212,7 @@ test("throws when a handler the compiler cannot see leaves the graph", () => {
 test("throws eagerly when `restart` names an event the state does not handle", () => {
   type Door = { _tag: "open" } | { _tag: "closed" }
   expect(() =>
-    machine<Door, { _tag: "push" }>()({
+    machine<{ state: Door; event: { _tag: "push" } }>()({
       initial: { _tag: "open" },
       states: {
         open: { to: ["closed"], restart: ["push"] },
@@ -224,9 +224,9 @@ test("throws eagerly when `restart` names an event the state does not handle", (
 
 test("a state's own `on` overrides a top-level `on` handler", () => {
   type Mode = { _tag: "a"; n: number } | { _tag: "b"; n: number }
-  const mode = machine<Mode, { _tag: "ping" }>()({
+  const mode = machine<{ state: Mode; event: { _tag: "ping" } }>()({
     initial: { _tag: "a", n: 0 },
-    on: { ping: () => ({ _tag: "a", n: 10 }) },
+    on: { ping: { from: ["a", "b"], handle: () => ({ _tag: "a", n: 10 }) } },
     states: {
       a: { to: ["b"], on: { ping: (state) => ({ _tag: "b", n: state.n + 1 }) } },
       b: { to: ["a"] },
@@ -248,7 +248,7 @@ test("a state's own `on` overrides a top-level `on` handler", () => {
 test("a same-tag update keeps the running activity", () => {
   type Upload = { _tag: "uploading"; pct: number } | { _tag: "done" }
   const started: Array<AbortSignal> = []
-  const upload = machine<Upload, { _tag: "progress"; pct: number }>()({
+  const upload = machine<{ state: Upload; event: { _tag: "progress"; pct: number } }>()({
     initial: { _tag: "uploading", pct: 0 },
     states: {
       uploading: {
@@ -299,7 +299,7 @@ test("`machine.run` returns a Promise that settles once the activity finishes", 
 
 test("`machine.run` rejects when the activity fails without `catch`", async () => {
   type Job = { _tag: "working" }
-  const job = machine<Job, { _tag: "done" }>()({
+  const job = machine<{ state: Job; event: { _tag: "done" } }>()({
     initial: { _tag: "working" },
     states: {
       working: {
@@ -318,7 +318,7 @@ test("`machine.run` rejects when the activity fails without `catch`", async () =
 
 test("an activity that throws synchronously still leaves listeners on the current state", async () => {
   type Door = { _tag: "open" } | { _tag: "closed" }
-  const door = machine<Door, { _tag: "push" } | { _tag: "jammed" }>()({
+  const door = machine<{ state: Door; event: { _tag: "push" } | { _tag: "jammed" } }>()({
     initial: { _tag: "open" },
     states: {
       open: { to: ["closed"], on: { push: () => ({ _tag: "closed" }) } },
@@ -344,7 +344,7 @@ test("an activity that throws synchronously still leaves listeners on the curren
 
 test("a subscriber sees the initial state before its activity moves on", () => {
   type Boot = { _tag: "checking" } | { _tag: "ready" }
-  const boot = machine<Boot, { _tag: "ok" }>()({
+  const boot = machine<{ state: Boot; event: { _tag: "ok" } }>()({
     initial: { _tag: "checking" },
     states: {
       checking: {
@@ -376,7 +376,13 @@ test("`onStep` observes ignored, refused, stayed, and entered steps", () => {
   search.send({ _tag: "search", query: "ts" })
   search.send({ _tag: "resolve", items: ["a"] })
 
-  expect(records.map((r) => [r.prev._tag, r.event._tag, r.step._tag])).toEqual([
+  expect(
+    records.map((r) => [
+      r.prev._tag,
+      r.trigger._tag === "event" ? r.trigger.event._tag : r.trigger._tag,
+      r.step._tag,
+    ]),
+  ).toEqual([
     ["idle", "resolve", "ignored"],
     ["idle", "search", "entered"],
     ["loading", "resolve", "entered"],
@@ -388,10 +394,10 @@ test("a listener that throws during an activity's send is reported, not turned i
     | { _tag: "uploading"; pct: number }
     | { _tag: "done" }
     | { _tag: "failed"; error: string }
-  const upload = machine<
-    Upload,
-    { _tag: "progress"; pct: number } | { _tag: "fail"; error: string }
-  >()({
+  const upload = machine<{
+    state: Upload
+    event: { _tag: "progress"; pct: number } | { _tag: "fail"; error: string }
+  }>()({
     initial: { _tag: "uploading", pct: 0 },
     states: {
       uploading: {
@@ -435,7 +441,7 @@ test("can take an event that moves the machine or updates its state", () => {
 
 test("cannot take an event the state ignores or a guard refuses", () => {
   type Door = { _tag: "closed"; locked: boolean } | { _tag: "open" }
-  const door = machine<Door, { _tag: "push" } | { _tag: "lock" }>()({
+  const door = machine<{ state: Door; event: { _tag: "push" } | { _tag: "lock" } }>()({
     initial: { _tag: "closed", locked: true },
     states: {
       closed: { to: ["open"], on: { push: (state) => (state.locked ? state : { _tag: "open" }) } },
@@ -454,7 +460,7 @@ test("cannot take an event the state ignores or a guard refuses", () => {
 
 test("a guard that returns `state` refuses, even for a `restart` event", () => {
   type Dial = { _tag: "on"; level: number }
-  const dial = machine<Dial, { _tag: "turn"; level: number }>()({
+  const dial = machine<{ state: Dial; event: { _tag: "turn"; level: number } }>()({
     initial: { _tag: "on", level: 1 },
     states: {
       on: {

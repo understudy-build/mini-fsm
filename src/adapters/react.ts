@@ -4,7 +4,11 @@ import {
   actor,
   type Actor,
   type ActorArgs,
+  type DepsInput,
+  type EventInput,
+  type InitialInput,
   type Machine,
+  type OutputHandler,
   type Slot,
   type StepRecord,
   type Tagged,
@@ -17,51 +21,69 @@ import {
  */
 export const useActor = <S extends Tagged, E extends Tagged>(
   running: Actor<S, E>,
-): readonly [S, (event: E) => void, (event: E) => boolean] => {
+): readonly [S, (event: EventInput<E>) => void, (event: EventInput<E>) => boolean] => {
   const state = useSyncExternalStore(running.subscribe, running.get, () => running.initial)
   return [state, running.send, (event) => running.can(event, state)] as const
 }
 
 /**
- * `initial` and `slot` are read once, like `useState`. Each step, `onOutput`, `onStep`, and new
- * `run` activity goes through the latest render's `machine` and callbacks, so inline `onOutput`
- * callbacks and `useMemo` factory machines stay fresh without resetting state.
+ * `initial` and `slot` are read once, like `useState`. Each step, `deps`, `onOutput`, and `onStep`
+ * reads the latest render's values, so inline handlers and dependencies stay fresh without
+ * `useCallback` or `useMemo`.
  */
-export const useMachine = <S extends Tagged, E extends Tagged, O = never>(
-  fsm: Machine<S, E, O>,
-  ...[options]: ActorArgs<S, E, O>
-): readonly [S, (event: E) => void, (event: E) => boolean] => {
+export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
+  fsm: Machine<S, E, O, R>,
+  ...[options]: ActorArgs<S, E, O, R>
+): readonly [S, (event: EventInput<E>) => void, (event: EventInput<E>) => boolean] => {
   type Opts = {
-    readonly initial?: S
+    readonly initial?: InitialInput<S>
     readonly slot?: Slot<S>
+    readonly deps?: DepsInput<R>
     readonly onStep?: (record: StepRecord<S, E, O>) => void
-    readonly onOutput?: (output: O) => void
+    readonly onOutput?: OutputHandler<O>
   }
-  const latest = useRef<{ readonly fsm: Machine<S, E, O>; readonly opts: Opts | undefined }>({
-    fsm,
-    opts: options,
-  })
-  // Runs before every layout effect, so a child's layout effect that sends reaches the new machine.
+  const latest = useRef<Opts | undefined>(options)
+  // Runs before every layout effect, so a child's layout effect that sends reaches the new callbacks.
   useInsertionEffect(() => {
-    latest.current = { fsm, opts: options }
+    latest.current = options
   })
   const [running] = useState(() => {
-    const forwarded: Machine<S, E, O> = {
-      initial: fsm.initial,
-      graph: fsm.graph,
-      transition: (state, event) => latest.current.fsm.transition(state, event),
-      can: (state, event) => latest.current.fsm.can(state, event),
-      run: (state, scope) => latest.current.fsm.run(state, scope),
-    }
+    const initialOpts: Opts | undefined = options
     const actorOpts = {
-      ...(options?.initial !== undefined ? { initial: options.initial } : {}),
-      ...(options?.slot !== undefined ? { slot: options.slot } : {}),
-      onStep: (record: StepRecord<S, E, O>) => latest.current.opts?.onStep?.(record),
-      onOutput: (output: O) => latest.current.opts?.onOutput?.(output),
+      ...(initialOpts?.initial !== undefined ? { initial: initialOpts.initial } : {}),
+      ...(initialOpts?.slot !== undefined ? { slot: initialOpts.slot } : {}),
+      ...(initialOpts?.deps !== undefined
+        ? {
+            deps: () => {
+              const current = latest.current?.deps
+              // `deps` is always provided when `R` is declared; function form is a `() => R` getter.
+              // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+              return (typeof current === "function" ? (current as () => R)() : current) as R
+            },
+          }
+        : {}),
+      onStep: (record: StepRecord<S, E, O>) => latest.current?.onStep?.(record),
+      ...(initialOpts?.onOutput !== undefined
+        ? {
+            onOutput: (output: O) => {
+              const handler = latest.current?.onOutput
+              if (!handler) return
+              if (typeof handler === "function") {
+                handler(output)
+              } else {
+                // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+                const map = handler as unknown as Readonly<
+                  Record<string, ((value: O) => void) | undefined>
+                >
+                map[output._tag]?.(output)
+              }
+            },
+          }
+        : {}),
     }
     // `ActorArgs` conditional tuple is checked at the public `useMachine` boundary above.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    return actor(forwarded, ...([actorOpts] as unknown as ActorArgs<S, E, O>))
+    return actor(fsm, ...([actorOpts] as unknown as ActorArgs<S, E, O, R>))
   })
   return useActor(running)
 }

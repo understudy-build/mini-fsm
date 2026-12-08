@@ -35,7 +35,7 @@ test("a refused step runs its outputs and notifies no listener", () => {
 test("a refused step leaves the running activity running", () => {
   const signals: Array<AbortSignal> = []
   type Door = { _tag: "closed"; locked: boolean }
-  const door = machine<Door, { _tag: "open" }, { _tag: "locked" }>()({
+  const door = machine<{ state: Door; event: { _tag: "open" }; output: { _tag: "locked" } }>()({
     initial: { _tag: "closed", locked: true },
     states: {
       closed: {
@@ -112,15 +112,19 @@ test("a send from `onOutput` waits for the current step, including its `run`", (
 
 test("a step that leaves the graph drops its outputs", () => {
   const lines: Array<string> = []
-  const door = machine<{ _tag: "open" } | { _tag: "closed" }, { _tag: "push" }, string>()({
+  const door = machine<{
+    state: { _tag: "open" } | { _tag: "closed" }
+    event: { _tag: "push" }
+    output: { _tag: "toast"; message: string }
+  }>()({
     initial: { _tag: "open" },
     states: {
       open: {
         to: [],
         // The cast stands in for JavaScript callers and `any` data.
         on: {
-          push: ((_: unknown, __: unknown, emit: Emit<string>) => {
-            emit("toast: Closed")
+          push: ((_: unknown, __: unknown, emit: Emit<{ _tag: "toast"; message: string }>) => {
+            emit({ _tag: "toast", message: "Closed" })
             return { _tag: "closed" }
           }) as never,
         },
@@ -128,7 +132,7 @@ test("a step that leaves the graph drops its outputs", () => {
       closed: { to: [] },
     },
   })
-  const running = actor(door, { onOutput: (line) => lines.push(line) })
+  const running = actor(door, { onOutput: (out) => lines.push(`${out._tag}: ${out.message}`) })
   running.subscribe(() => {})
 
   expect(() => running.send({ _tag: "push" })).toThrow(IllegalTransition)
@@ -149,8 +153,12 @@ test("restoring, subscribing, `verify` and `can` run no outputs", () => {
 })
 
 test("calling `emit` once its handler has returned throws", () => {
-  let late: Emit<string> | undefined
-  const counter = machine<{ _tag: "count"; n: number }, { _tag: "add" }, string>()({
+  let late: Emit<{ _tag: "late" }> | undefined
+  const counter = machine<{
+    state: { _tag: "count"; n: number }
+    event: { _tag: "add" }
+    output: { _tag: "late" }
+  }>()({
     initial: { _tag: "count", n: 0 },
     states: {
       count: {
@@ -167,7 +175,7 @@ test("calling `emit` once its handler has returned throws", () => {
 
   counter.transition(counter.initial, { _tag: "add" })
 
-  expect(() => late?.("late")).toThrow("`emit` was called once its handler returned")
+  expect(() => late?.({ _tag: "late" })).toThrow("`emit` was called once its handler returned")
 })
 
 test("a throwing `onOutput` stops the outputs left and leaves `send` once `run` has started", () => {
@@ -194,7 +202,11 @@ test("a throwing `onOutput` stops the outputs left and leaves `send` once `run` 
 test("an `onOutput` that throws during an activity's send is reported, not turned into the activity's failure", async () => {
   type Upload = { _tag: "uploading" } | { _tag: "done" } | { _tag: "failed" }
   const toast = new Error("toast")
-  const upload = machine<Upload, { _tag: "finish" } | { _tag: "fail" }, { _tag: "done" }>()({
+  const upload = machine<{
+    state: Upload
+    event: { _tag: "finish" } | { _tag: "fail" }
+    output: { _tag: "done" }
+  }>()({
     initial: { _tag: "uploading" },
     states: {
       uploading: {

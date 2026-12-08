@@ -1,15 +1,15 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
-import { StrictMode, useMemo } from "react"
+import { StrictMode } from "react"
 import { hydrateRoot } from "react-dom/client"
 import { renderToString } from "react-dom/server"
 import { afterEach, expect, test, vi } from "vitest"
 
 import { useActor, useMachine } from "../../src/adapters/react.ts"
-import { actor, type Actor } from "../../src/index.ts"
+import { actor, machine, type Actor } from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
 import { searchMachine, type State } from "../search.ts"
-import { CartZod, cartMachine, formatOutput, shop, type Cart, type CartEvent } from "../shop.ts"
+import { CartZod, cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 
 afterEach(() => {
@@ -71,10 +71,57 @@ test("StrictMode remount aborts the first request and keeps the second", async (
   expect(screen.queryByRole("alert")).toBeNull()
 })
 
+const checkoutMachine = machine<{
+  state: Cart
+  event: CartEvent
+  output: CartOutput
+  deps: { readonly charge: () => Promise<void> }
+}>()({
+  initial: { _tag: "cart", items: 0 },
+  states: {
+    cart: {
+      to: ["paying"],
+      on: {
+        add: (state, _, emit) => {
+          emit({ _tag: "toast", message: "Added" })
+          return { ...state, items: state.items + 1 }
+        },
+        pay: (state, _, emit) => {
+          if (state.items === 0) {
+            emit({ _tag: "toast", message: "Your cart is empty" })
+            return state
+          }
+          emit({ _tag: "toast", message: "Paying" })
+          emit({ _tag: "track", event: "pay" })
+          return { _tag: "paying", items: state.items }
+        },
+      },
+    },
+    paying: {
+      to: ["paid"],
+      invoke: (task) =>
+        task({
+          run: (_, { deps }) => deps.charge(),
+          done: () => ({ _tag: "paid" }),
+          fail: () => ({ _tag: "paid" }),
+        }),
+    },
+    paid: { to: [] },
+  },
+})
+
 const Shop = ({ log }: { log: (line: string) => void }) => {
-  const cart = useMemo(() => shop(() => log("charge")), [log])
-  const [state, send, can] = useMachine(cart, {
-    onOutput: (output) => log(formatOutput(output)),
+  const [state, send, can] = useMachine(checkoutMachine, {
+    deps: {
+      charge: () => {
+        log("charge")
+        return new Promise(() => {})
+      },
+    },
+    onOutput: {
+      toast: ({ message }) => log(`toast: ${message}`),
+      track: ({ event }) => log(`track: ${event}`),
+    },
   })
   return (
     <div>
@@ -99,7 +146,7 @@ test("a control follows what the machine can take", () => {
   expect(pay).toHaveProperty("disabled", false)
 })
 
-test("inline `onOutput` and a machine rebuilt by `useMemo` stay fresh while keeping state", () => {
+test("inline `deps` and `onOutput` map stay fresh across re-renders without `useMemo`", () => {
   const first: Array<string> = []
   const second: Array<string> = []
   const { rerender } = render(
@@ -188,4 +235,25 @@ test("the server renders the state before loading, and hydration then shows the 
   expect(recovered).toEqual([])
   expect(logged).not.toHaveBeenCalled()
   root.unmount()
+})
+
+test("lazy `initial` runs once across re-renders and bare event strings work in React", () => {
+  const init = vi.fn<() => Cart>(() => ({ _tag: "cart", items: 1 }))
+  const View = ({ label }: { label: string }) => {
+    const [state, send, can] = useMachine(cartMachine, {
+      initial: init,
+      onOutput: () => {},
+    })
+    return (
+      <button type="button" disabled={!can("pay")} onClick={() => send("pay")}>
+        {label}:{state._tag}
+      </button>
+    )
+  }
+  const { rerender } = render(<View label="a" />)
+  rerender(<View label="b" />)
+
+  expect(init).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByRole("button", { name: "b:cart" }))
+  expect(screen.getByRole("button", { name: "b:paying" })).toBeTruthy()
 })
