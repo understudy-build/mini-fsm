@@ -5,7 +5,7 @@ import { createRenderEffect, createRoot, flush } from "solid-js"
 import { afterEach, expect, test, vi } from "vitest"
 
 import { createActor, createMachine } from "../../src/adapters/solid.ts"
-import { actor } from "../../src/index.ts"
+import { actor, machine } from "../../src/index.ts"
 import { createPersister } from "../../src/persist.ts"
 import { searchMachine } from "../search.ts"
 import { CartZod, cartMachine } from "../shop.ts"
@@ -131,4 +131,62 @@ test("a client-only render has the saved state from the start", () => {
 
   expect(root.state()).toEqual({ _tag: "cart", items: 2 })
   root.dispose()
+})
+
+test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive `onOutput` map in Solid", async () => {
+  vi.useFakeTimers()
+  const deferred = Promise.withResolvers<string>()
+  const outputs: Array<string> = []
+  const m = machine<{
+    state:
+      | { readonly _tag: "idle" }
+      | { readonly _tag: "loading" }
+      | { readonly _tag: "done"; readonly text: string }
+    event: { readonly _tag: "go" }
+    output: { readonly _tag: "loaded"; readonly text: string }
+    deps: { readonly load: () => Promise<string> }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["loading"], on: { go: () => ({ _tag: "loading" }) } },
+      loading: {
+        to: ["done"],
+        invoke: (task) =>
+          task({
+            run: (_, { deps }) => deps.load(),
+            done: (_, text, emit) => {
+              emit({ _tag: "loaded", text })
+              return { _tag: "done", text }
+            },
+            fail: () => ({ _tag: "done", text: "err" }),
+          }),
+      },
+      done: { to: ["idle"], after: { ms: 500, to: () => ({ _tag: "idle" }) } },
+    },
+  })
+
+  const root = createRoot((dispose) => {
+    const [state, send] = createMachine(m, {
+      deps: () => ({ load: () => deferred.promise }),
+      onOutput: { loaded: ({ text }) => outputs.push(text) },
+    })
+    return { state, send, dispose }
+  })
+  flush()
+
+  root.send("go")
+  flush()
+  expect(root.state()).toEqual({ _tag: "loading" })
+
+  deferred.resolve("ok")
+  await Promise.resolve()
+  flush()
+  expect(root.state()).toEqual({ _tag: "done", text: "ok" })
+  expect(outputs).toEqual(["ok"])
+
+  vi.advanceTimersByTime(500)
+  flush()
+  expect(root.state()).toEqual({ _tag: "idle" })
+  root.dispose()
+  vi.useRealTimers()
 })

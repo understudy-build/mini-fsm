@@ -7,7 +7,7 @@
   mini-fsm
 </h1>
 
-A finite state machine over TypeScript tagged unions, in 4.4 kB minified (2.0 kB gzipped). States, events, and optional outputs are plain objects with a `_tag`. Adapters for React, Vue, Solid 2, and Svelte 5 live at subpaths, alongside `/persist` (Standard Schema storage) and `/verify` (breadth-first model checker).
+A finite state machine over TypeScript tagged unions, in 4.9 kB minified (2.2 kB gzipped). States, events, and optional outputs are plain objects with a `_tag`. Adapters for React, Vue, Solid 2, and Svelte 5 live at subpaths, alongside `/persist` (Standard Schema storage) and `/verify` (breadth-first model checker).
 
 ## Quick start
 
@@ -125,12 +125,12 @@ Use top-level `on` to share one handler across a subset of states without duplic
 on: {
   cancel: {
     from: ["paying", "confirming"],
-    handle: (state) => (state.invoice === "locked" ? state : { _tag: "idle" }),
+    handle: (state) => (state.invoice === "locked" ? undefined : { _tag: "idle" }),
   },
 }
 ```
 
-A state's own `on` overrides a scoped handler for the same event. `handle` receives `state` narrowed to `from` (or use `from: "*"` for machine-wide events), allows returning `state` to refuse, and checks target tags against every state in `from`.
+A state's own `on` overrides a scoped handler for the same event. `handle` receives `state` narrowed to `from` (or use `from: "*"` for machine-wide events), returns `undefined` to refuse, and checks target tags against every state in `from`.
 
 Compile-time checks fail the build when:
 
@@ -263,7 +263,7 @@ const PaymentView = () => {
 }
 ```
 
-`initial` (which also accepts a lazy `() => State` initializer) and `slot` are read once like `useState`. Each step, `deps`, `onOutput`, and `onStep` reads the latest render's values, so inline handlers and dependencies stay fresh without `useCallback` or `useMemo`. Share an actor across components with `useActor(sharedActor)`.
+`fsm`, `initial` (which also accepts a lazy `() => State` initializer), and `slot` are read once on mount like `useState`. Each step, `deps`, `onOutput`, and `onStep` reads the latest render's values, so inline handlers and dependencies stay fresh without `useCallback` or `useMemo`. Share an actor across components with `useActor(sharedActor)`.
 
 ### Vue
 
@@ -430,7 +430,7 @@ There is no context, nesting, or parallel states. All data lives on the state va
 | `/solid` `createMachine` / `createActor`                           | `[Accessor<state>, send, can]`                                                                                |
 | `/svelte` `createMachine` / `createActor`                          | `{ state, send, can }`                                                                                        |
 
-Minified sizes: core 4.4 kB (2.0 kB gz), adapters 271 to 679 B (205 to 384 B gz), `/persist` 0.9 kB (0.5 kB gz), `/verify` 1.9 kB (0.9 kB gz). Zero runtime dependencies.
+Minified sizes: core 4.9 kB (2.2 kB gz), adapters 275 to 564 B (212 to 381 B gz), `/persist` 0.9 kB (0.5 kB gz), `/verify` 1.9 kB (0.9 kB gz). Zero runtime dependencies.
 
 ## Licence
 
