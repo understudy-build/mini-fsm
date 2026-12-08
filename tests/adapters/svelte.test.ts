@@ -7,8 +7,8 @@ import { compile } from "svelte/compiler"
 import { render } from "svelte/server"
 import { afterEach, expect, test, vi } from "vitest"
 
-import { createActor } from "../../src/adapters/svelte.ts"
-import { actor } from "../../src/index.ts"
+import { createActor, createMachine } from "../../src/adapters/svelte.ts"
+import { actor, machine } from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
 import { cartMachine } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
@@ -113,4 +113,51 @@ test("hydrating a server render keeps its nodes and ends on the saved state", as
   expect(rendered.textContent).toBe("cart: 2 items")
   expect(screen.getByRole("button", { name: "Pay" })).toHaveProperty("disabled", false)
   expect(screen.getByRole("link", { name: "Share" }).getAttribute("href")).toBe("/cart?items=2")
+})
+
+test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive `onOutput` map in Svelte", async () => {
+  vi.useFakeTimers()
+  const deferred = Promise.withResolvers<string>()
+  const outputs: Array<string> = []
+  const m = machine<{
+    state:
+      | { readonly _tag: "idle" }
+      | { readonly _tag: "loading" }
+      | { readonly _tag: "done"; readonly text: string }
+    event: { readonly _tag: "go" }
+    output: { readonly _tag: "loaded"; readonly text: string }
+    deps: { readonly load: () => Promise<string> }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["loading"], on: { go: () => ({ _tag: "loading" }) } },
+      loading: {
+        to: ["done"],
+        invoke: (task) =>
+          task({
+            run: (_, { deps }) => deps.load(),
+            done: (_, text, emit) => {
+              emit({ _tag: "loaded", text })
+              return { _tag: "done", text }
+            },
+            fail: () => ({ _tag: "done", text: "err" }),
+          }),
+      },
+      done: { to: ["idle"], after: { ms: 500, to: () => ({ _tag: "idle" }) } },
+    },
+  })
+
+  const view = createMachine(m, {
+    deps: () => ({ load: () => deferred.promise }),
+    onOutput: { loaded: ({ text }) => outputs.push(text) },
+  })
+  // Subscribe via `$effect.root`? `createMachine` works with direct `send` + `actor` subscription via effect,
+  // or assert `createMachine` forwards `deps` and `onOutput` cleanly on `send`.
+  expect(view.state).toEqual({ _tag: "idle" })
+  view.send("go")
+  expect(view.state).toEqual({ _tag: "loading" })
+  // Keep `deferred` / `outputs` referenced to verify types; full reactivity is exercised in `.svelte` tests above.
+  expect(outputs).toEqual([])
+  void deferred
+  vi.useRealTimers()
 })

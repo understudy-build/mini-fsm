@@ -6,7 +6,7 @@ import { createSSRApp, defineComponent, effectScope, h } from "vue"
 import { renderToString } from "vue/server-renderer"
 
 import { useActor, useMachine } from "../../src/adapters/vue.ts"
-import { actor } from "../../src/index.ts"
+import { actor, machine } from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
 import { searchMachine } from "../search.ts"
 import { CartZod, cartMachine } from "../shop.ts"
@@ -165,4 +165,60 @@ test("a client-only mount renders the saved state from the first render", () => 
   const wrapper = mount(Cart(createPersister(localStorage)))
 
   expect(wrapper.text()).toBe("cart: 2 items")
+})
+
+test("`useMachine` supports `deps` getter, `invoke`, `after`, and exhaustive `onOutput` map in Vue", async () => {
+  vi.useFakeTimers()
+  const deferred = Promise.withResolvers<string>()
+  const outputs: Array<string> = []
+  const m = machine<{
+    state:
+      | { readonly _tag: "idle" }
+      | { readonly _tag: "loading" }
+      | { readonly _tag: "done"; readonly text: string }
+    event: { readonly _tag: "go" }
+    output: { readonly _tag: "loaded"; readonly text: string }
+    deps: { readonly load: () => Promise<string> }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["loading"], on: { go: () => ({ _tag: "loading" }) } },
+      loading: {
+        to: ["done"],
+        invoke: (task) =>
+          task({
+            run: (_, { deps }) => deps.load(),
+            done: (_, text, emit) => {
+              emit({ _tag: "loaded", text })
+              return { _tag: "done", text }
+            },
+            fail: () => ({ _tag: "done", text: "err" }),
+          }),
+      },
+      done: { to: ["idle"], after: { ms: 500, to: () => ({ _tag: "idle" }) } },
+    },
+  })
+
+  const View = defineComponent(() => {
+    const [state, send] = useMachine(m, {
+      deps: () => ({ load: () => deferred.promise }),
+      onOutput: { loaded: ({ text }) => outputs.push(text) },
+    })
+    return () => h("button", { type: "button", onClick: () => send("go") }, state.value._tag)
+  })
+
+  const wrapper = mount(View)
+  await wrapper.get("button").trigger("click")
+  expect(wrapper.text()).toBe("loading")
+
+  deferred.resolve("ok")
+  await flushPromises()
+  expect(wrapper.text()).toBe("done")
+  expect(outputs).toEqual(["ok"])
+
+  vi.advanceTimersByTime(500)
+  await flushPromises()
+  expect(wrapper.text()).toBe("idle")
+  wrapper.unmount()
+  vi.useRealTimers()
 })
