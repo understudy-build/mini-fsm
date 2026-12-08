@@ -16,10 +16,13 @@ const parseItems = (json: unknown): ReadonlyArray<string> => {
   throw new Error("Malformed response")
 }
 
-export const searchMachine = machine<State, Event>()({
+export const searchMachine = machine<{ state: State; event: Event }>()({
   initial: { _tag: "idle" },
   on: {
-    search: (_, event) => ({ _tag: "loading", query: event.query }),
+    search: {
+      from: ["idle", "loading", "success", "failure"],
+      handle: (_, event) => ({ _tag: "loading", query: event.query }),
+    },
   },
   states: {
     idle: { to: ["loading"] },

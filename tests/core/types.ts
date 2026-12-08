@@ -4,22 +4,30 @@
 import type { Readable } from "svelte/store"
 import { expectTypeOf } from "vitest"
 
+import { useMachine as useReact } from "../../src/adapters/react.ts"
+import { createMachine as createSolid } from "../../src/adapters/solid.ts"
+import { createMachine as createSvelte } from "../../src/adapters/svelte.ts"
+import { useMachine as useVue } from "../../src/adapters/vue.ts"
 import {
   actor,
   machine,
+  matches,
+  type DepsOf,
   type EventOf,
+  type InvokesOf,
   type Machine,
   type OutputOf,
   type StateOf,
   type Variant,
 } from "../../src/index.ts"
+import { verify } from "../../src/verify.ts"
 import { searchMachine, type Event, type State } from "../search.ts"
 import { cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
 
 type Door = { _tag: "open" } | { _tag: "closed"; locked: boolean } | { _tag: "welded" }
 type Push = { _tag: "push" } | { _tag: "weld" }
 
-const door = machine<Door, Push>()
+const door = machine<{ state: Door; event: Push }>()
 
 // An actor is a Svelte readable store, so `$search` works in markup.
 expectTypeOf(actor(searchMachine)).toExtend<Readable<State>>()
@@ -31,6 +39,7 @@ expectTypeOf(searchMachine.graph.idle).toEqualTypeOf<readonly ["loading"]>()
 expectTypeOf<StateOf<typeof searchMachine>>().toEqualTypeOf<State>()
 expectTypeOf<EventOf<typeof searchMachine>>().toEqualTypeOf<Event>()
 expectTypeOf<OutputOf<typeof searchMachine>>().toEqualTypeOf<never>()
+expectTypeOf<DepsOf<typeof searchMachine>>().toEqualTypeOf<never>()
 expectTypeOf<OutputOf<typeof cartMachine>>().toEqualTypeOf<CartOutput>()
 expectTypeOf<StateOf<ReturnType<typeof actor<Cart, CartEvent, CartOutput>>>>().toEqualTypeOf<Cart>()
 expectTypeOf<
@@ -40,6 +49,14 @@ expectTypeOf<Variant<State, "loading">>().toEqualTypeOf<{
   readonly _tag: "loading"
   readonly query: string
 }>()
+
+// `matches` narrows a tagged union to the listed variants.
+const checkMatches = (s: State) => {
+  if (matches(s, "loading", "failure")) {
+    expectTypeOf(s).toEqualTypeOf<Variant<State, "loading" | "failure">>()
+  }
+}
+void checkMatches
 
 // Narrowed `transition` return type from a narrowed state.
 const idleStep = searchMachine.transition({ _tag: "idle" }, { _tag: "search", query: "ts" })
@@ -53,14 +70,161 @@ const acceptWide = <S extends { readonly _tag: string }, E extends { readonly _t
 ) => {}
 acceptWide(searchMachine)
 
-// `onOutput` is required when `O` is declared, and disallowed when `O` is `never`.
+// `onOutput` is required when `output` is declared, accepts a function or exhaustive map, and is disallowed when omitted.
 // @ts-expect-error cartMachine declares CartOutput so `options.onOutput` is required
 actor(cartMachine)
 // @ts-expect-error cartMachine requires `onOutput` in options
 actor(cartMachine, {})
 actor(cartMachine, { onOutput: (output) => expectTypeOf(output).toEqualTypeOf<CartOutput>() })
+actor(cartMachine, {
+  onOutput: {
+    toast: ({ message }) => expectTypeOf(message).toEqualTypeOf<string>(),
+    track: ({ event }) => expectTypeOf(event).toEqualTypeOf<string>(),
+  },
+})
+actor(cartMachine, {
+  // @ts-expect-error exhaustive map requires `track`
+  onOutput: {
+    toast: () => {},
+  },
+})
 // @ts-expect-error searchMachine emits no outputs so `onOutput` is disallowed
 actor(searchMachine, { onOutput: () => {} })
+// @ts-expect-error searchMachine declares no deps so `deps` is disallowed
+actor(searchMachine, { deps: {} })
+
+// `deps` + `invoke` + `after` + scoped `on`: full inference checks.
+type Payment =
+  | { readonly _tag: "idle" }
+  | { readonly _tag: "paying"; readonly invoice: string }
+  | { readonly _tag: "confirming"; readonly invoice: string }
+  | { readonly _tag: "redirecting"; readonly invoice: string }
+
+type PaymentEvent = { readonly _tag: "pay"; readonly invoice: string } | { readonly _tag: "cancel" }
+
+type PaymentOutput =
+  | { readonly _tag: "redirect"; readonly url: string }
+  | { readonly _tag: "payFailed"; readonly error: unknown }
+
+type PaymentDeps = {
+  readonly pay: (invoice: string, opts: { signal: AbortSignal }) => Promise<"paid" | "challenged">
+  readonly confirm: (
+    invoice: string,
+    opts: { signal: AbortSignal },
+  ) => Promise<{ readonly _tag: "paid" } | { readonly _tag: "redirect"; readonly url: string }>
+}
+
+const paymentMachine = machine<{
+  state: Payment
+  event: PaymentEvent
+  output: PaymentOutput
+  deps: PaymentDeps
+}>()({
+  initial: { _tag: "idle" },
+  on: {
+    cancel: {
+      from: ["paying", "confirming"],
+      handle: (state) => {
+        expectTypeOf(state.invoice).toEqualTypeOf<string>()
+        return state.invoice === "locked" ? state : { _tag: "idle" }
+      },
+    },
+  },
+  states: {
+    idle: {
+      to: ["paying"],
+      on: { pay: (_, { invoice }) => ({ _tag: "paying", invoice }) },
+    },
+    paying: {
+      to: ["idle", "confirming"],
+      invoke: (task) =>
+        task({
+          run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+          done: ({ invoice }, result) => {
+            expectTypeOf(result).toEqualTypeOf<"paid" | "challenged">()
+            return result === "challenged" ? { _tag: "confirming", invoice } : { _tag: "idle" }
+          },
+          fail: (_, error, emit) => {
+            emit({ _tag: "payFailed", error })
+            return { _tag: "idle" }
+          },
+        }),
+    },
+    confirming: {
+      to: ["idle", "redirecting"],
+      invoke: (task) =>
+        task({
+          run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
+          done: ({ invoice }, result, emit) => {
+            if (result._tag === "paid") return { _tag: "idle" }
+            emit({ _tag: "redirect", url: result.url })
+            return { _tag: "redirecting", invoice }
+          },
+          fail: (_, error, emit) => {
+            emit({ _tag: "payFailed", error })
+            return { _tag: "idle" }
+          },
+        }),
+    },
+    redirecting: {
+      to: ["idle"],
+      after: {
+        ms: (state) => state.invoice.length * 1000,
+        to: () => ({ _tag: "idle" }),
+      },
+    },
+  },
+})
+
+expectTypeOf<DepsOf<typeof paymentMachine>>().toEqualTypeOf<PaymentDeps>()
+expectTypeOf<InvokesOf<typeof paymentMachine>>().toEqualTypeOf<{
+  readonly paying: "paid" | "challenged"
+  readonly confirming:
+    | { readonly _tag: "paid" }
+    | { readonly _tag: "redirect"; readonly url: string }
+}>()
+
+const fakePaymentDeps: PaymentDeps = {
+  pay: async () => "paid",
+  confirm: async () => ({ _tag: "paid" }),
+}
+const paymentOutputs = {
+  redirect: () => {},
+  payFailed: () => {},
+}
+
+// `deps` and `onOutput` are both required on `actor` and every framework adapter.
+// @ts-expect-error deps is required
+actor(paymentMachine, { onOutput: paymentOutputs })
+// @ts-expect-error onOutput is required
+actor(paymentMachine, { deps: fakePaymentDeps })
+actor(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
+actor(paymentMachine, { deps: () => fakePaymentDeps, onOutput: paymentOutputs })
+useReact(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
+useVue(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
+createSolid(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
+createSvelte(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
+
+// `verify` requires typed `invokes` samples for machines with `invoke`.
+// @ts-expect-error invokes is required for paymentMachine
+verify(paymentMachine, { events: [] })
+verify(paymentMachine, {
+  events: [{ _tag: "pay", invoice: "1" }],
+  invokes: {
+    paying: { done: ["paid", "challenged"] },
+    confirming: { done: [{ _tag: "paid" }, { _tag: "redirect", url: "https://example.com" }] },
+  },
+})
+verify(paymentMachine, {
+  events: [],
+  invokes: {
+    // @ts-expect-error invalid result literal for paying
+    paying: { done: ["unknown"] },
+    confirming: { done: [{ _tag: "paid" }] },
+  },
+})
+// @ts-expect-error invokes is disallowed on machines without invoke
+verify(searchMachine, { events: [], invokes: {} })
 
 // A guard returns `state` to refuse an event, and a final state may still update itself.
 door({
@@ -163,12 +327,28 @@ door({
 door({
   initial: { _tag: "open" },
   on: {
-    // @ts-expect-error `welded` has `to: []`, so a top-level handler cannot move to `closed`
-    push: () => ({ _tag: "closed", locked: false }),
+    push: {
+      from: ["open", "welded"],
+      // @ts-expect-error `welded` has `to: []`, so a scoped handler cannot move to `closed`
+      handle: () => ({ _tag: "closed", locked: false }),
+    },
   },
   states: {
     open: { to: ["closed"] },
     closed: { to: ["open"] },
+    welded: { to: [] },
+  },
+})
+
+door({
+  initial: { _tag: "open" },
+  states: {
+    open: {
+      to: ["closed"],
+      // @ts-expect-error `after.to` cannot move to `welded`
+      after: { ms: 100, to: () => ({ _tag: "welded" }) },
+    },
+    closed: { to: [] },
     welded: { to: [] },
   },
 })

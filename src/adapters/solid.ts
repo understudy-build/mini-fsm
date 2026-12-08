@@ -24,11 +24,16 @@ export const createActor = <S extends Tagged, E extends Tagged>(
  * Creates an actor for `fsm` and binds it to Solid. On the server, `slot` is skipped so storage
  * is never read during SSR.
  */
-export const createMachine = <S extends Tagged, E extends Tagged, O = never>(
-  fsm: Machine<S, E, O>,
-  ...[options]: ActorArgs<S, E, O>
+export const createMachine = <
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = never,
+  R = never,
+>(
+  fsm: Machine<S, E, O, R>,
+  ...[options]: ActorArgs<S, E, O, R>
 ): readonly [Accessor<S>, (event: E) => void, (event: E) => boolean] => {
   const resolved = isServer && options?.slot ? { ...options, slot: undefined } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  return createActor(actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O>)))
+  return createActor(actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>)))
 }

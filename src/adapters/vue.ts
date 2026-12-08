@@ -48,14 +48,14 @@ export const useActor = <S extends Tagged, E extends Tagged>(
  * Creates an actor for `fsm` and binds it to the current Vue component or `effectScope`.
  * On the server, `slot` is skipped so storage is never read during SSR.
  */
-export const useMachine = <S extends Tagged, E extends Tagged, O = never>(
-  fsm: Machine<S, E, O>,
-  ...[options]: ActorArgs<S, E, O>
+export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
+  fsm: Machine<S, E, O, R>,
+  ...[options]: ActorArgs<S, E, O, R>
 ): readonly [Readonly<ShallowRef<S>>, (event: E) => void, (event: E) => boolean] => {
   const instance = getCurrentInstance()
   const ssr = Boolean(instance && inject(ssrContextKey, null))
   const resolved = ssr && options?.slot ? { ...options, slot: undefined } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O>))
+  const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
   return useActor(running)
 }
