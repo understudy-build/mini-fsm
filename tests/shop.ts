@@ -17,7 +17,7 @@ export type CartOutput =
 
 // Static pure machine: one-shot effects are typed outputs, and `paying.run` can be wired or static.
 export const shop = (charge: () => void = () => {}) =>
-  machine<Cart, CartEvent, CartOutput>()({
+  machine<{ state: Cart; event: CartEvent; output: CartOutput }>()({
     initial: { _tag: "cart", items: 0 },
     states: {
       cart: {

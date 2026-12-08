@@ -12,7 +12,7 @@ type Job =
 type JobEvent = { readonly _tag: "start" } | { readonly _tag: "fail" } | { readonly _tag: "retry" }
 
 const job = (limit: (attempt: number) => boolean) =>
-  machine<Job, JobEvent>()({
+  machine<{ state: Job; event: JobEvent }>()({
     initial: { _tag: "queued" },
     states: {
       queued: { to: ["running"], on: { start: () => ({ _tag: "running", attempt: 1 }) } },
@@ -46,15 +46,12 @@ test("finds the shortest trace that breaks an invariant", () => {
   const report = verify(buggy, { events, invariants })
 
   expect(report).toMatchObject({ _tag: "broken", invariant: "at most 3 attempts" })
-  expect(report._tag === "broken" && report.trace.map((step) => step.event._tag)).toEqual([
-    "start",
-    "fail",
-    "retry",
-    "fail",
-    "retry",
-    "fail",
-    "retry",
-  ])
+  expect(
+    report._tag === "broken" &&
+      report.trace.map((step) =>
+        step.trigger._tag === "event" ? step.trigger.event._tag : step.trigger._tag,
+      ),
+  ).toEqual(["start", "fail", "retry", "fail", "retry", "fail", "retry"])
 })
 
 test("verifies a machine once every state is reached, none is stuck, and every invariant holds", () => {
@@ -90,7 +87,7 @@ test("a search cut off by depth is partial, not verified", () => {
 
 test("a search cut off by maxStates is partial with reason maxStates", () => {
   type Counter = { readonly _tag: "counting"; readonly n: number }
-  const counter = machine<Counter, { readonly _tag: "inc" }>()({
+  const counter = machine<{ state: Counter; event: { readonly _tag: "inc" } }>()({
     initial: { _tag: "counting", n: 0 },
     states: {
       counting: { to: [], on: { inc: (state) => ({ ...state, n: state.n + 1 }) } },
@@ -116,7 +113,7 @@ test("reports incomplete when sample events leave states unreached or stuck", ()
 
 test("reports incomplete for a state that lists a way out but no sample event takes", () => {
   type Order = { _tag: "cart" } | { _tag: "pending" } | { _tag: "done" }
-  const order = machine<Order, { _tag: "pay" } | { _tag: "confirm" }>()({
+  const order = machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
     initial: { _tag: "cart" },
     states: {
       cart: { to: ["pending"], on: { pay: () => ({ _tag: "pending" }) } },
@@ -139,7 +136,7 @@ test("supports `from` to verify starting from a non-initial state", () => {
     | { _tag: "cart"; items: number }
     | { _tag: "pending"; paid: boolean }
     | { _tag: "done" }
-  const order = machine<Order, { _tag: "pay" } | { _tag: "confirm" }>()({
+  const order = machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
     initial: { _tag: "cart", items: 0 },
     states: {
       // The guard says no to `pay` while the cart is empty, and the sample adds nothing.
@@ -181,7 +178,7 @@ test("supports state-dependent `events` function", () => {
   type ConfirmEvent =
     | { readonly _tag: "start" }
     | { readonly _tag: "confirm"; readonly token: string }
-  const confirm = machine<Confirm, ConfirmEvent>()({
+  const confirm = machine<{ state: Confirm; event: ConfirmEvent }>()({
     initial: { _tag: "idle" },
     states: {
       idle: { to: ["pending"], on: { start: () => ({ _tag: "pending", token: "tok-42" }) } },
@@ -210,7 +207,7 @@ test("supports state-dependent `events` function", () => {
 
 test("counts states equal up to key order once", () => {
   type Dial = { _tag: "off" } | { _tag: "on"; level: number }
-  const dial = machine<Dial, { _tag: "turn" } | { _tag: "twist" }>()({
+  const dial = machine<{ state: Dial; event: { _tag: "turn" } | { _tag: "twist" } }>()({
     initial: { _tag: "off" },
     states: {
       off: {
