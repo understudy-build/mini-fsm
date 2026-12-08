@@ -71,6 +71,9 @@ const checkMatches = (s: State) => {
   })
   expectTypeOf(mixed).toEqualTypeOf<string | number | null>()
 
+  // @ts-expect-error `matches` requires at least one tag
+  matches(s)
+
   // @ts-expect-error missing `failure` arm
   match(s, {
     idle: () => 0,
@@ -157,7 +160,7 @@ const paymentMachine = machine<{
       from: ["paying", "confirming"],
       handle: (state) => {
         expectTypeOf(state.invoice).toEqualTypeOf<string>()
-        return state.invoice === "locked" ? state : { _tag: "idle" }
+        return state.invoice === "locked" ? undefined : { _tag: "idle" }
       },
     },
   },
@@ -250,6 +253,123 @@ useReact(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 useVue(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSolid(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSvelte(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
+
+// `MachineSpec["deps"]` rejects callable types and unions containing functions.
+// @ts-expect-error bare function deps is disallowed
+machine<{ state: Door; event: Push; deps: () => void }>()
+// @ts-expect-error union containing a callable is disallowed
+machine<{ state: Door; event: Push; deps: { readonly x: number } | (() => void) }>()
+
+// Scoped `on` prevents spreading `state` into an illegal or malformed variant.
+machine<{ state: Payment; event: PaymentEvent }>()({
+  initial: { _tag: "idle" },
+  on: {
+    cancel: {
+      from: ["paying", "confirming"],
+      // @ts-expect-error paying cannot move to redirecting even via `{ ...state, _tag }` spread
+      handle: (state) => ({ ...state, _tag: "redirecting" as const }),
+    },
+  },
+  states: {
+    idle: { to: ["paying"] },
+    paying: { to: ["idle", "confirming"] },
+    confirming: { to: ["idle", "redirecting"] },
+    redirecting: { to: ["idle"] },
+  },
+})
+
+// `ExtractInvokes` preserves `Promise<any>`, `Promise<unknown>`, `Promise<void>`, and `Promise<string | void>`.
+type FetchState =
+  | { readonly _tag: "loading" }
+  | { readonly _tag: "done" }
+  | { readonly _tag: "err" }
+const fetchAny = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+  initial: { _tag: "loading" },
+  states: {
+    loading: {
+      to: ["done", "err"],
+      invoke: (task) =>
+        task({
+          // oxlint-disable-next-line typescript/no-explicit-any
+          run: async (): Promise<any> => ({ ok: true }),
+          done: () => ({ _tag: "done" }),
+          fail: () => ({ _tag: "err" }),
+        }),
+    },
+    done: { to: [] },
+    err: { to: [] },
+  },
+})
+verify(fetchAny, {
+  events: [],
+  // @ts-expect-error `Promise<any>` still requires explicit `done` samples
+  invokes: { loading: {} },
+})
+verify(fetchAny, { events: [], invokes: { loading: { done: [{ ok: true }] } } })
+
+const fetchUnknown = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+  initial: { _tag: "loading" },
+  states: {
+    loading: {
+      to: ["done", "err"],
+      invoke: (task) =>
+        task({
+          run: async (): Promise<unknown> => "raw",
+          done: () => ({ _tag: "done" }),
+          fail: () => ({ _tag: "err" }),
+        }),
+    },
+    done: { to: [] },
+    err: { to: [] },
+  },
+})
+expectTypeOf<InvokesOf<typeof fetchUnknown>>().toEqualTypeOf<{ readonly loading: unknown }>()
+verify(fetchUnknown, {
+  events: [],
+  // @ts-expect-error `Promise<unknown>` requires explicit `done` samples
+  invokes: { loading: {} },
+})
+verify(fetchUnknown, { events: [], invokes: { loading: { done: ["raw"] } } })
+
+const fetchMaybeVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+  initial: { _tag: "loading" },
+  states: {
+    loading: {
+      to: ["done", "err"],
+      invoke: (task) =>
+        task({
+          run: async (): Promise<string | void> => undefined,
+          done: () => ({ _tag: "done" }),
+          fail: () => ({ _tag: "err" }),
+        }),
+    },
+    done: { to: [] },
+    err: { to: [] },
+  },
+})
+verify(fetchMaybeVoid, {
+  events: [],
+  // @ts-expect-error `Promise<string | void>` requires explicit `done` samples
+  invokes: { loading: {} },
+})
+
+const fetchVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+  initial: { _tag: "loading" },
+  states: {
+    loading: {
+      to: ["done", "err"],
+      invoke: (task) =>
+        task({
+          run: async () => {},
+          done: () => ({ _tag: "done" }),
+          fail: () => ({ _tag: "err" }),
+        }),
+    },
+    done: { to: [] },
+    err: { to: [] },
+  },
+})
+verify(fetchVoid, { events: [], invokes: { loading: {} } })
 
 // `verify` requires typed `invokes` samples for machines with `invoke` and accepts bare event strings.
 // @ts-expect-error invokes is required for paymentMachine

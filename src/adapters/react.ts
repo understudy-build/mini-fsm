@@ -13,6 +13,7 @@ import {
   type StepRecord,
   type Tagged,
 } from "../index.ts"
+import { dispatchOutput, resolveDeps } from "../internal.ts"
 
 /**
  * Subscribes a React component to an existing `actor`. The server and hydration render
@@ -27,9 +28,9 @@ export const useActor = <S extends Tagged, E extends Tagged>(
 }
 
 /**
- * `initial` and `slot` are read once, like `useState`. Each step, `deps`, `onOutput`, and `onStep`
- * reads the latest render's values, so inline handlers and dependencies stay fresh without
- * `useCallback` or `useMemo`.
+ * `fsm`, `initial`, and `slot` are read once on mount, like `useState`. Each step, `deps`,
+ * `onOutput`, and `onStep` reads the latest render's values, so inline handlers and dependencies
+ * stay fresh without `useCallback` or `useMemo`.
  */
 export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
   fsm: Machine<S, E, O, R>,
@@ -50,36 +51,15 @@ export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged 
   const [running] = useState(() => {
     const initialOpts: Opts | undefined = options
     const actorOpts = {
-      ...(initialOpts?.initial !== undefined ? { initial: initialOpts.initial } : {}),
-      ...(initialOpts?.slot !== undefined ? { slot: initialOpts.slot } : {}),
-      ...(initialOpts?.deps !== undefined
-        ? {
-            deps: () => {
-              const current = latest.current?.deps
-              // `deps` is always provided when `R` is declared; function form is a `() => R` getter.
-              // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-              return (typeof current === "function" ? (current as () => R)() : current) as R
-            },
-          }
-        : {}),
+      initial: initialOpts?.initial,
+      slot: initialOpts?.slot,
+      deps: () => resolveDeps(latest.current?.deps),
       onStep: (record: StepRecord<S, E, O>) => latest.current?.onStep?.(record),
-      ...(initialOpts?.onOutput !== undefined
-        ? {
-            onOutput: (output: O) => {
-              const handler = latest.current?.onOutput
-              if (!handler) return
-              if (typeof handler === "function") {
-                handler(output)
-              } else {
-                // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-                const map = handler as unknown as Readonly<
-                  Record<string, ((value: O) => void) | undefined>
-                >
-                map[output._tag]?.(output)
-              }
-            },
-          }
-        : {}),
+      onOutput: (output: O) => {
+        const handler = latest.current?.onOutput
+        if (!handler) throw new Error(`Unhandled output "${output._tag}"`)
+        dispatchOutput(handler, output)
+      },
     }
     // `ActorArgs` conditional tuple is checked at the public `useMachine` boundary above.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
