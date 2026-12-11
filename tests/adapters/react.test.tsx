@@ -284,3 +284,101 @@ test("getter-form `deps: () => R` stays fresh across React re-renders", () => {
 
   expect(calls).toEqual(["v2"])
 })
+
+test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under StrictMode with scoped `run` and `waitFor`", async () => {
+  const deferred = Promise.withResolvers<string>()
+  const metas: Array<{ readonly tag: string; readonly subscribed: boolean }> = []
+  const scopedSignals: Array<AbortSignal> = []
+  let capturedActor:
+    | Actor<
+        { readonly _tag: "idle" } | { readonly _tag: "saving" } | { readonly _tag: "done" },
+        { readonly _tag: "save" },
+        { readonly _tag: "notice"; readonly kind: string }
+      >
+    | undefined
+
+  const saveMachine = machine<{
+    state: { readonly _tag: "idle" } | { readonly _tag: "saving" } | { readonly _tag: "done" }
+    event: { readonly _tag: "save" }
+    output: { readonly _tag: "notice"; readonly kind: string }
+  }>()({
+    initial: { _tag: "idle" },
+    run: {
+      session: {
+        from: ["idle", "saving"],
+        start: (_, { signal }) => {
+          scopedSignals.push(signal)
+        },
+      },
+    },
+    states: {
+      idle: {
+        to: ["saving"],
+        on: {
+          save: (_, __, emit) => {
+            emit({ _tag: "notice", kind: "started" })
+            return { _tag: "saving" }
+          },
+        },
+      },
+      saving: {
+        to: ["done"],
+        invoke: (task) =>
+          task({
+            abortOnUnsubscribe: false,
+            run: () => deferred.promise,
+            done: (_, __, emit) => {
+              emit({ _tag: "notice", kind: "finished" })
+              return { _tag: "done" }
+            },
+            fail: () => ({ _tag: "done" }),
+          }),
+      },
+      done: { to: [] },
+    },
+  })
+
+  const View = () => {
+    const [state, send, , running] = useMachine(saveMachine, {
+      onOutput: {
+        notice: ({ kind }, meta) => metas.push({ tag: kind, subscribed: meta.subscribed }),
+      },
+    })
+    capturedActor = running
+    return (
+      <button type="button" onClick={() => send("save")}>
+        {state._tag}
+      </button>
+    )
+  }
+
+  const { unmount } = render(
+    <StrictMode>
+      <View />
+    </StrictMode>,
+  )
+
+  // StrictMode double-mount aborted the first scoped run and kept the second active.
+  expect(scopedSignals.map((s) => s.aborted)).toEqual([true, false])
+  expect(capturedActor).toBeDefined()
+
+  const settled = capturedActor!.waitFor(
+    (r) => r.step._tag === "entered" && r.step.state._tag === "done",
+  )
+
+  fireEvent.click(screen.getByRole("button", { name: "idle" }))
+  expect(screen.getByRole("button", { name: "saving" })).toBeTruthy()
+  expect(metas).toEqual([{ tag: "started", subscribed: true }])
+
+  // Unmount while detached invoke is in flight: scoped run aborts, invoke settles with `subscribed: false`, `waitFor` resolves.
+  unmount()
+  expect(scopedSignals[1]!.aborted).toBe(true)
+
+  deferred.resolve("ok")
+  const record = await settled
+  expect(record.step._tag).toBe("entered")
+  expect(metas).toEqual([
+    { tag: "started", subscribed: true },
+    { tag: "finished", subscribed: false },
+  ])
+})

@@ -2,6 +2,7 @@ export { actor } from "./actor.ts"
 export { machine } from "./machine.ts"
 export { match, matches, type Tagged, type Variant } from "./match.ts"
 export {
+  ActorStopped,
   IllegalTransition,
   type Actor,
   type ActorArgs,
@@ -24,8 +25,10 @@ export {
   type Machine,
   type MachineSpec,
   type OutputHandler,
+  type OutputMeta,
   type OutputOf,
   type Scope,
+  type ScopedRunMap,
   type Slot,
   type StateOf,
   type Step,

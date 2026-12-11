@@ -1034,3 +1034,336 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
     states: 3,
   })
 })
+
+test("detached `abortOnUnsubscribe: false` invoke settles `waitFor` and passes `{ subscribed: false }` to `onOutput`", async () => {
+  const deferred = Promise.withResolvers<string>()
+  const metas: Array<boolean> = []
+  const m = machine<{
+    state: { readonly _tag: "idle" } | { readonly _tag: "saving" } | { readonly _tag: "saved" }
+    event: { readonly _tag: "save" }
+    output: { readonly _tag: "done"; readonly id: string }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["saving"], on: { save: () => ({ _tag: "saving" }) } },
+      saving: {
+        to: ["saved"],
+        invoke: (task) =>
+          task({
+            abortOnUnsubscribe: false,
+            run: () => deferred.promise,
+            done: (_, id, emit) => {
+              emit({ _tag: "done", id })
+              return { _tag: "saved" }
+            },
+            fail: () => ({ _tag: "saved" }),
+          }),
+      },
+      saved: { to: [] },
+    },
+  })
+
+  const running = actor(m, {
+    onOutput: {
+      done: (_, meta) => metas.push(meta.subscribed),
+    },
+  })
+  const unsub = running.subscribe(() => {})
+  const settled = running.waitFor((r) => r.step._tag === "entered" && r.step.state._tag === "saved")
+  running.send("save")
+
+  // Unsubscribe while in-flight: must NOT reject `waitFor`, and output must see `subscribed: false`.
+  unsub()
+  deferred.resolve("ok-1")
+
+  const record = await settled
+  expect(record.step).toEqual({
+    _tag: "entered",
+    state: { _tag: "saved" },
+    outputs: [{ _tag: "done", id: "ok-1" }],
+  })
+  expect(metas).toEqual([false])
+})
+
+test("top-level scoped `run` spans `from` states, coexists with `invoke`, survives `restart`, and aborts on exit/unsubscribe/stop", async () => {
+  type S =
+    | { readonly _tag: "idle" }
+    | { readonly _tag: "working"; readonly rev: number }
+    | { readonly _tag: "saving"; readonly rev: number }
+    | { readonly _tag: "done" }
+  type E =
+    | { readonly _tag: "start" }
+    | { readonly _tag: "bump" }
+    | { readonly _tag: "save" }
+    | { readonly _tag: "finish" }
+    | { readonly _tag: "errored"; readonly msg: string }
+
+  const log: Array<string> = []
+  const scopedSignals: Array<AbortSignal> = []
+  const allSignals: Array<AbortSignal> = []
+  let saveDeferred = Promise.withResolvers<void>()
+  let finiteStarts = 0
+
+  const m = machine<{ state: S; event: E }>()({
+    initial: { _tag: "idle" },
+    run: {
+      session: {
+        from: ["working", "saving"],
+        start: (s, { signal }) => {
+          log.push(`session:start:${s._tag}`)
+          scopedSignals.push(signal)
+          signal.addEventListener("abort", () => log.push("session:abort"))
+        },
+      },
+      finite: {
+        from: ["working", "saving"],
+        start: async () => {
+          finiteStarts += 1
+        },
+      },
+      global: {
+        from: "*",
+        start: (_, { signal }) => {
+          allSignals.push(signal)
+        },
+      },
+    },
+    states: {
+      idle: { to: ["working"], on: { start: () => ({ _tag: "working", rev: 1 }) } },
+      working: {
+        to: ["saving", "done"],
+        on: {
+          bump: (s) => ({ ...s, rev: s.rev + 1 }),
+          save: (s) => ({ _tag: "saving", rev: s.rev }),
+          finish: () => ({ _tag: "done" }),
+        },
+        restart: ["bump"],
+      },
+      saving: {
+        to: ["working", "done"],
+        invoke: (task) =>
+          task({
+            run: () => saveDeferred.promise,
+            done: (s) => ({ _tag: "working", rev: s.rev }),
+            fail: () => ({ _tag: "done" }),
+          }),
+      },
+      done: { to: [] },
+    },
+  })
+
+  // Restored from `slot` directly into `working` starts scoped runs on subscribe.
+  const running = actor(m, {
+    slot: { load: () => ({ _tag: "working", rev: 1 }), save: () => {} },
+  })
+  expect(scopedSignals).toHaveLength(0)
+
+  const unsub1 = running.subscribe(() => {})
+  expect(scopedSignals).toHaveLength(1)
+  expect(allSignals).toHaveLength(1)
+  expect(finiteStarts).toBe(1)
+
+  // Same-tag `restart` event does NOT restart scoped runs, and finite scoped run does NOT re-run.
+  running.send("bump")
+  expect(scopedSignals).toHaveLength(1)
+  expect(scopedSignals[0]!.aborted).toBe(false)
+  expect(finiteStarts).toBe(1)
+
+  // Moving `working -> saving` (inside `from`) keeps scoped runs alive while `invoke` runs;
+  // `done` returning to `working` also keeps them alive.
+  running.send("save")
+  expect(scopedSignals).toHaveLength(1)
+  expect(scopedSignals[0]!.aborted).toBe(false)
+  saveDeferred.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(running.get()).toEqual({ _tag: "working", rev: 2 })
+  expect(scopedSignals).toHaveLength(1)
+  expect(scopedSignals[0]!.aborted).toBe(false)
+  expect(finiteStarts).toBe(1)
+
+  // StrictMode unsubscribe + resubscribe aborts and restarts scoped runs cleanly.
+  unsub1()
+  expect(scopedSignals[0]!.aborted).toBe(true)
+  expect(allSignals[0]!.aborted).toBe(true)
+
+  const unsub2 = running.subscribe(() => {})
+  expect(scopedSignals).toHaveLength(2)
+  expect(scopedSignals[1]!.aborted).toBe(false)
+  expect(allSignals).toHaveLength(2)
+  expect(allSignals[1]!.aborted).toBe(false)
+
+  // Leaving `from` (`working -> done`) aborts `session` while keeping `from: "*"` alive.
+  running.send("finish")
+  expect(scopedSignals[1]!.aborted).toBe(true)
+  expect(allSignals[1]!.aborted).toBe(false)
+
+  // `stop()` aborts `from: "*"`.
+  running.stop()
+  expect(allSignals[1]!.aborted).toBe(true)
+  unsub2()
+  void saveDeferred
+})
+
+test("scoped `run` handles synchronous `send`/`stop` in `start` and shares `catch` / listener error routing", async () => {
+  type S =
+    | { readonly _tag: "a" }
+    | { readonly _tag: "b" }
+    | { readonly _tag: "failed"; readonly msg: string }
+  type E = { readonly _tag: "go" } | { readonly _tag: "fail"; readonly msg: string }
+
+  const started: Array<string> = []
+  const m = machine<{ state: S; event: E }>()({
+    initial: { _tag: "a" },
+    run: {
+      first: {
+        from: ["a"],
+        start: (_, { send }) => {
+          started.push("first")
+          // Synchronously leaves `a` before `second` starts: `second` must NOT start.
+          send("go")
+        },
+      },
+      second: {
+        from: ["a"],
+        start: () => {
+          started.push("second")
+        },
+      },
+      failing: {
+        from: ["b"],
+        start: async () => {
+          throw new Error("scoped boom")
+        },
+        catch: (error) => ({ _tag: "fail", msg: (error as Error).message }),
+      },
+    },
+    states: {
+      a: { to: ["b"], on: { go: () => ({ _tag: "b" }) } },
+      b: { to: ["failed"], on: { fail: (_, { msg }) => ({ _tag: "failed", msg }) } },
+      failed: { to: [] },
+    },
+  })
+
+  const running = actor(m)
+  const failedP = running.waitFor(
+    (r) => r.step._tag === "entered" && r.step.state._tag === "failed",
+  )
+  const unsub = running.subscribe(() => {})
+  await failedP
+
+  expect(started).toEqual(["first"])
+  expect(running.get()).toEqual({ _tag: "failed", msg: "scoped boom" })
+  unsub()
+})
+
+test("`after.ms` handles static `undefined`, `Infinity`, same-tag finite/Infinity transitions, invalid delays, and >32-bit chunking", () => {
+  vi.useFakeTimers()
+
+  // 1. Static `undefined` and `Infinity` skip scheduling across actor, pure `machine.after()`, and `/verify`.
+  type S =
+    | { readonly _tag: "staticUndef" }
+    | { readonly _tag: "dyn"; readonly delay: number | undefined }
+    | { readonly _tag: "done" }
+  type E =
+    | { readonly _tag: "toDyn"; readonly delay: number | undefined }
+    | { readonly _tag: "set"; readonly delay: number | undefined }
+  const m = machine<{ state: S; event: E }>()({
+    initial: { _tag: "staticUndef" },
+    states: {
+      staticUndef: {
+        to: ["dyn", "done"],
+        on: { toDyn: (_, { delay }) => ({ _tag: "dyn", delay }) },
+        after: { ms: undefined, to: () => ({ _tag: "done" }) },
+      },
+      dyn: {
+        to: ["done"],
+        on: { set: (_, { delay }) => ({ _tag: "dyn", delay }) },
+        after: { ms: (s) => s.delay, to: () => ({ _tag: "done" }) },
+      },
+      done: { to: [] },
+    },
+  })
+
+  expect(m.after({ _tag: "staticUndef" })).toEqual({ _tag: "ignored" })
+  expect(m.after({ _tag: "dyn", delay: Infinity })).toEqual({ _tag: "ignored" })
+  expect(m.after({ _tag: "dyn", delay: 100 })).toEqual({
+    _tag: "entered",
+    state: { _tag: "done" },
+    outputs: [],
+  })
+
+  const running = actor(m)
+  const unsub = running.subscribe(() => {})
+  vi.advanceTimersByTime(10_000)
+  expect(running.get()).toEqual({ _tag: "staticUndef" })
+
+  // Finite -> Infinity clears the active timer; Infinity -> finite reschedules it.
+  running.send({ _tag: "toDyn", delay: 500 })
+  vi.advanceTimersByTime(300)
+  running.send({ _tag: "set", delay: Infinity })
+  vi.advanceTimersByTime(10_000)
+  expect(running.get()).toEqual({ _tag: "dyn", delay: Infinity })
+
+  running.send({ _tag: "set", delay: 200 })
+  vi.advanceTimersByTime(199)
+  expect(running.get()).toEqual({ _tag: "dyn", delay: 200 })
+  vi.advanceTimersByTime(1)
+  expect(running.get()).toEqual({ _tag: "done" })
+  unsub()
+
+  // 2. Negative and `NaN` delays throw `RangeError` without leaking listener or starting activities on `subscribe`.
+  let activityStarted = 0
+  const badDelayMachine = machine<{
+    state: { readonly _tag: "a"; readonly delay: number } | { readonly _tag: "b" }
+    event: { readonly _tag: "go" }
+  }>()({
+    initial: { _tag: "a", delay: -1 },
+    states: {
+      a: {
+        to: ["b"],
+        on: { go: () => ({ _tag: "b" }) },
+        run: () => {
+          activityStarted += 1
+        },
+        after: { ms: (s) => s.delay, to: () => ({ _tag: "b" }) },
+      },
+      b: { to: [] },
+    },
+  })
+  expect(() => badDelayMachine.after({ _tag: "a", delay: -1 })).toThrow(RangeError)
+  expect(() => badDelayMachine.after({ _tag: "a", delay: Number.NaN })).toThrow(RangeError)
+
+  const badActor = actor(badDelayMachine)
+  const listenerCalls: Array<unknown> = []
+  expect(() => badActor.subscribe((s) => listenerCalls.push(s))).toThrow(RangeError)
+  expect(activityStarted).toBe(0)
+  // Listener saw the initial sync snapshot before `ensureStarted()` threw, then was rolled back
+  // and receives no subsequent transitions.
+  expect(listenerCalls).toEqual([{ _tag: "a", delay: -1 }])
+  badActor.send("go")
+  expect(badActor.get()).toEqual({ _tag: "b" })
+  expect(listenerCalls).toEqual([{ _tag: "a", delay: -1 }])
+
+  // 3. Delays > 2_147_483_647 ms chunk cleanly instead of overflowing 32-bit setTimeout.
+  const longDelay = 2_147_483_647 + 5_000
+  const longMachine = machine<{
+    state: { readonly _tag: "wait" } | { readonly _tag: "done" }
+    event: { readonly _tag: "cancel" }
+  }>()({
+    initial: { _tag: "wait" },
+    states: {
+      wait: { to: ["done"], after: { ms: longDelay, to: () => ({ _tag: "done" }) } },
+      done: { to: [] },
+    },
+  })
+  const longActor = actor(longMachine)
+  const unsubLong = longActor.subscribe(() => {})
+  vi.advanceTimersByTime(2_147_483_647)
+  expect(longActor.get()).toEqual({ _tag: "wait" })
+  vi.advanceTimersByTime(4_999)
+  expect(longActor.get()).toEqual({ _tag: "wait" })
+  vi.advanceTimersByTime(1)
+  expect(longActor.get()).toEqual({ _tag: "done" })
+  unsubLong()
+})

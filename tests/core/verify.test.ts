@@ -223,3 +223,272 @@ test("counts states equal up to key order once", () => {
     states: 2,
   })
 })
+
+test("`transitions` catches violations on ignored, refused, and back-edge steps, including at depth limit", () => {
+  type Door = { readonly _tag: "closed"; readonly locked: boolean } | { readonly _tag: "open" }
+  type DoorEvent =
+    | { readonly _tag: "push" }
+    | { readonly _tag: "lock" }
+    | { readonly _tag: "close" }
+  const door = machine<{
+    state: Door
+    event: DoorEvent
+    output: { readonly _tag: "warn" }
+  }>()({
+    initial: { _tag: "closed", locked: true },
+    states: {
+      closed: {
+        to: ["open"],
+        on: {
+          push: (state, _, emit) => {
+            if (state.locked) {
+              emit({ _tag: "warn" })
+              return state
+            }
+            return { _tag: "open" }
+          },
+          lock: (state) => ({ ...state, locked: !state.locked }),
+        },
+      },
+      open: {
+        to: ["closed"],
+        on: { close: () => ({ _tag: "closed", locked: true }) },
+      },
+    },
+  })
+
+  // Refused step violation carries `report.step` with outputs.
+  const refusedReport = verify(door, {
+    events: ["push", "lock", "close"],
+    transitions: {
+      "never refuse with warn": ({ step }) => !(step._tag === "refused" && step.outputs.length > 0),
+    },
+  })
+  expect(refusedReport).toMatchObject({
+    _tag: "broken",
+    invariant: "never refuse with warn",
+    step: { _tag: "refused", outputs: [{ _tag: "warn" }] },
+  })
+
+  // Ignored step violation.
+  const ignoredReport = verify(door, {
+    events: ["close"],
+    transitions: {
+      "no ignored close in closed": ({ prev, trigger, step }) =>
+        !(
+          prev._tag === "closed" &&
+          trigger._tag === "event" &&
+          trigger.event._tag === "close" &&
+          step._tag === "ignored"
+        ),
+    },
+  })
+  expect(ignoredReport).toMatchObject({
+    _tag: "broken",
+    invariant: "no ignored close in closed",
+    step: { _tag: "ignored" },
+  })
+
+  // Back-edge out of a state at `level === depth`: `open` is at depth 2 (`closed(locked) -> closed(unlocked) -> open`),
+  // and its only outgoing edge (`close`) returns to `closed(locked)` (already seen).
+  // Without checking frontier states at `level === depth`, depth: 2 would falsely report `verified`.
+  const depthEdgeReport = verify(door, {
+    events: ["lock", "push", "close"],
+    depth: 2,
+    transitions: {
+      "forbid closing": ({ prev, trigger, step }) =>
+        !(
+          prev._tag === "open" &&
+          trigger._tag === "event" &&
+          trigger.event._tag === "close" &&
+          step._tag === "entered"
+        ),
+    },
+  })
+  expect(depthEdgeReport).toMatchObject({
+    _tag: "broken",
+    invariant: "forbid closing",
+    step: { _tag: "entered", state: { _tag: "closed", locked: true } },
+  })
+})
+
+test("`transitions` omits synthetic `after` triggers for states without an active timer", () => {
+  type StepState = { readonly _tag: "a"; readonly timed: boolean } | { readonly _tag: "b" }
+  const seenTriggers: Array<string> = []
+  const m = machine<{ state: StepState; event: { readonly _tag: "toggle" } }>()({
+    initial: { _tag: "a", timed: false },
+    states: {
+      a: {
+        to: ["b"],
+        on: { toggle: (s) => ({ ...s, timed: !s.timed }) },
+        after: {
+          ms: (s) => (s.timed ? 100 : Infinity),
+          to: () => ({ _tag: "b" }),
+        },
+      },
+      b: { to: [] },
+    },
+  })
+
+  const report = verify(m, {
+    events: ["toggle"],
+    transitions: {
+      record: ({ prev, trigger }) => {
+        if (trigger._tag === "after") {
+          seenTriggers.push(`${prev._tag}:${prev._tag === "a" ? String(prev.timed) : ""}`)
+        }
+        return true
+      },
+    },
+  })
+
+  expect(report).toEqual({ _tag: "verified", states: 3 })
+  // Only `a(timed: true)` has an active timer; `a(timed: false)` (`Infinity`) and `b` (no `after`) do not emit `after`.
+  expect(seenTriggers).toEqual(["a:true"])
+})
+
+test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion order, and rejects cycles", () => {
+  type Rich =
+    | { readonly _tag: "start" }
+    | { readonly _tag: "box"; readonly value: unknown; readonly bad?: boolean }
+    | { readonly _tag: "end" }
+  type RichEvent =
+    | { readonly _tag: "first" }
+    | { readonly _tag: "second" }
+    | { readonly _tag: "boom" }
+
+  const makePair = (a: unknown, b: unknown) =>
+    machine<{ state: Rich; event: RichEvent }>()({
+      initial: { _tag: "start" },
+      states: {
+        start: {
+          to: ["box"],
+          on: {
+            first: () => ({ _tag: "box", value: a }),
+            second: () => ({ _tag: "box", value: b }),
+          },
+        },
+        box: {
+          to: ["end"],
+          on: {
+            boom: (s) =>
+              Object.is(s.value, b) ? { _tag: "box", value: b, bad: true } : { _tag: "end" },
+          },
+        },
+        end: { to: [] },
+      },
+    })
+
+  // Every formerly JSON-colliding pair must be distinguished so `boom` from the second branch triggers the invariant.
+  const sparse: Array<unknown> = []
+  sparse.length = 1
+  const pairs: ReadonlyArray<readonly [string, unknown, unknown]> = [
+    ["Set", new Set(["a"]), new Set(["b"])],
+    ["Map", new Map([["a", 1]]), new Map([["a", 2]])],
+    ["Error message", new Error("a"), new Error("b")],
+    [
+      "Error cause vs sentinel",
+      new Error("e"),
+      Object.assign(new Error("e"), { cause: "$noCause" }),
+    ],
+    [
+      "AggregateError.errors",
+      new AggregateError([new Error("a")], "agg"),
+      new AggregateError([new Error("b")], "agg"),
+    ],
+    ["RegExp", /foo/g, /foo/i],
+    ["Date", new Date(1000), new Date(2000)],
+    ["bigint", 1n, 2n],
+    ["URL vs string", new URL("https://example.com/"), "https://example.com/"],
+    [
+      "self-returning toJSON",
+      {
+        x: 1,
+        toJSON() {
+          return this
+        },
+      },
+      {
+        x: 2,
+        toJSON() {
+          return this
+        },
+      },
+    ],
+    ["sparse Array(1) vs []", sparse, []],
+    ["Set([undefined]) vs Set([null])", new Set([undefined]), new Set([null])],
+    ["NaN vs null", Number.NaN, null],
+    ["Infinity vs -Infinity", Infinity, -Infinity],
+  ]
+
+  for (const [label, a, b] of pairs) {
+    const report = verify(makePair(a, b), {
+      events: ["first", "second", "boom"],
+      invariants: {
+        [`distinguishes ${label}`]: (s) => !(s._tag === "box" && s.bad),
+      },
+    })
+    expect([label, report._tag]).toEqual([label, "broken"])
+  }
+
+  // Order-independent Set of objects and Map with object keys deduplicate to a single state.
+  const objA = { id: 1 }
+  const objB = { id: 2 }
+  type CollState = { readonly _tag: "idle" } | { readonly _tag: "held"; readonly data: unknown }
+  const setOrderMachine = machine<{
+    state: CollState
+    event: { readonly _tag: "a" } | { readonly _tag: "b" }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: {
+        to: ["held"],
+        on: {
+          a: () => ({ _tag: "held", data: new Set([objA, objB]) }),
+          b: () => ({ _tag: "held", data: new Set([{ id: 2 }, { id: 1 }]) }),
+        },
+      },
+      held: { to: [] },
+    },
+  })
+  expect(verify(setOrderMachine, { events: ["a", "b"] })).toEqual({ _tag: "verified", states: 2 })
+
+  const mapOrderMachine = machine<{
+    state: CollState
+    event: { readonly _tag: "a" } | { readonly _tag: "b" }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: {
+        to: ["held"],
+        on: {
+          a: () => ({
+            _tag: "held",
+            data: new Map([
+              [objA, "x"],
+              [objB, "y"],
+            ]),
+          }),
+          b: () => ({
+            _tag: "held",
+            data: new Map([
+              [{ id: 2 }, "y"],
+              [{ id: 1 }, "x"],
+            ]),
+          }),
+        },
+      },
+      held: { to: [] },
+    },
+  })
+  expect(verify(mapOrderMachine, { events: ["a", "b"] })).toEqual({ _tag: "verified", states: 2 })
+
+  // Circular references throw TypeError with guidance.
+  const cyclic: { _tag: "loop"; self?: unknown } = { _tag: "loop" }
+  cyclic.self = cyclic
+  const cyclicMachine = machine<{ state: typeof cyclic; event: { readonly _tag: "noop" } }>()({
+    initial: cyclic,
+    states: { loop: { to: [] } },
+  })
+  expect(() => verify(cyclicMachine, { events: [] })).toThrow(TypeError)
+})
