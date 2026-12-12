@@ -105,7 +105,7 @@ test("saves before `onStep`, listeners, and outputs run", () => {
   ])
 })
 
-test("a save that throws comes out of `send`, and the state stays committed and its activity starts", () => {
+test("a save that throws comes out of `send`, while listeners, outputs, and activity still stay in sync with the committed state", () => {
   const lines: Array<string> = []
   const full = new DOMException("Quota exceeded", "QuotaExceededError")
   const slot: Slot<Cart> = {
@@ -123,6 +123,5 @@ test("a save that throws comes out of `send`, and the state stays committed and 
   expect(() => running.send({ _tag: "pay" })).toThrow(full)
 
   expect(running.get()).toEqual({ _tag: "paying", items: 1 })
-  // Like a throwing listener, it stops the listeners and outputs left.
-  expect(lines).toEqual(["charge"])
+  expect(lines).toEqual(["toast: Paying", "track: pay", "charge"])
 })

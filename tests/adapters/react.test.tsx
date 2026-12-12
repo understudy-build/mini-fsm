@@ -323,9 +323,9 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
       },
       saving: {
         to: ["done"],
+        detached: true,
         invoke: (task) =>
           task({
-            abortOnUnsubscribe: false,
             run: () => deferred.promise,
             done: (_, __, emit) => {
               emit({ _tag: "notice", kind: "finished" })
@@ -370,13 +370,14 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
   expect(screen.getByRole("button", { name: "saving" })).toBeTruthy()
   expect(metas).toEqual([{ tag: "started", subscribed: true }])
 
-  // Unmount while detached invoke is in flight: scoped run aborts, invoke settles with `subscribed: false`, `waitFor` resolves.
+  // Unmount while in `detached: true` state: work stays alive until leaving `saving`, settles with `subscribed: false`, `waitFor` resolves.
   unmount()
-  expect(scopedSignals[1]!.aborted).toBe(true)
+  expect(scopedSignals[1]!.aborted).toBe(false)
 
   deferred.resolve("ok")
   const record = await settled
   expect(record.step._tag).toBe("entered")
+  expect(scopedSignals[1]!.aborted).toBe(true)
   expect(metas).toEqual([
     { tag: "started", subscribed: true },
     { tag: "finished", subscribed: false },

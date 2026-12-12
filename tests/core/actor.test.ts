@@ -681,7 +681,7 @@ test("`waitFor` still settles when a listener or `onOutput` throws", async () =>
   expect((await settled).step._tag).toBe("entered")
 })
 
-test("`stop()` preserves drain lock against reentrant `send()`, snapshots waiters before abort callbacks, and resumes on `subscribe`", async () => {
+test("`stop()` is terminal: halts remaining outputs, ignores subsequent sends, rejects waiters, and aborts in reverse", async () => {
   type S = { readonly _tag: "a" } | { readonly _tag: "b" } | { readonly _tag: "c" }
   type E = { readonly _tag: "go" } | { readonly _tag: "more" }
   type O = { readonly _tag: "o1" } | { readonly _tag: "o2" }
@@ -704,14 +704,14 @@ test("`stop()` preserves drain lock against reentrant `send()`, snapshots waiter
     },
   })
 
-  // 1. Calling `stop()` + `send("more")` inside output 1 must NOT recursively run `b -> c` before output 2 sees `b`.
+  // 1. Calling `stop()` inside output 1 immediately halts output 2 and drops subsequent sends.
   const observedStates: Array<S["_tag"]> = []
   const running = actor(m, {
     onOutput: {
       o1: () => {
         observedStates.push(running.get()._tag)
         running.stop()
-        running.send("more")
+        expect(running.send("more")).toEqual({ _tag: "ignored" })
       },
       o2: () => {
         observedStates.push(running.get()._tag)
@@ -719,13 +719,15 @@ test("`stop()` preserves drain lock against reentrant `send()`, snapshots waiter
     },
   })
   running.send("go")
-  expect(observedStates).toEqual(["b", "b"])
-  expect(running.get()).toEqual({ _tag: "c" })
+  expect(running.stopped).toBe(true)
+  expect(observedStates).toEqual(["b"])
+  expect(running.get()).toEqual({ _tag: "b" })
+  await expect(running.waitFor(() => true)).rejects.toBeInstanceOf(ActorStopped)
 
-  // 2. Abort callbacks run AFTER waiters are snapshotted & cleared, so an abort callback cannot
-  //    settle an old waiter or have a newly registered waiter rejected by the old `stop()`.
+  // 2. Abort callbacks run AFTER waiters are snapshotted & cleared, and subscribing after `stop()`
+  //    delivers the final state without resurrecting activities.
   let starts = 0
-  let freshWaiter: Promise<StepRecord<S, E>> | undefined
+  let lateWaiterRejected = false
   const m2 = machine<{ state: S; event: E }>()({
     initial: { _tag: "a" },
     states: {
@@ -735,10 +737,11 @@ test("`stop()` preserves drain lock against reentrant `send()`, snapshots waiter
         run: (_, { signal }) => {
           starts += 1
           signal.addEventListener("abort", () => {
-            // Registering a new waiter inside abort must NOT be rejected by the current `stop()`.
-            if (!freshWaiter) {
-              freshWaiter = running2.waitFor((r) => r.step._tag === "entered")
-            }
+            void running2
+              .waitFor(() => true)
+              .catch((err) => {
+                if (err instanceof ActorStopped) lateWaiterRejected = true
+              })
           })
         },
       },
@@ -755,14 +758,15 @@ test("`stop()` preserves drain lock against reentrant `send()`, snapshots waiter
   running2.stop()
 
   await expect(oldWaiter).rejects.toBeInstanceOf(ActorStopped)
-  expect(freshWaiter).toBeDefined()
+  await Promise.resolve()
+  expect(lateWaiterRejected).toBe(true)
 
-  // Restartable: subscribing after `stop()` starts the activity again from current state,
-  // and `freshWaiter` resolves on the next step.
-  const unsub2 = running2.subscribe(() => {})
-  expect(starts).toBe(2)
-  running2.send("go")
-  expect((await freshWaiter!).step._tag).toBe("entered")
+  const seenAfterStop: Array<S> = []
+  const unsub2 = running2.subscribe((s) => seenAfterStop.push(s))
+  expect(seenAfterStop).toEqual([{ _tag: "a" }])
+  expect(starts).toBe(1)
+  expect(running2.send("go")).toEqual({ _tag: "ignored" })
+  expect(running2.get()).toEqual({ _tag: "a" })
   unsub()
   unsub2()
 })

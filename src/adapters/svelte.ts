@@ -6,6 +6,7 @@ import {
   type ActorArgs,
   type EventInput,
   type Machine,
+  type SendResult,
   type Tagged,
 } from "../index.ts"
 
@@ -18,7 +19,7 @@ export const createActor = <S extends Tagged, E extends Tagged, O extends Tagged
   running: Actor<S, E, O>,
 ): {
   readonly state: S
-  readonly send: (event: EventInput<E>) => void
+  readonly send: (event: EventInput<E>) => SendResult<S, O>
   readonly can: (event: EventInput<E>) => boolean
 } => {
   const track = createSubscriber((update) => running.subscribe(update))
@@ -48,7 +49,7 @@ export const createMachine = <
   ...args: ActorArgs<S, E, O, R>
 ): {
   readonly state: S
-  readonly send: (event: EventInput<E>) => void
+  readonly send: (event: EventInput<E>) => SendResult<S, O>
   readonly can: (event: EventInput<E>) => boolean
   readonly actor: Actor<S, E, O>
 } => {
@@ -60,7 +61,7 @@ export const createMachine = <
     enumerable: true,
   }) as {
     readonly state: S
-    readonly send: (event: EventInput<E>) => void
+    readonly send: (event: EventInput<E>) => SendResult<S, O>
     readonly can: (event: EventInput<E>) => boolean
     readonly actor: Actor<S, E, O>
   }

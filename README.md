@@ -7,7 +7,7 @@
   mini-fsm
 </h1>
 
-A finite state machine over TypeScript tagged unions, in 6.6 kB minified (2.8 kB gzipped). States, events, and optional outputs are plain objects with a `_tag`. Adapters for React, Vue, Solid 2, and Svelte 5 live at subpaths, alongside `/persist` (Standard Schema storage) and `/verify` (breadth-first model checker).
+A finite state machine over TypeScript tagged unions, in 15.3 kB minified (5.6 kB gzipped) with zero runtime dependencies. States, events, and optional outputs are plain objects with a `_tag`. Adapters for React, Vue, Solid 2, and Svelte 5 live at subpaths, alongside `/persist` (Standard Schema storage with migrations and TTL) and `/verify` (BFS safety and liveness model checker).
 
 ## Quick start
 
@@ -113,52 +113,73 @@ const stop = payment.subscribe((state) => console.log(state._tag))
 payment.send({ _tag: "pay", invoice: "inv-42" })
 ```
 
-`machine<{ state, event, output?, deps? }>()` is curried so TypeScript infers the literal `graph`, scoped `on` state lists, and each `invoke` result type while keeping `deps` out of pure transition handlers.
+`machine<{ state, event, output?, deps? }>()` is curried so TypeScript infers the literal `graph`, scoped handlers, `always` tags, and each `invoke` result type while keeping `deps` out of pure transition handlers.
 
-## Transitions, guards, and scoped `on`
+## Transitions, guards, `always`, and scoped `on`
 
 Each state's `to` lists the other states it may move to (`[]` marks a final state). Same-tag updates are always allowed; returning `state` unchanged refuses the event.
 
-Use top-level `on` to share one handler across a subset of states without duplicating it or reaching for `Variant` casts:
+Use top-level `on` to share one handler across a subset of states (`from: [...]` or `"*"`), or pass `(rule) => [rule(...), ...]` for ordered layers where the first matching rule applies. A state's own `on` overrides scoped handlers. Scoped handlers return:
+
+- a target allowed by every state in `from`,
+- a sound same-tag field patch (`{ filter }` without `_tag`) updating fields common to every variant in `from`, even when `from` is a non-clique DAG, or
+- `undefined` to refuse.
 
 ```ts
 on: {
-  cancel: {
-    from: ["paying", "confirming"],
-    handle: (state) => (state.invoice === "locked" ? undefined : { _tag: "idle" }),
+  setFilter: {
+    from: ["idle", "loading", "ready"],
+    handle: (state, { filter }) => ({ filter, rev: state.rev + 1 }),
   },
+  escape: (rule) => [
+    rule({ from: ["help"], handle: (s) => ({ _tag: "picker", draft: s.draft }) }),
+    rule({ from: ["picker", "editing"], handle: () => ({ _tag: "sheet" }) }),
+  ],
 }
 ```
 
-A state's own `on` overrides a scoped handler for the same event. `handle` receives `state` narrowed to `from` (or use `from: "*"` for machine-wide events), returns `undefined` to refuse, and checks target tags against every state in `from`.
+Use per-state `always` for automatic eventless transitions (such as readiness joins). `always` runs atomically inside pure `transition`, `done`, `fail`, and `after` steps, collects `emit` outputs in order, validates `to` on each hop, and throws `StepLimitExceeded` on cycles:
+
+```ts
+preparing: {
+  to: ["ready"],
+  on: {
+    grillReady: (s) => ({ ...s, grillDone: true }),
+    removeDrink: (s) => ({ ...s, drinkDone: "none" }),
+  },
+  always: (s) =>
+    s.grillDone && (s.drinkDone === true || s.drinkDone === "none")
+      ? { _tag: "ready" }
+      : undefined,
+}
+```
 
 Compile-time checks fail the build when:
 
 - `states` misses a tag from `state` or adds an unknown one
 - `to` names an unknown tag or the state itself
-- a state handler, `invoke.done`/`fail`, or `after.to` returns a tag outside `to`
-- a scoped `on` handler returns a tag forbidden by any state in `from`, or a top-level scoped `run` names an unknown state tag
-- `on` or `restart` names an unknown event
-- `catch` is defined without `run`, or per-state `invoke` is combined with per-state `run`
+- a state handler, `always`, `invoke.done`/`fail`, or `after.to` returns a tag outside `to`
+- a scoped handler returns a tag forbidden by any state in `from`, patches a field missing from any state in `from`, or smuggles `_tag` through a patch
+- `on` or `restart` names an unknown event, or `catch` is defined without `run`
 - `machine.done(state, result)` passes a wrong result type for a narrowed invoking state
 - `actor` or an adapter omits `deps` or `onOutput` when declared, or misses a key in an `onOutput` map
 
-At construction time, `machine` throws if `restart` names an event the state does not handle. At runtime, untyped code that returns a tag outside `to` throws `IllegalTransition` (`from`, `to`, `trigger`).
+At construction time, `machine` throws if any per-state `restart` names an unhandled event or if a top-level `invoke` name collides with a state tag that also declares a per-state `invoke`. At runtime, untyped code that leaves `to` throws `IllegalTransition` (`from`, `to`, `trigger`).
 
-### Pure steps and `can`
+### Pure steps, `can`, and `send`
 
-`machine.transition(state, event)`, `machine.done(state, result)`, `machine.fail(state, error)`, and `machine.after(state)` are pure and return a `Step`:
+`machine.transition(state, event)`, `machine.done(state, result)`, `machine.fail(state, error)`, `machine.after(state, name?)`, and `machine.step(state, trigger)` are pure and return a `Step`:
 
 | Step                                  | Meaning                                                      |
 | ------------------------------------- | ------------------------------------------------------------ |
 | `{ _tag: "ignored" }`                 | no handler for the trigger in this state                     |
-| `{ _tag: "refused", outputs }`        | guard returned `state` (even for a `restart` or `key` event) |
-| `{ _tag: "stayed", state, outputs }`  | same tag, new object; running activity/timer keeps going     |
-| `{ _tag: "entered", state, outputs }` | new tag, or activity/timer restarted via `restart` / `key`   |
+| `{ _tag: "refused", outputs }`        | guard returned `state` or `undefined`                        |
+| `{ _tag: "stayed", state, outputs }`  | same tag, new object; unkeyed running effects keep going     |
+| `{ _tag: "entered", state, outputs }` | new tag, or effect restarted via `restart`, `key`, or settle |
 
-`can(state, event)` is `true` for `stayed` and `entered`, and `false` for `ignored` and `refused`. It discards outputs, so UI controls can derive `disabled` directly from machine rules. Events with no required fields beyond `_tag` (including optional-only payloads) accept bare tag strings everywhere an event is expected (`send("cancel")`, `can("pay")`, `transition(state, "retry")`), while events with required fields still require the object.
+`can(state, event)` is `true` for `stayed` and `entered` and `false` for `ignored` and `refused`, discarding outputs. `actor.send(event)` returns the resulting `Step` when called at top level (`{ _tag: "queued" }` when called re-entrantly mid-step, `{ _tag: "ignored" }` once stopped), so DOM handlers can decide `preventDefault()` directly (`if (actor.send("escape")._tag !== "ignored") e.preventDefault()`). Events with no required fields beyond `_tag` accept bare tag strings everywhere (`send("cancel")`, `can("pay")`).
 
-Use `matches(state, ...tags)` as a narrowing type guard and `match(state, handlers)` for exhaustive branching returning the union of all arm results:
+Use `matches(state, ...tags)` to narrow a union and `match(state, handlers)` for exhaustive branching:
 
 ```tsx
 match(payment, {
@@ -169,20 +190,79 @@ match(payment, {
 })
 ```
 
-`machine.graph` exposes the declared `to` map at runtime (for example, `graph[state._tag].length === 0` identifies final states). Effect's `Schema.TaggedStruct` and `Data.TaggedEnum` produce `_tag` directly.
+`machine.graph` exposes the declared `to` map at runtime (`graph[state._tag].length === 0` identifies final states). Effect's `Schema.TaggedStruct` and `Data.TaggedEnum` produce `_tag` directly.
 
-## Async work (`invoke` vs `run`), timers (`after`), and outputs (`emit`)
+## Effects (`invoke`, `run`, `after`) and outputs (`emit`)
 
-Side effects split into four channels:
+Side effects split into four independent channels that coexist freely on the same state and never cross-cancel each other on same-tag updates:
 
-- `invoke` belongs to **single-shot async work** (requests, mutations). It runs `run(state, { deps?, signal })`, requires `fail`, and routes settlement back through `done` or `fail` using the latest state while the entry `signal` is live. Returning the same tag (new object) from `done`/`fail` restarts the invoke; setting `key: (state) => unknown` restarts it on same-tag `on` updates when `Object.is` changes; setting `abortOnUnsubscribe: false` lets an active mutation finish, persist, and emit outputs after unmount without starting any chained state's work (call `actor.stop()` to force-abort).
-- `after` belongs to **declarative timers** (`{ ms, to, key? }`). `ms` accepts `number | undefined` or `(state) => number | undefined` for dynamic backoff or conditional timers (`undefined` or `Infinity` pauses or skips scheduling; negative or `NaN` values throw `RangeError`; delays above 24.8 days chunk cleanly). Omitting `key` keeps a deadline timer running across same-tag updates (and coexists with `invoke` for request timeouts); providing `key` resets the timer whenever `key` changes (debouncing).
-- `run` belongs to **multi-event ongoing activities** (upload progress, WebSockets, DOM observers). Per-state `run` receives `{ deps?, send, signal }`, pairs with optional `catch` and `restart`, and is mutually exclusive with per-state `invoke`. Top-level scoped `run: { [name]: { from, start, catch? } }` starts when entering `from` (or `"*"`), stays alive across transitions within `from` (including `invoke` states and `restart` events), and aborts on leaving `from`, last unsubscribe, or `actor.stop()`.
-- `emit` belongs to **one-shot transition outputs** (toasts, analytics, redirects). Handlers queue typed data into `step.outputs`; actors dispatch each output once per step through `onOutput` (either an exhaustive `{ [tag]: handler }` map or a single `(output, meta) => void` function). Each handler receives `meta: { subscribed: boolean }` so UI side effects like toasts can check whether a subscriber is still mounted when an `abortOnUnsubscribe: false` invoke settles. Outputs never replay on restore, subscribe, `can`, or `verify`.
+- **`invoke`** (single-shot async work): runs `run(state, { deps?, signal })` and routes settlement through `done` or `fail` while `signal` is live. Supports `when`, `key`, and `restart` both per-state and as top-level named entries (`invoke: { [name]: (task) => task({ from, ... }) }`). Add `items` + `key` on a top-level `invoke` to reconcile dynamic keyed concurrent tasks from state.
+- **`after`** (declarative timers): supports relative `ms` (`undefined`/`Infinity` skips; `< 0` or `NaN` throws `RangeError`; delays > 24.8 days chunk cleanly) and absolute `at` timestamps compared against `clock.now()` (overdue deadlines clamp to `0` instead of throwing). Changing a dynamic `ms` or `at` value on a same-tag step reschedules automatically; `key` resets on equal delays (debouncing). Works per-state and as top-level named entries (`after: { [name]: { from, ms | at, to, key?, when?, restart? } }` or `(each) => each({ from, items, key, ms | at, to })`).
+- **`run`** (ongoing multi-event activities): receives `{ deps?, send, signal }` and pairs with optional `catch`. Per-state `run` accepts a function `(state, scope) => ...` or `{ start, when?, key?, restart?, catch? }`. Top-level `run: { [name]: ... }` accepts `{ from, start, when?, key?, restart?, catch? }` or `(each) => each({ from, items, key, start, catch? })`. Multiple exiting activities abort in **reverse declaration order** (LIFO) with per-controller fault isolation.
+- **`emit`** (one-shot transition outputs): handlers queue typed outputs into `step.outputs`; actors dispatch each output once per step through `onOutput` (exhaustive `{ [tag]: handler }` map or single `(output, meta) => void`). `meta: { subscribed: boolean }` reports whether a subscriber is attached. Outputs never replay on restore, subscribe, `can`, or `verify`.
+
+### Concurrent fan-out, `detached` workflows, and headless actors
+
+Top-level `invoke`, `run`, and `after` let one machine coordinate concurrent requests, parallel per-entity queues, and independent deadlines while keeping all state on the tagged union:
+
+```ts
+const itineraryMachine = machine<{
+  state: Itinerary
+  event: ItineraryEvent
+  deps: BookingDeps
+}>()({
+  initial: { _tag: "idle" },
+  invoke: {
+    train: (task) =>
+      task({
+        from: ["booking"],
+        when: (s) => s.train._tag === "pending",
+        run: (_, { deps, signal }) => deps.book("train", signal),
+        done: (_, ref) => ({ train: { _tag: "confirmed", ref } }),
+        fail: () => ({ train: { _tag: "failed" } }),
+      }),
+    hotel: (task) =>
+      task({
+        from: ["booking"],
+        when: (s) => s.hotel._tag === "pending",
+        run: (_, { deps, signal }) => deps.book("hotel", signal),
+        done: (_, ref) => ({ hotel: { _tag: "confirmed", ref } }),
+        fail: () => ({ hotel: { _tag: "failed" } }),
+      }),
+    cancelRefs: (task) =>
+      task({
+        from: ["cancelling"],
+        items: (s) => s.toCancel,
+        key: (ref) => ref,
+        run: (ref, _s, { deps, signal }) => deps.cancelRef(ref, signal),
+        done: (s, _, ref) => ({ toCancel: s.toCancel.filter((r) => r !== ref) }),
+        fail: (s, _, ref) => ({ toCancel: s.toCancel.filter((r) => r !== ref) }),
+      }),
+  },
+  states: {
+    idle: { to: ["booking"], on: { book: () => initialBooking } },
+    booking: {
+      to: ["confirmed", "cancelling"],
+      on: { cancel: (s) => ({ _tag: "cancelling", toCancel: confirmedRefs(s) }) },
+      always: (s) => resolveBooking(s),
+    },
+    cancelling: {
+      to: ["cancelled"],
+      detached: true,
+      always: (s) => (s.toCancel.length === 0 ? { _tag: "cancelled" } : undefined),
+    },
+    confirmed: { to: [] },
+    cancelled: { to: [] },
+  },
+})
+```
+
+- **`detached: true`** on a state keeps its `invoke`, `run`, `after`, and matching scoped effects alive after the last subscriber unmounts, and starts chained `detached: true` states until reaching a non-detached state or calling `actor.stop()`. Before first activation (such as during SSR), detached states remain inert.
+- **Headless / supervised actors**: pass `{ start: true }` (or call `actor.start()`, returning a release handle) to run effects without a UI subscriber, `{ signal }` to stop automatically when a parent `AbortSignal` aborts (child actor supervision), `{ clock }` to inject virtual time for `after` (`ms` and `at`), and `{ onError }` to handle async listener, output, or post-abort cleanup errors instead of microtask throws.
 
 ### Awaiting steps with `waitFor`
 
-`actor.waitFor(predicate, { signal? })` resolves with the first `StepRecord` (`{ prev, trigger, step }`) matching `predicate` (or a type guard narrowing the record). It does not count as a subscriber and never starts activities on its own; `actor.stop()` rejects pending waiters with `ActorStopped` while remaining restartable on a later `subscribe`.
+`actor.waitFor(predicate, { signal? })` resolves with the first subsequent `StepRecord` (`{ prev, trigger, step }`) matching `predicate` (or a type guard narrowing the record). Calling `actor.stop()` permanently halts the actor and rejects pending and future `waitFor` promises with `ActorStopped`.
 
 ```ts
 const settled = running.waitFor((r) => r.step._tag === "entered" && r.step.state._tag === "saved", {
@@ -192,15 +272,9 @@ running.send("save")
 const record = await settled
 ```
 
-Three caller rules keep `waitFor` race-free:
-
-1. Register `waitFor` **before** calling `send` so follow-up steps produced inside the same synchronous drain are not missed.
-2. When waiting for a state that may already hold, check first: `matches(running.get(), "idle") || await running.waitFor(...)`.
-3. Pass `{ signal }` when awaiting across unmount of an `abortOnUnsubscribe: true` invoke or an inert actor with no subscribers.
+Register `waitFor` before `send` so follow-up steps in the same synchronous drain are not missed, and check `running.get()` first when waiting on a state that may already hold.
 
 ### Debounced auto-save queue
-
-`after.key` + `invoke.key` + `abortOnUnsubscribe: false` handle debounced save queues without external hooks or internal events:
 
 ```ts
 type AutoSave =
@@ -231,12 +305,12 @@ export const autoSaveMachine = machine<{
     },
     saving: {
       to: ["idle", "failed"],
+      detached: true,
       on: { edit: (s, { draft }) => ({ ...s, queued: draft }) },
       invoke: (task) =>
         task({
           run: ({ current }, { deps, signal }) => deps.save(current, signal),
           key: (s) => s.current,
-          abortOnUnsubscribe: false,
           done: (s) =>
             s.queued !== undefined ? { _tag: "saving", current: s.queued } : { _tag: "idle" },
           fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
@@ -255,7 +329,7 @@ export const autoSaveMachine = machine<{
 
 ## Frameworks
 
-Every adapter exports a local binding (`useMachine` / `createMachine`, which also exposes the underlying `actor` as the 4th tuple slot in React/Vue/Solid or `.actor` in Svelte for `waitFor` and `stop`) and a shared actor binding (`useActor` / `createActor`). `deps` accepts either an object or a `() => deps` getter (useful in setup-once frameworks when dependencies come from reactive props).
+Every adapter exports a local binding (`useMachine` / `createMachine`, exposing the underlying `actor` as the 4th tuple slot in React/Vue/Solid or `.actor` in Svelte) and a shared actor binding (`useActor` / `createActor`). `deps` accepts either an object or a `() => deps` getter.
 
 ### React
 
@@ -282,7 +356,7 @@ const PaymentView = () => {
 }
 ```
 
-`fsm`, `initial` (which also accepts a lazy `() => State` initializer), and `slot` are read once on mount like `useState`. Each step, `deps`, `onOutput`, and `onStep` reads the latest render's values, so inline handlers and dependencies stay fresh without `useCallback` or `useMemo`. Share an actor across components with `useActor(sharedActor)`.
+`fsm`, `initial` (including lazy `() => State`), `slot`, `clock`, `start`, and `signal` are read once on mount. Each step, `deps`, `onOutput`, `onStep`, and `onError` reads the latest render's values without `useCallback` or `useMemo`. Share an actor across components with `useActor(sharedActor)`.
 
 ### Vue
 
@@ -297,7 +371,7 @@ const [state, send, can] = useMachine(paymentMachine, {
 </script>
 ```
 
-`state` is a `Readonly<ShallowRef<State>>` and `can` tracks `state.value`. Inside a component, activities start on mount; inside an `effectScope` outside a component (such as a Pinia store), subscription starts immediately and cleans up on `onScopeDispose`. Use `useActor(shared)` for shared actors.
+`state` is a `Readonly<ShallowRef<State>>` and `can` tracks `state.value`. Inside a component, activities start on mount; inside an `effectScope` outside a component (such as a Pinia store), subscription starts immediately and cleans up on `onScopeDispose`.
 
 ### Solid
 
@@ -329,7 +403,7 @@ Requires Svelte 5.7. Read `payment.state` on the object (destructuring breaks re
 
 ```ts
 import { actor } from "@understudy-build/mini-fsm"
-import { createPersister } from "@understudy-build/mini-fsm/persist"
+import { clear, createPersister, skip } from "@understudy-build/mini-fsm/persist"
 import { z } from "zod"
 
 const CartSchema = z.discriminatedUnion("_tag", [
@@ -341,42 +415,33 @@ const persist = createPersister("local", {
   onDiscard: (key, reason) => console.warn(`Dropped ${key}: ${reason._tag}`),
 })
 
-const cartSlot = persist("cart", CartSchema, { version: 1 })
+const cartSlot = persist("cart", CartSchema, {
+  version: 2,
+  migrate: (saved, found) => (found === 1 ? migrateV1(saved) : undefined),
+  encode: (state: Cart) =>
+    state._tag === "paid" ? clear : state._tag === "syncing" ? skip : state,
+  ttl: 48 * 60 * 60 * 1_000,
+})
 export const cart = actor(cartMachine, { slot: cartSlot, onOutput })
 ```
 
 Key rules:
 
 - `"local"` and `"session"` return `undefined` during SSR (safe on Node 25) and catch `SecurityError` in restricted iframes. You can also pass any `{ getItem, setItem, removeItem }` storage or `undefined`.
-- `schema` is the persistence boundary on both load and save. Leaving `paid` out of `CartSchema` removes the key when entering `paid` without firing `onDiscard`, so the next visit starts from `initial`.
-- `onDiscard` fires with `{ _tag: "load" | "json" | "save", error }`, `{ _tag: "version", found }`, or `{ _tag: "invalid", issues }`. A write failure (such as quota exceeded) removes the key and never throws out of `send`.
-- Bump `{ version }` per key without invalidating other keys on the same persister. Call `cartSlot.clear()` to wipe stored data on logout.
-- States must survive `JSON.stringify` with no schema input/output transformation. Async schemas throw an error naming the key.
-- Restoring runs no handler or output, but `invoke`, `after`, and `run` start on subscribe. Carry an idempotency key on states whose work is non-idempotent.
-
-### Async backends
-
-`load` is synchronous. For IndexedDB or AsyncStorage, read before creating the actor and wrap a custom `Slot`:
-
-```ts
-import type { Slot } from "@understudy-build/mini-fsm"
-import { get, set } from "idb-keyval"
-
-const parsed = CartSchema.safeParse(await get("cart"))
-const slot: Slot<Cart> = {
-  load: () => (parsed.success ? parsed.data : undefined),
-  save: (state) => void set("cart", state).catch(report),
-}
-```
+- `save` validates and writes `result.value` (preserving schema stripping and projections). Without `encode`, moving to a state outside `schema` removes the key without firing `onDiscard`. With `encode`, return `skip` to leave the last checkpoint intact across transient states or `clear` to remove the key on terminal states.
+- `migrate(saved, foundVersion)` upgrades older persisted envelopes before running `schema`. Version mismatches without a migration never delete the stored key, keeping rolling deploys safe.
+- `ttl` (with optional `now` clock) stamps `savedAt` and removes expired entries on load, reporting `{ _tag: "expired", savedAt }`.
+- `onDiscard` fires with `{ _tag: "load" | "json" | "save", error }`, `{ _tag: "version", found }`, `{ _tag: "expired", savedAt }`, or `{ _tag: "invalid", issues }`. `onSaveError` defaults to `"remove"` (pass `"keep"` to preserve the last durable checkpoint on transient write errors). Pass `removeCorrupt: true` to delete corrupt JSON or invalid records on load.
+- Restoring runs no handler or output; `invoke`, `after`, and `run` start on subscribe or `start()`. Carry an idempotency key on states whose work is non-idempotent.
 
 ### Server rendering
 
-| Adapter | SSR and hydration behavior                                                                  |
-| ------- | ------------------------------------------------------------------------------------------- |
-| React   | `getServerSnapshot` renders `actor.initial`, then client switches to the loaded state       |
-| Vue     | `slot` is skipped on SSR; hydration renders `actor.initial`, then syncs on mount            |
-| Solid   | `slot` is skipped on SSR; hydration renders `actor.initial`, then syncs on settle           |
-| Svelte  | renders the slot's state on both sides; with `"local"`/`"session"` on SSR, patches in place |
+| Adapter | SSR and hydration behavior                                                                     |
+| ------- | ---------------------------------------------------------------------------------------------- |
+| React   | `getServerSnapshot` renders `actor.initial`, then client switches to the loaded state          |
+| Vue     | `slot` and `start` are skipped on SSR; hydration renders `actor.initial`, then syncs on mount  |
+| Solid   | `slot` and `start` are skipped on SSR; hydration renders `actor.initial`, then syncs on settle |
+| Svelte  | renders the slot's state on both sides; with `"local"`/`"session"` on SSR, patches in place    |
 
 ## Server workflows
 
@@ -398,7 +463,7 @@ await db.transaction(async (tx) => {
 
 ## Verifying (`/verify`)
 
-`verify` explores every reachable state breadth first across sample `events`, sample `invokes` settlements, and `after` timers, and returns the shortest trace that breaks any invariant:
+`verify` explores every reachable state breadth first across sample `events`, per-state/scoped/keyed `invokes` settlements, `after` timers (`ms` and `at`), and `always` chains, returning the shortest counterexample trace that breaks any safety or liveness property:
 
 ```ts
 import { verify } from "@understudy-build/mini-fsm/verify"
@@ -407,51 +472,65 @@ const report = verify(paymentMachine, {
   events: [{ _tag: "pay", invoice: "inv-1" }, "cancel"],
   invokes: {
     paying: { done: ["paid", "challenged"] },
-    confirming: { done: [{ _tag: "paid" }, { _tag: "redirect", url: "https://bank.example" }] },
+    confirming: (state) => ({
+      done: [{ _tag: "paid" }, { _tag: "redirect", url: `https://bank.example/${state.invoice}` }],
+    }),
+  },
+  invariants: {
+    "invoice non-empty": (s) => !("invoice" in s) || s.invoice.length > 0,
+  },
+  eventually: {
+    "always returns to idle": (s) => s._tag === "idle",
   },
 })
 ```
 
-`invokes` is required (and typed per invoking state) when a machine declares `invoke`; `fail` defaults to `[new Error("fail")]`, and `done` defaults to `[undefined]` when `invoke.run` returns `Promise<void>`. `after` timers fire automatically (skipping states whose `after.ms` resolves to `undefined` or `Infinity`). Optional settings: `invariants` (per-state predicates), `transitions` (per-step predicates over `{ prev, trigger, step }`, checked on every attempted edge including `ignored`, `refused`, and back-edges), `from`, `depth` (`12`), `maxStates` (`10_000`), and `key` (canonical structural encoder handling `Set`, `Map`, `Error`, `Date`, `RegExp`, `bigint`, `toJSON()`, `NaN`/`±Infinity`, and sparse arrays, throwing `TypeError` on circular references).
+- `invokes` is required (and typed per invoking state or top-level invoke name) when a machine declares `invoke`. Each entry accepts either a static `{ done, fail? }` object or a state-dependent `(state, item?) => { done, fail? }` callback. `fail` defaults to `[new Error("fail")]`, and `done` defaults to `[undefined]` for `Promise<void>`.
+- `invariants` checks safety over states (`AG P`), `transitions` checks safety over every attempted step (including `ignored`, `refused`, and back-edges), and `eventually` checks liveness (`AG EF P`: from every reachable state there exists a path to a matching state, catching deadlocks, livelocks, and oscillations in O(V + E)).
+- `stuck` uses O(V + E) tag-escape reachability: a non-final state is reported stuck when no explored path can leave its `_tag`, catching trapped error states even when benign same-tag events exist.
+- Runtime errors during exploration (`IllegalTransition`, `StepLimitExceeded`, `RangeError`) report `{ _tag: "broken", ..., error }` instead of throwing.
+- Optional settings: `from`, `depth` (`12`), `maxStates` (`10_000`), and `key` (canonical structural encoder handling `Set`, `Map`, `Error`, `Date`, `RegExp`, `bigint`, `toJSON()`, `NaN`/`±Infinity`, and sparse arrays, throwing `TypeError` on circular references).
 
-| Report                                                 | Meaning                                                                           |
-| ------------------------------------------------------ | --------------------------------------------------------------------------------- |
-| `{ _tag: "verified", states }`                         | search finished, every state tag was reached, none was stuck, all invariants held |
-| `{ _tag: "incomplete", states, unreached, stuck }`     | invariants held, but some states were never reached or had no sample way out      |
-| `{ _tag: "partial", states, reason, limit }`           | nothing broke, but `depth` or `maxStates` cut the search off                      |
-| `{ _tag: "broken", invariant, initial, trace, step? }` | shortest list of `{ trigger, state }` breaking `invariant` (`step` on transition) |
+| Report                                                         | Meaning                                                                             |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `{ _tag: "verified", states }`                                 | search finished, every state tag reached, none stuck, all safety and liveness held  |
+| `{ _tag: "incomplete", states, unreached, stuck }`             | properties held, but some state tags were never reached or trapped inside their tag |
+| `{ _tag: "partial", states, reason, limit }`                   | nothing broke, but `depth` or `maxStates` cut the search off                        |
+| `{ _tag: "broken", invariant, initial, trace, step?, error? }` | shortest list of `{ trigger, state }` breaking `invariant`                          |
 
 ## Execution order
 
-- Step order: snapshot `waitFor` waiters -> stop replaced per-state activity, exited scoped `run`s, and cleared timers -> commit `state` -> `slot.save(state)` -> `onStep` -> listeners -> `onOutput(output, { subscribed })` -> `finally`: notify snapshotted `waitFor` waiters, then start pending per-state activity, scoped `run`s, and `after` timer (if subscribed).
-- `ignored` calls `onStep`; `refused` calls `onStep` and `onOutput` and leaves active work alone (or stops a settled `invoke`/`after` without looping). Both still notify `waitFor` waiters and run `ensureStarted()` in `finally`.
-- Re-entrant `send` calls (from `run`, listeners, `onStep`, or `onOutput`) queue until the current step finishes. Queued work from an aborted activity or cleared timer is dropped on dequeue.
-- Errors thrown or rejected by `invoke.run` route to `invoke.fail`. Errors thrown by listeners, handlers, `onStep`, or `onOutput` during async settlement or `run`'s `send` are rethrown on a microtask.
-- Activities and timers start on first subscribe and stop on last unsubscribe (except `invoke` with `abortOnUnsubscribe: false`, which finishes its current promise, commits, emits with `{ subscribed: false }`, settles `waitFor`, and stops without starting chained work). `actor.stop()` clears listeners, drops queued follow-ups, aborts all activities (including `abortOnUnsubscribe: false` and scoped `run`s), rejects pending `waitFor` promises with `ActorStopped`, and remains restartable on a later `subscribe`.
+- Step order: snapshot `waitFor` waiters -> evaluate pure step + `always` chain -> pre-validate teardown and active `after` schedules -> clear replaced timers and abort replaced activities in reverse order (fault-isolated) -> commit `state` -> `slot.save(state)` -> `onStep` -> snapshotted live `listeners` -> `onOutput(output, { subscribed })` -> notify snapshotted `waitFor` waiters.
+- Synchronous re-entrant `send` calls (from listeners, `onStep`, `onOutput`, or `run`) drain in FIFO order before `ensureStarted()` launches effects for intermediate states, capped at 1,000 synchronous steps (`StepLimitExceeded`). Queued work from an aborted activity or cleared timer drops on dequeue.
+- Listener, output, save, and abort-callback exceptions are isolated per handler so sibling listeners, remaining outputs, and teardown finalizers still execute; collected errors surface after the step (or route to `onError` / microtask during async triggers). Non-`AbortError` failures thrown after abort in `run` also route to `onError`.
+- Refused `invoke` and `after` settlements stay parked across idle unsubscribe/resubscribe until exited, key-changed, schedule-changed, restarted, or stopped.
+- `actor.stop()` is terminal: it marks `stopped = true`, halts any in-progress listener/output delivery, drops queued follow-ups, aborts all running effects in reverse order (including `detached: true` states), rejects pending and future `waitFor` promises with `ActorStopped`, and ignores subsequent `send()` calls.
 
-There is no context, nesting, or parallel states. All data lives on the state variant.
+All state data lives on the tagged union. There is no separate untyped context bag.
 
 ## API
 
-| Export                                                             | Signature                                                                                                     |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `machine<{ state, event, output?, deps? }>()(def)`                 | `{ initial, graph, transition, can, done, fail, after, run }`                                                 |
-| `actor(machine, options?)`                                         | `{ initial, get(), send(event), can(event, at?), subscribe(listener), waitFor(pred, opts?), stop() }`         |
-| `matches(state, ...tags)`                                          | narrowing type guard `state is Variant<S, K>`                                                                 |
-| `match(value, handlers)`                                           | exhaustive branch over any `Tagged` union, returning the union of arm results                                 |
-| `Slot<State, Saved = State>`                                       | `{ load() => State \| undefined, save(state: Saved), clear?() }`                                              |
-| `OutputMeta`                                                       | `{ readonly subscribed: boolean }` passed as the 2nd argument to `onOutput` handlers                          |
-| `IllegalTransition`                                                | `Error` with `_tag`, `name`, `from`, `to`, `trigger`                                                          |
-| `ActorStopped`                                                     | `Error` with `_tag: "ActorStopped"` rejecting pending `waitFor` promises on `actor.stop()`                    |
-| `Variant`, `StateOf`, `EventOf`, `OutputOf`, `DepsOf`, `InvokesOf` | type helpers to narrow variants and extract unions and maps from a `Machine` or `Actor`                       |
-| `/persist` `createPersister(target, options?)`                     | `(key, schema, { version? }) => PersistedSlot`; `target` is `"local"`, `"session"`, `Storage`, or `undefined` |
-| `/verify` `verify(machine, options)`                               | `{ _tag: "verified" \| "incomplete" \| "partial" \| "broken", ... }`                                          |
-| `/react` `useMachine` / `useActor`                                 | `[state, send, can, actor]` / `[state, send, can]`                                                            |
-| `/vue` `useMachine` / `useActor`                                   | `[Readonly<ShallowRef<state>>, send, can, actor]` / `[Readonly<ShallowRef<state>>, send, can]`                |
-| `/solid` `createMachine` / `createActor`                           | `[Accessor<state>, send, can, actor]` / `[Accessor<state>, send, can]`                                        |
-| `/svelte` `createMachine` / `createActor`                          | `{ state, send, can, actor }` / `{ state, send, can }`                                                        |
+| Export                                                             | Signature                                                                                                               |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `machine<{ state, event, output?, deps? }>()(def)`                 | `{ initial, graph, transition, can, done, fail, after, step, run }`                                                     |
+| `actor(machine, options?)`                                         | `{ initial, stopped, get(), send(event), can(event, at?), start(), subscribe(listener), waitFor(pred, opts?), stop() }` |
+| `matches(state, ...tags)`                                          | narrowing type guard `state is Variant<S, K>`                                                                           |
+| `match(value, handlers)`                                           | exhaustive branch over any `Tagged` union, returning the union of arm results                                           |
+| `Clock`                                                            | `{ now(), setTimeout(cb, ms), clearTimeout(handle) }` injectable clock for `actor`                                      |
+| `Slot<State, Saved = State>`                                       | `{ load() => State \| undefined, save(state: Saved), clear?() }`                                                        |
+| `OutputMeta`                                                       | `{ readonly subscribed: boolean }` passed as the 2nd argument to `onOutput` handlers                                    |
+| `IllegalTransition`                                                | `Error` with `_tag`, `name`, `from`, `to`, `trigger`                                                                    |
+| `ActorStopped`                                                     | `Error` with `_tag: "ActorStopped"` rejecting `waitFor` on `actor.stop()`                                               |
+| `StepLimitExceeded`                                                | `Error` with `_tag: "StepLimitExceeded"`, `limit`, `kind` (`"always" \| "drain"`)                                       |
+| `Variant`, `StateOf`, `EventOf`, `OutputOf`, `DepsOf`, `InvokesOf` | type helpers to narrow variants and extract unions and invoke maps from a `Machine` or `Actor`                          |
+| `/persist` `createPersister(target, options?)`, `skip`, `clear`    | `(key, schema, { version?, migrate?, encode?, ttl?, now?, onSaveError?, removeCorrupt? }) => PersistedSlot`             |
+| `/verify` `verify(machine, options)`                               | `{ _tag: "verified" \| "incomplete" \| "partial" \| "broken", ... }`                                                    |
+| `/react` `useMachine` / `useActor`                                 | `[state, send, can, actor]` / `[state, send, can]`                                                                      |
+| `/vue` `useMachine` / `useActor`                                   | `[Readonly<ShallowRef<state>>, send, can, actor]` / `[Readonly<ShallowRef<state>>, send, can]`                          |
+| `/solid` `createMachine` / `createActor`                           | `[Accessor<state>, send, can, actor]` / `[Accessor<state>, send, can]`                                                  |
+| `/svelte` `createMachine` / `createActor`                          | `{ state, send, can, actor }` / `{ state, send, can }`                                                                  |
 
-Minified sizes: core 6.6 kB (2.8 kB gz), adapters 347 to 586 B (248 to 385 B gz), `/persist` 0.9 kB (0.5 kB gz), `/verify` 3.7 kB (1.6 kB gz). Zero runtime dependencies.
+Minified sizes: core 15.3 kB (5.6 kB gz), adapters 347 to 735 B (251 to 439 B gz), `/persist` 1.5 kB (0.8 kB gz), `/verify` 6.6 kB (2.4 kB gz). Zero runtime dependencies.
 
 ## Licence
 

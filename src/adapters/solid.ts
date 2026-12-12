@@ -7,6 +7,7 @@ import {
   type ActorArgs,
   type EventInput,
   type Machine,
+  type SendResult,
   type Tagged,
 } from "../index.ts"
 
@@ -17,7 +18,11 @@ import {
  */
 export const createActor = <S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
   running: Actor<S, E, O>,
-): readonly [Accessor<S>, (event: EventInput<E>) => void, (event: EventInput<E>) => boolean] => {
+): readonly [
+  Accessor<S>,
+  (event: EventInput<E>) => SendResult<S, O>,
+  (event: EventInput<E>) => boolean,
+] => {
   const [state, set] = createSignal(
     // Solid's overloads cannot rule out a function for a generic `S`; states are plain tagged objects.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
@@ -28,8 +33,8 @@ export const createActor = <S extends Tagged, E extends Tagged, O extends Tagged
 }
 
 /**
- * Creates an actor for `fsm` and binds it to Solid. On the server, `slot` is skipped so storage
- * is never read during SSR.
+ * Creates an actor for `fsm` and binds it to Solid. On the server, `slot` and `start` are skipped
+ * so storage and effects never run during SSR.
  */
 export const createMachine = <
   S extends Tagged,
@@ -41,11 +46,11 @@ export const createMachine = <
   ...[options]: ActorArgs<S, E, O, R>
 ): readonly [
   Accessor<S>,
-  (event: EventInput<E>) => void,
+  (event: EventInput<E>) => SendResult<S, O>,
   (event: EventInput<E>) => boolean,
   Actor<S, E, O>,
 ] => {
-  const resolved = isServer && options?.slot ? { ...options, slot: undefined } : options
+  const resolved = isServer && options ? { ...options, slot: undefined, start: false } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
   const [state, send, can] = createActor(running)

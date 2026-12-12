@@ -738,11 +738,10 @@ type SevenArgDef = Definition<
 const sevenArgCheck = (d: SevenArgDef) => d.initial
 void sevenArgCheck
 
-// Per-state `invoke` and `run` remain mutually exclusive.
+// Per-state `invoke` and `run` can now coexist cleanly on the same state.
 door({
   initial: { _tag: "open" },
   states: {
-    // @ts-expect-error per-state `invoke` and `run` cannot coexist
     open: {
       to: ["closed"],
       invoke: (task) =>
@@ -783,8 +782,11 @@ void paymentReport
 
 // 8. Adapter 4th return slot / `.actor` exposes `Actor<S, E, O>`.
 const checkAdapters = () => {
-  const [, , , reactActor] = useReact(cartMachine, { onOutput: () => {} })
+  const [, sendR, , reactActor] = useReact(cartMachine, { onOutput: () => {} })
   expectTypeOf(reactActor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+  expectTypeOf(sendR).returns.toEqualTypeOf<
+    ReturnType<Actor<Cart, CartEvent, CartOutput>["send"]>
+  >()
   const [, , , vueActor] = useVue(cartMachine, { onOutput: () => {} })
   expectTypeOf(vueActor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
   const [, , , solidActor] = createSolid(cartMachine, { onOutput: () => {} })
@@ -793,3 +795,233 @@ const checkAdapters = () => {
   expectTypeOf(svelteView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
 }
 void checkAdapters
+
+// --- 1.0 SOTA type checks ---
+
+// 9. `SameTagPatch` allows sound same-tag field updates on non-clique DAGs while rejecting bad fields and `_tag` smuggling.
+type DagState =
+  | { readonly _tag: "idle"; readonly filter: string; readonly count: number }
+  | {
+      readonly _tag: "loading"
+      readonly filter: string
+      readonly count: number
+      readonly req: number
+    }
+  | {
+      readonly _tag: "ready"
+      readonly filter: string
+      readonly count: number
+      readonly ok: boolean
+    }
+  | { readonly _tag: "done" }
+
+type DagEvent =
+  | { readonly _tag: "setFilter"; readonly filter: string }
+  | { readonly _tag: "escape" }
+  | { readonly _tag: "go" }
+
+const dagMachine = machine<{ state: DagState; event: DagEvent }>()({
+  initial: { _tag: "idle", filter: "", count: 0 },
+  on: {
+    setFilter: {
+      // Non-clique DAG: `idle` cannot move to `ready` and `ready` cannot move to `idle`,
+      // yet `SameTagPatch` allows updating shared `filter` and `count` soundly!
+      from: ["idle", "loading", "ready"],
+      handle: (state, { filter }) => ({ filter, count: state.count + 1 }),
+    },
+    escape: (rule) => [
+      rule({
+        from: ["loading"],
+        handle: (s) => ({ _tag: "idle", filter: s.filter, count: s.count }),
+      }),
+      rule({
+        from: ["ready"],
+        handle: () => ({ _tag: "done" }),
+      }),
+    ],
+  },
+  states: {
+    idle: {
+      to: ["loading"],
+      on: { go: (s) => ({ _tag: "loading", filter: s.filter, count: s.count, req: 1 }) },
+    },
+    loading: { to: ["ready", "idle"] },
+    ready: { to: ["loading", "done"] },
+    done: { to: [] },
+  },
+})
+void dagMachine
+
+// Reject non-common field, incompatible type, and `_tag` smuggling in `SameTagPatch`.
+machine<{ state: DagState; event: DagEvent }>()({
+  initial: { _tag: "idle", filter: "", count: 0 },
+  on: {
+    setFilter: {
+      from: ["idle", "loading", "ready"],
+      // @ts-expect-error `req` only exists on `loading`, not on `idle` or `ready`
+      handle: () => ({ req: 2 }),
+    },
+  },
+  states: {
+    idle: { to: ["loading"] },
+    loading: { to: ["ready", "idle"] },
+    ready: { to: ["loading", "done"] },
+    done: { to: [] },
+  },
+})
+
+machine<{ state: DagState; event: DagEvent }>()({
+  initial: { _tag: "idle", filter: "", count: 0 },
+  on: {
+    setFilter: {
+      from: ["idle", "loading", "ready"],
+      // @ts-expect-error cannot transition to `ready` because `idle` does not list `ready` in `to`
+      handle: () => ({ _tag: "ready", filter: "", count: 0, ok: true }),
+    },
+  },
+  states: {
+    idle: { to: ["loading"] },
+    loading: { to: ["ready", "idle"] },
+    ready: { to: ["loading", "done"] },
+    done: { to: [] },
+  },
+})
+
+// 10. `always` expands narrowed return types soundly through `ExpandAlways`.
+type AutoState =
+  | { readonly _tag: "a" }
+  | { readonly _tag: "b"; readonly skip: boolean }
+  | { readonly _tag: "c" }
+  | { readonly _tag: "d" }
+const autoMachine = machine<{ state: AutoState; event: { readonly _tag: "go" } }>()({
+  initial: { _tag: "a" },
+  states: {
+    a: { to: ["b"], on: { go: () => ({ _tag: "b", skip: true }) } },
+    b: {
+      to: ["c"],
+      always: (s) => (s.skip ? { _tag: "c" } : undefined),
+    },
+    c: { to: ["d"] },
+    d: { to: [] },
+  },
+})
+const autoStep = autoMachine.transition({ _tag: "a" }, "go")
+if (autoStep._tag === "entered" || autoStep._tag === "stayed") {
+  // `a -> b` and `b` has `always` to `c`, so `a | b | c` (and NOT `d`!).
+  expectTypeOf(autoStep.state).toEqualTypeOf<Variant<AutoState, "a" | "b" | "c">>()
+}
+
+// 11. Top-level scoped `invoke` (single & `items` fan-out), `run` (plain & `each`), `after` (`at` & `each`),
+//     and state-/item-dependent `verify` `invokes` callbacks.
+type FanState =
+  | { readonly _tag: "idle" }
+  | { readonly _tag: "running"; readonly tripId: string; readonly tasks: ReadonlyArray<string> }
+  | { readonly _tag: "done" }
+type FanEvent = { readonly _tag: "start"; readonly tripId: string } | { readonly _tag: "stop" }
+
+const fanMachine = machine<{
+  state: FanState
+  event: FanEvent
+  deps: { readonly work: (id: string) => Promise<number> }
+}>()({
+  initial: { _tag: "idle" },
+  invoke: {
+    head: (task) =>
+      task({
+        from: ["running"],
+        run: (s, { deps }) => deps.work(s.tripId),
+        done: (s, n) => {
+          expectTypeOf(s).toEqualTypeOf<Variant<FanState, "running">>()
+          expectTypeOf(n).toEqualTypeOf<number>()
+          return { _tag: "done" }
+        },
+        fail: () => ({ _tag: "done" }),
+      }),
+    batch: (task) =>
+      task({
+        from: ["running"],
+        items: (s) => s.tasks,
+        key: (id) => id,
+        run: (id, s, { deps }) => {
+          expectTypeOf(id).toEqualTypeOf<string>()
+          expectTypeOf(s).toEqualTypeOf<Variant<FanState, "running">>()
+          return deps.work(id)
+        },
+        done: (s, n, id) => {
+          expectTypeOf(n).toEqualTypeOf<number>()
+          expectTypeOf(id).toEqualTypeOf<string>()
+          return { tasks: s.tasks.filter((t) => t !== id) }
+        },
+        fail: (s, _, id) => ({ tasks: s.tasks.filter((t) => t !== id) }),
+      }),
+  },
+  run: {
+    single: {
+      from: ["running"],
+      key: (s) => s.tripId,
+      when: (s) => s.tasks.length > 0,
+      start: (s) => {
+        expectTypeOf(s).toEqualTypeOf<Variant<FanState, "running">>()
+      },
+    },
+    perTask: (each) =>
+      each({
+        from: ["running"],
+        items: (s) => s.tasks,
+        key: (id) => id,
+        start: (id, s) => {
+          expectTypeOf(id).toEqualTypeOf<string>()
+          expectTypeOf(s).toEqualTypeOf<Variant<FanState, "running">>()
+        },
+      }),
+  },
+  after: {
+    deadline: {
+      from: ["running"],
+      at: () => 60_000,
+      to: () => ({ _tag: "done" }),
+    },
+    perItem: (each) =>
+      each({
+        from: ["running"],
+        items: (s) => s.tasks,
+        key: (id) => id,
+        ms: 500,
+        to: (s, id) => {
+          expectTypeOf(id).toEqualTypeOf<string>()
+          return { tasks: s.tasks.filter((t) => t !== id) }
+        },
+      }),
+  },
+  states: {
+    idle: {
+      to: ["running"],
+      on: { start: (_, { tripId }) => ({ _tag: "running", tripId, tasks: ["t1"] }) },
+    },
+    running: { to: ["done"], detached: true },
+    done: { to: [] },
+  },
+})
+
+expectTypeOf<InvokesOf<typeof fanMachine>>().toEqualTypeOf<{
+  readonly head: number
+  readonly batch: number
+}>()
+
+verify(fanMachine, {
+  events: [{ _tag: "start", tripId: "x" }],
+  invokes: {
+    head: (state) => {
+      expectTypeOf(state).toEqualTypeOf<Variant<FanState, "running">>()
+      return { done: [1] }
+    },
+    batch: (state, item) => {
+      expectTypeOf(state).toEqualTypeOf<Variant<FanState, "running">>()
+      expectTypeOf(item).toEqualTypeOf<string>()
+      return { done: [2] }
+    },
+  },
+  eventually: {
+    finishes: (s) => s._tag === "done",
+  },
+})

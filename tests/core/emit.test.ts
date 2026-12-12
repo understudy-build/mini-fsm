@@ -83,7 +83,7 @@ test("listeners see the new state before outputs run, and outputs run before `ru
   ])
 })
 
-test("a send from `onOutput` waits for the current step, including its `run`", () => {
+test("a synchronous send from `onOutput` drains before starting the transient state's `run`", () => {
   const lines: Array<string> = []
   const running = actor(
     shop(() => lines.push("charge")),
@@ -105,7 +105,6 @@ test("a send from `onOutput` waits for the current step, including its `run`", (
     "listener: paying",
     "toast: Paying",
     "track: pay",
-    "charge",
     "listener: paid",
   ])
 })
@@ -178,7 +177,7 @@ test("calling `emit` once its handler has returned throws", () => {
   expect(() => late?.({ _tag: "late" })).toThrow("`emit` was called once its handler returned")
 })
 
-test("a throwing `onOutput` stops the outputs left and leaves `send` once `run` has started", () => {
+test("a throwing `onOutput` isolates sibling outputs, starts `run`, and surfaces the error", () => {
   const lines: Array<string> = []
   const toast = new Error("toast")
   const running = actor(
@@ -195,7 +194,7 @@ test("a throwing `onOutput` stops the outputs left and leaves `send` once `run` 
   running.subscribe(() => {})
 
   expect(() => running.send({ _tag: "pay" })).toThrow(toast)
-  expect(lines).toEqual(["charge"])
+  expect(lines).toEqual(["track: pay", "charge"])
   expect(running.get()).toEqual({ _tag: "paying", items: 1 })
 })
 

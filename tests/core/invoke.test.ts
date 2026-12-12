@@ -283,7 +283,7 @@ test("debounced auto-save queue: `after.key` resets debounce, `invoke.key` prese
   stop()
 })
 
-test("`abortOnUnsubscribe: false` lets an active invoke settle and emit after unmount without starting chained invokes", async () => {
+test("`detached: true` lets an active state settle and emit after unmount without starting non-detached chained states", async () => {
   type Save =
     | { readonly _tag: "idle" }
     | { readonly _tag: "saving"; readonly n: number }
@@ -304,9 +304,9 @@ test("`abortOnUnsubscribe: false` lets an active invoke settle and emit after un
       idle: { to: ["saving"], on: { save: () => ({ _tag: "saving", n: 1 }) } },
       saving: {
         to: ["chaining"],
+        detached: true,
         invoke: (task) =>
           task({
-            abortOnUnsubscribe: false,
             run: (_, { signal }) => {
               signals.push(signal)
               return first.promise
@@ -360,7 +360,7 @@ test("`abortOnUnsubscribe: false` lets an active invoke settle and emit after un
   expect(chainStarts).toBe(0)
 })
 
-test("`actor.stop()` aborts even `abortOnUnsubscribe: false` invokes", async () => {
+test("`actor.stop()` aborts even `detached: true` states", async () => {
   const p = Promise.withResolvers<void>()
   let captured: AbortSignal | undefined
   const m = machine<{
@@ -371,9 +371,9 @@ test("`actor.stop()` aborts even `abortOnUnsubscribe: false` invokes", async () 
     states: {
       saving: {
         to: ["done"],
+        detached: true,
         invoke: (task) =>
           task({
-            abortOnUnsubscribe: false,
             run: (_, { signal }) => {
               captured = signal
               return p.promise
@@ -783,7 +783,7 @@ test("`ensureStarted` does not arm `after` timer if synchronous `run` unsubscrib
   expect(stoppedActor.get()).toEqual({ _tag: "a" })
 })
 
-test("unified re-entry: `restart` resets `after`, `after` same-tag restarts `invoke`, and `done` same-tag resets deadline `after`", async () => {
+test("channel-independent re-entry: `restart` resets `after`, `key` controls cross-channel restarts, and unkeyed `invoke`/`after` never cross-clobber", async () => {
   vi.useFakeTimers()
   // 1. `restart` on a state with `after` resets the timer.
   type Poke = { readonly _tag: "wait"; readonly count: number } | { readonly _tag: "done" }
@@ -809,7 +809,8 @@ test("unified re-entry: `restart` resets `after`, `after` same-tag restarts `inv
   expect(p.get()).toEqual({ _tag: "done" })
   stopP()
 
-  // 2. `after` returning same-tag aborts & restarts `invoke`, and `done` returning same-tag resets deadline `after`.
+  // 2. Explicit `key: (s) => s.attempt` on `invoke` and `after` coordinates per-attempt timeout retries,
+  //    while unkeyed `after` preserves its enclosing deadline across same-tag `done` settlements.
   type Retry =
     | { readonly _tag: "trying"; readonly attempt: number; readonly more: boolean }
     | { readonly _tag: "done" }
@@ -822,6 +823,7 @@ test("unified re-entry: `restart` resets `after`, `after` same-tag restarts `inv
         to: ["done"],
         invoke: (task) =>
           task({
+            key: (s) => s.attempt,
             run: (_, { signal }) => {
               signals.push(signal)
               const r = Promise.withResolvers<void>()
@@ -834,6 +836,7 @@ test("unified re-entry: `restart` resets `after`, `after` same-tag restarts `inv
           }),
         after: {
           ms: 100,
+          key: (s) => s.attempt,
           to: (s) => ({ _tag: "trying", attempt: s.attempt + 1, more: s.more }),
         },
       },
@@ -1035,7 +1038,7 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
   })
 })
 
-test("detached `abortOnUnsubscribe: false` invoke settles `waitFor` and passes `{ subscribed: false }` to `onOutput`", async () => {
+test("detached state settles `waitFor` and passes `{ subscribed: false }` to `onOutput`", async () => {
   const deferred = Promise.withResolvers<string>()
   const metas: Array<boolean> = []
   const m = machine<{
@@ -1048,9 +1051,9 @@ test("detached `abortOnUnsubscribe: false` invoke settles `waitFor` and passes `
       idle: { to: ["saving"], on: { save: () => ({ _tag: "saving" }) } },
       saving: {
         to: ["saved"],
+        detached: true,
         invoke: (task) =>
           task({
-            abortOnUnsubscribe: false,
             run: () => deferred.promise,
             done: (_, id, emit) => {
               emit({ _tag: "done", id })

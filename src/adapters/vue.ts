@@ -16,6 +16,7 @@ import {
   type ActorArgs,
   type EventInput,
   type Machine,
+  type SendResult,
   type Tagged,
 } from "../index.ts"
 
@@ -29,7 +30,7 @@ export const useActor = <S extends Tagged, E extends Tagged, O extends Tagged = 
   running: Actor<S, E, O>,
 ): readonly [
   Readonly<ShallowRef<S>>,
-  (event: EventInput<E>) => void,
+  (event: EventInput<E>) => SendResult<S, O>,
   (event: EventInput<E>) => boolean,
 ] => {
   const instance = getCurrentInstance()
@@ -57,20 +58,20 @@ export const useActor = <S extends Tagged, E extends Tagged, O extends Tagged = 
 
 /**
  * Creates an actor for `fsm` and binds it to the current Vue component or `effectScope`.
- * On the server, `slot` is skipped so storage is never read during SSR.
+ * On the server, `slot` and `start` are skipped so storage and effects never run during SSR.
  */
 export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
   fsm: Machine<S, E, O, R>,
   ...[options]: ActorArgs<S, E, O, R>
 ): readonly [
   Readonly<ShallowRef<S>>,
-  (event: EventInput<E>) => void,
+  (event: EventInput<E>) => SendResult<S, O>,
   (event: EventInput<E>) => boolean,
   Actor<S, E, O>,
 ] => {
   const instance = getCurrentInstance()
   const ssr = Boolean(instance && inject(ssrContextKey, null))
-  const resolved = ssr && options?.slot ? { ...options, slot: undefined } : options
+  const resolved = ssr && options ? { ...options, slot: undefined, start: false } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
   const [state, send, can] = useActor(running)
