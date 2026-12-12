@@ -1,6 +1,13 @@
 import { afterEach, expect, test, vi } from "vitest"
 
-import { actor, IllegalTransition, machine, type StepRecord } from "../../src/index.ts"
+import {
+  actor,
+  ActorStopped,
+  IllegalTransition,
+  machine,
+  type OutputMeta,
+  type StepRecord,
+} from "../../src/index.ts"
 import { searchMachine, type Event, type State } from "../search.ts"
 import { fakeFetch } from "../utils.ts"
 
@@ -482,4 +489,359 @@ test("a guard that returns `state` refuses, even for a `restart` event", () => {
     state: { _tag: "on", level: 2 },
     outputs: [],
   })
+})
+
+test("`waitFor` matches StepRecords (entered, stayed, refused, ignored, outputs) and never starts activities", async () => {
+  type S = { readonly _tag: "idle"; readonly n: number } | { readonly _tag: "busy" }
+  type E = { readonly _tag: "inc" } | { readonly _tag: "go" } | { readonly _tag: "noop" }
+  type O = { readonly _tag: "ping"; readonly n: number }
+  let activityStarts = 0
+
+  const m = machine<{ state: S; event: E; output: O }>()({
+    initial: { _tag: "idle", n: 0 },
+    states: {
+      idle: {
+        to: ["busy"],
+        on: {
+          inc: (s, _, emit) => {
+            emit({ _tag: "ping", n: s.n + 1 })
+            return { _tag: "idle", n: s.n + 1 }
+          },
+          go: (s, _, emit) => {
+            if (s.n === 0) {
+              emit({ _tag: "ping", n: 0 })
+              return s
+            }
+            return { _tag: "busy" }
+          },
+        },
+      },
+      busy: {
+        to: [],
+        run: () => {
+          activityStarts += 1
+        },
+      },
+    },
+  })
+
+  const running = actor(m, { onOutput: () => {} })
+
+  const ignoredP = running.waitFor((r) => r.step._tag === "ignored")
+  const refusedP = running.waitFor((r) => r.step._tag === "refused")
+  const stayedP = running.waitFor(
+    (r) => r.step._tag === "stayed" && r.step.outputs.some((o) => o.n === 1),
+  )
+  const enteredP = running.waitFor((r) => r.step._tag === "entered" && r.step.state._tag === "busy")
+
+  running.send("noop")
+  running.send("go")
+  running.send("inc")
+  running.send("go")
+
+  expect((await ignoredP).step).toEqual({ _tag: "ignored" })
+  expect((await refusedP).step).toEqual({ _tag: "refused", outputs: [{ _tag: "ping", n: 0 }] })
+  expect((await stayedP).step).toEqual({
+    _tag: "stayed",
+    state: { _tag: "idle", n: 1 },
+    outputs: [{ _tag: "ping", n: 1 }],
+  })
+  expect((await enteredP).step).toEqual({
+    _tag: "entered",
+    state: { _tag: "busy" },
+    outputs: [],
+  })
+  expect(activityStarts).toBe(0)
+})
+
+test("`waitFor` isolates throwing predicates, resolves multiple waiters on one step, and handles AbortSignal", async () => {
+  type S = { readonly _tag: "a" } | { readonly _tag: "b" }
+  const m = machine<{ state: S; event: { readonly _tag: "go" } }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: { to: ["b"], on: { go: () => ({ _tag: "b" }) } },
+      b: { to: [] },
+    },
+  })
+
+  const running = actor(m)
+  const preAborted = new AbortController()
+  preAborted.abort(new Error("already aborted"))
+  await expect(running.waitFor(() => true, { signal: preAborted.signal })).rejects.toThrow(
+    "already aborted",
+  )
+
+  const liveController = new AbortController()
+  const wThrow = running.waitFor(() => {
+    throw new Error("bad predicate")
+  })
+  const w1 = running.waitFor((r) => r.step._tag === "entered", { signal: liveController.signal })
+  const w2 = running.waitFor((r) => r.step._tag === "entered")
+
+  running.send("go")
+
+  await expect(wThrow).rejects.toThrow("bad predicate")
+  expect((await w1).step._tag).toBe("entered")
+  expect((await w2).step._tag).toBe("entered")
+
+  // Aborting after resolution is a no-op.
+  liveController.abort(new Error("too late"))
+
+  // Aborting mid-step skips remaining waiters.
+  const running2 = actor(m)
+  const midController = new AbortController()
+  const wSecond = running2.waitFor(() => true, { signal: midController.signal })
+  const wFirst = running2.waitFor(() => {
+    midController.abort(new Error("aborted mid-step"))
+    return true
+  })
+  // Attach wFirst before wSecond via a fresh actor order check:
+  const running3 = actor(m)
+  const c3 = new AbortController()
+  const first = running3.waitFor(() => {
+    c3.abort(new Error("cancelled by first"))
+    return true
+  })
+  const second = running3.waitFor(() => true, { signal: c3.signal })
+  running3.send("go")
+  expect((await first).step._tag).toBe("entered")
+  await expect(second).rejects.toThrow("cancelled by first")
+  running2.send("go")
+  await Promise.allSettled([wFirst, wSecond])
+})
+
+test("`waitFor` registered inside observers skips current step, while pre-registered waiters catch same-drain follow-ups", async () => {
+  type S = { readonly _tag: "a" } | { readonly _tag: "b" } | { readonly _tag: "c" }
+  const m = machine<{ state: S; event: { readonly _tag: "ab" } | { readonly _tag: "bc" } }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: { to: ["b"], on: { ab: () => ({ _tag: "b" }) } },
+      b: { to: ["c"], on: { bc: () => ({ _tag: "c" }) } },
+      c: { to: [] },
+    },
+  })
+
+  const lateWaiters: Array<
+    Promise<StepRecord<S, { readonly _tag: "ab" } | { readonly _tag: "bc" }>>
+  > = []
+  const running = actor(m, {
+    onStep: (r) => {
+      if (r.step._tag === "entered" && r.step.state._tag === "b") {
+        // Registered during `a -> b`: must NOT match `a -> b`, MUST match queued `b -> c`.
+        lateWaiters.push(running.waitFor((next) => next.step._tag === "entered"))
+        running.send("bc")
+      }
+    },
+  })
+
+  // Registered before `send("ab")`: catches `b -> c` produced in the same drain.
+  const preRegistered = running.waitFor(
+    (r) => r.step._tag === "entered" && r.step.state._tag === "c",
+  )
+
+  running.send("ab")
+
+  const pre = await preRegistered
+  expect(pre.step._tag === "entered" && pre.step.state._tag).toBe("c")
+  expect(lateWaiters).toHaveLength(1)
+  const late = await lateWaiters[0]!
+  expect(late.step._tag === "entered" && late.step.state._tag).toBe("c")
+})
+
+test("`waitFor` still settles when a listener or `onOutput` throws", async () => {
+  type S = { readonly _tag: "a" } | { readonly _tag: "b" }
+  const m = machine<{
+    state: S
+    event: { readonly _tag: "go" }
+    output: { readonly _tag: "boom" }
+  }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: {
+        to: ["b"],
+        on: {
+          go: (_, __, emit) => {
+            emit({ _tag: "boom" })
+            return { _tag: "b" }
+          },
+        },
+      },
+      b: { to: [] },
+    },
+  })
+
+  const running = actor(m, {
+    onOutput: () => {
+      throw new Error("output threw")
+    },
+  })
+  const settled = running.waitFor((r) => r.step._tag === "entered")
+
+  expect(() => running.send("go")).toThrow("output threw")
+  expect((await settled).step._tag).toBe("entered")
+})
+
+test("`stop()` preserves drain lock against reentrant `send()`, snapshots waiters before abort callbacks, and resumes on `subscribe`", async () => {
+  type S = { readonly _tag: "a" } | { readonly _tag: "b" } | { readonly _tag: "c" }
+  type E = { readonly _tag: "go" } | { readonly _tag: "more" }
+  type O = { readonly _tag: "o1" } | { readonly _tag: "o2" }
+
+  const m = machine<{ state: S; event: E; output: O }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: {
+        to: ["b"],
+        on: {
+          go: (_, __, emit) => {
+            emit({ _tag: "o1" })
+            emit({ _tag: "o2" })
+            return { _tag: "b" }
+          },
+        },
+      },
+      b: { to: ["c"], on: { more: () => ({ _tag: "c" }) } },
+      c: { to: [] },
+    },
+  })
+
+  // 1. Calling `stop()` + `send("more")` inside output 1 must NOT recursively run `b -> c` before output 2 sees `b`.
+  const observedStates: Array<S["_tag"]> = []
+  const running = actor(m, {
+    onOutput: {
+      o1: () => {
+        observedStates.push(running.get()._tag)
+        running.stop()
+        running.send("more")
+      },
+      o2: () => {
+        observedStates.push(running.get()._tag)
+      },
+    },
+  })
+  running.send("go")
+  expect(observedStates).toEqual(["b", "b"])
+  expect(running.get()).toEqual({ _tag: "c" })
+
+  // 2. Abort callbacks run AFTER waiters are snapshotted & cleared, so an abort callback cannot
+  //    settle an old waiter or have a newly registered waiter rejected by the old `stop()`.
+  let starts = 0
+  let freshWaiter: Promise<StepRecord<S, E>> | undefined
+  const m2 = machine<{ state: S; event: E }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: {
+        to: ["b"],
+        on: { go: () => ({ _tag: "b" }) },
+        run: (_, { signal }) => {
+          starts += 1
+          signal.addEventListener("abort", () => {
+            // Registering a new waiter inside abort must NOT be rejected by the current `stop()`.
+            if (!freshWaiter) {
+              freshWaiter = running2.waitFor((r) => r.step._tag === "entered")
+            }
+          })
+        },
+      },
+      b: { to: ["c"], on: { more: () => ({ _tag: "c" }) } },
+      c: { to: [] },
+    },
+  })
+
+  const running2 = actor(m2)
+  const unsub = running2.subscribe(() => {})
+  expect(starts).toBe(1)
+
+  const oldWaiter = running2.waitFor(() => true)
+  running2.stop()
+
+  await expect(oldWaiter).rejects.toBeInstanceOf(ActorStopped)
+  expect(freshWaiter).toBeDefined()
+
+  // Restartable: subscribing after `stop()` starts the activity again from current state,
+  // and `freshWaiter` resolves on the next step.
+  const unsub2 = running2.subscribe(() => {})
+  expect(starts).toBe(2)
+  running2.send("go")
+  expect((await freshWaiter!).step._tag).toBe("entered")
+  unsub()
+  unsub2()
+})
+
+test("subscribing inside a `waitFor` predicate on `ignored` or `refused` starts pending activities via `finally`", async () => {
+  type S = { readonly _tag: "idle" }
+  type E = { readonly _tag: "ignored" } | { readonly _tag: "refused" }
+  let starts = 0
+  const m = machine<{ state: S; event: E }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: {
+        to: [],
+        on: { refused: (s) => s },
+        run: () => {
+          starts += 1
+        },
+      },
+    },
+  })
+
+  // Case 1: subscribe during `waitFor` predicate on `ignored` step.
+  const a1 = actor(m)
+  let unsub1: (() => void) | undefined
+  const p1 = a1.waitFor((r) => {
+    if (r.step._tag === "ignored") unsub1 = a1.subscribe(() => {})
+    return true
+  })
+  a1.send("ignored")
+  await p1
+  expect(starts).toBe(1)
+  unsub1?.()
+
+  // Case 2: subscribe during `waitFor` predicate on `refused` step.
+  const a2 = actor(m)
+  let unsub2: (() => void) | undefined
+  const p2 = a2.waitFor((r) => {
+    if (r.step._tag === "refused") unsub2 = a2.subscribe(() => {})
+    return true
+  })
+  a2.send("refused")
+  await p2
+  expect(starts).toBe(2)
+  unsub2?.()
+})
+
+test("`OutputMeta.subscribed` updates dynamically across outputs in a single step", () => {
+  type S = { readonly _tag: "a" } | { readonly _tag: "b" }
+  type O = { readonly _tag: "first" } | { readonly _tag: "second" }
+  const m = machine<{ state: S; event: { readonly _tag: "go" }; output: O }>()({
+    initial: { _tag: "a" },
+    states: {
+      a: {
+        to: ["b"],
+        on: {
+          go: (_, __, emit) => {
+            emit({ _tag: "first" })
+            emit({ _tag: "second" })
+            return { _tag: "b" }
+          },
+        },
+      },
+      b: { to: [] },
+    },
+  })
+
+  const metas: Array<[O["_tag"], OutputMeta]> = []
+  let unsub: (() => void) | undefined
+  const running = actor(m, {
+    onOutput: (output, meta) => {
+      metas.push([output._tag, meta])
+      if (output._tag === "first") unsub?.()
+    },
+  })
+  unsub = running.subscribe(() => {})
+  running.send("go")
+
+  expect(metas).toEqual([
+    ["first", { subscribed: true }],
+    ["second", { subscribed: false }],
+  ])
 })

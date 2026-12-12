@@ -1,14 +1,18 @@
 import {
   compiledSymbol,
   ignoredStep,
+  inFrom,
   keyChanged,
   resolveDelay,
+  runActivity,
   toEvent,
   type CompiledMachine,
   type CompiledNode,
+  type CompiledScopedRun,
   type LooseHandler,
   type LooseNode,
   type LooseScoped,
+  type LooseScopedRun,
 } from "./internal.ts"
 import type { Tagged } from "./match.ts"
 import {
@@ -23,6 +27,7 @@ import {
   type MachineSpec,
   type Scope,
   type ScopedMap,
+  type ScopedRunMap,
   type SpecDeps,
   type SpecOutput,
   type Step,
@@ -70,6 +75,7 @@ export const machine =
     const G extends Graph<Spec["state"]>,
     const F extends ScopedMap<Spec["state"], Spec["event"]> = EmptyRecord,
     const Inv extends { readonly [K in Spec["state"]["_tag"]]?: unknown } = EmptyRecord,
+    const A extends ScopedRunMap<Spec["state"]> = EmptyRecord,
   >(
     definition: Definition<
       Spec["state"],
@@ -78,7 +84,8 @@ export const machine =
       SpecDeps<Spec>,
       G,
       F,
-      Inv
+      Inv,
+      A
     >,
   ) => Machine<
     Spec["state"],
@@ -103,13 +110,24 @@ export const machine =
     const scopedOn = definition.on as unknown as
       | Readonly<Record<string, LooseScoped<S, E, O> | undefined>>
       | undefined
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    const rawScopedRuns = definition.run as unknown as
+      | Readonly<Record<string, LooseScopedRun<S, E, R> | undefined>>
+      | undefined
+
+    const scopedRuns: Array<CompiledScopedRun<S, E, R>> = []
+    if (rawScopedRuns) {
+      for (const [name, entry] of Object.entries(rawScopedRuns)) {
+        if (entry) scopedRuns.push({ ...entry, name })
+      }
+    }
 
     const states: Record<string, CompiledNode<S, E, O, R>> = {}
     for (const [tag, node] of Object.entries(rawStates)) {
       const mergedOn: Record<string, LooseHandler<S, E, O> | undefined> = {}
       if (scopedOn) {
         for (const [eventTag, scoped] of Object.entries(scopedOn)) {
-          if (scoped && (scoped.from === "*" || scoped.from.includes(tag))) {
+          if (scoped && inFrom(scoped.from, tag)) {
             mergedOn[eventTag] = scoped.handle
           }
         }
@@ -137,7 +155,7 @@ export const machine =
 
     const graph = Object.fromEntries(Object.entries(states).map(([tag, node]) => [tag, node.to]))
 
-    const transition = (state: S, input: EventInput<E>): Step<S, O> => {
+    const transition = (state: S, input: EventInput<Spec["event"]>): Step<S, O> => {
       const node = states[state._tag]
       if (!node) return ignoredStep
       const event = toEvent(input)
@@ -198,38 +216,33 @@ export const machine =
       // `fromEntries` drops the keys, which are exactly the tags `G` maps.
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       graph: graph as never,
-      // Runtime `transition` returns only `K | G[K][number]` (enforced by types and `IllegalTransition`).
+      // Runtime `transition`, `done`, `fail`, and `after` return only `K | G[K][number]`
+      // (enforced by types and `IllegalTransition`).
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       transition: transition as never,
       // `stayed` or `entered`.
-      can: (state: S, event: EventInput<E>) => "state" in transition(state, event),
-      done,
-      fail,
-      after,
+      can: (state, event) => "state" in transition(state, event),
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      done: done as never,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      fail: fail as never,
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      after: after as never,
       run: (state: S, scope: Scope<E, R>) => {
         const node = states[state._tag]
         if (!node?.run) return Promise.resolve()
-        const activity = node.run
-        // `new Promise` turns a synchronous throw into a rejection, so both take one path.
-        return new Promise<void>((resolve) =>
-          resolve(
-            activity(
-              state,
-              scope as {
-                readonly deps?: R
-                readonly send: (event: EventInput<E>) => void
-                readonly signal: AbortSignal
-              },
-            ),
-          ),
-        ).catch((error: unknown) => {
-          // The state is gone: its late errors are dropped, like its late sends.
-          if (scope.signal.aborted) return
-          if (!node.catch) throw error
-          scope.send(node.catch(error))
-        })
+        return runActivity(
+          node.run,
+          node.catch,
+          state,
+          scope as {
+            readonly deps?: R
+            readonly send: (event: EventInput<E>) => void
+            readonly signal: AbortSignal
+          },
+        )
       },
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      [compiledSymbol]: { states } as unknown as CompiledMachine,
+      [compiledSymbol]: { states, scopedRuns } as unknown as CompiledMachine,
     }
   }

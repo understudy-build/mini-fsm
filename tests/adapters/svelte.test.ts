@@ -161,3 +161,20 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
   void deferred
   vi.useRealTimers()
 })
+
+test("`createMachine` exposes `.actor` without breaking reactive `state` getter", async () => {
+  const view = createMachine(cartMachine, { onOutput: () => {} })
+  const settled = view.actor.waitFor(
+    (r) => r.step._tag === "entered" && r.step.state._tag === "paying",
+  )
+
+  expect(view.state).toEqual({ _tag: "cart", items: 0 })
+  view.send("add")
+  expect(view.state).toEqual({ _tag: "cart", items: 1 })
+  view.send("pay")
+  expect(view.state).toEqual({ _tag: "paying", items: 1 })
+
+  const record = await settled
+  expect(record.step._tag).toBe("entered")
+  expect(view.actor.get()).toEqual({ _tag: "paying", items: 1 })
+})

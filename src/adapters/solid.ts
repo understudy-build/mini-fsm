@@ -15,8 +15,8 @@ import {
  * settles in the browser, so server rendering never runs them. `can` reads `state`, so any
  * computation calling it tracks the actor.
  */
-export const createActor = <S extends Tagged, E extends Tagged>(
-  running: Actor<S, E>,
+export const createActor = <S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
+  running: Actor<S, E, O>,
 ): readonly [Accessor<S>, (event: EventInput<E>) => void, (event: EventInput<E>) => boolean] => {
   const [state, set] = createSignal(
     // Solid's overloads cannot rule out a function for a generic `S`; states are plain tagged objects.
@@ -39,8 +39,15 @@ export const createMachine = <
 >(
   fsm: Machine<S, E, O, R>,
   ...[options]: ActorArgs<S, E, O, R>
-): readonly [Accessor<S>, (event: EventInput<E>) => void, (event: EventInput<E>) => boolean] => {
+): readonly [
+  Accessor<S>,
+  (event: EventInput<E>) => void,
+  (event: EventInput<E>) => boolean,
+  Actor<S, E, O>,
+] => {
   const resolved = isServer && options?.slot ? { ...options, slot: undefined } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  return createActor(actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>)))
+  const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
+  const [state, send, can] = createActor(running)
+  return [state, send, can, running] as const
 }

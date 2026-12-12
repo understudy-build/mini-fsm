@@ -1,5 +1,5 @@
 import type { Tagged } from "./match.ts"
-import type { DepsInput, Emit, EventInput, OutputHandler, Step } from "./types.ts"
+import type { DepsInput, Emit, EventInput, OutputHandler, OutputMeta, Step } from "./types.ts"
 
 export type LooseHandler<S extends Tagged, E extends Tagged, O> = (
   state: S,
@@ -19,7 +19,7 @@ export type LooseInvoke<S extends Tagged, O, R> = {
 }
 
 export type LooseAfter<S extends Tagged, O> = {
-  readonly ms: number | ((state: S) => number | undefined)
+  readonly ms: number | undefined | ((state: S) => number | undefined)
   readonly to: (state: S, emit: Emit<O>) => S
   readonly key?: (state: S) => unknown
 }
@@ -48,6 +48,23 @@ export type LooseScoped<S extends Tagged, E extends Tagged, O> = {
   readonly handle: LooseHandler<S, E, O>
 }
 
+export type LooseScopedRun<S extends Tagged, E extends Tagged, R> = {
+  readonly from: "*" | ReadonlyArray<string>
+  readonly start: (
+    state: S,
+    scope: {
+      readonly deps?: R
+      readonly send: (event: EventInput<E>) => void
+      readonly signal: AbortSignal
+    },
+  ) => void | Promise<void>
+  readonly catch?: (error: unknown) => E
+}
+
+export type CompiledScopedRun<S extends Tagged, E extends Tagged, R> = LooseScopedRun<S, E, R> & {
+  readonly name: string
+}
+
 export type CompiledNode<S extends Tagged, E extends Tagged, O, R> = Omit<
   LooseNode<S, E, O, R>,
   "invoke" | "on"
@@ -58,6 +75,7 @@ export type CompiledNode<S extends Tagged, E extends Tagged, O, R> = Omit<
 
 export type CompiledMachine = {
   readonly states: Readonly<Record<string, CompiledNode<Tagged, Tagged, Tagged, unknown>>>
+  readonly scopedRuns: ReadonlyArray<CompiledScopedRun<Tagged, Tagged, unknown>>
 }
 
 /** Symbol carrying compiled metadata on `Machine` instances (survives shallow `{ ...fsm }` copies). */
@@ -71,28 +89,67 @@ export const keyChanged = <S>(
   next: S,
 ): boolean => Boolean(key && !Object.is(key(prev), key(next)))
 
+export const inFrom = (from: "*" | ReadonlyArray<string>, tag: string): boolean =>
+  from === "*" || from.includes(tag)
+
 export const resolveDelay = <S extends Tagged, O>(
   after: LooseAfter<S, O>,
   state: S,
-): number | undefined => (typeof after.ms === "function" ? after.ms(state) : after.ms)
+): number | undefined => {
+  const ms = typeof after.ms === "function" ? after.ms(state) : after.ms
+  if (ms === undefined || ms === Infinity) return undefined
+  if (!Number.isFinite(ms) || ms < 0) throw new RangeError(`Invalid after delay: ${ms}`)
+  return ms
+}
+
+export const runActivity = <S extends Tagged, E extends Tagged, R>(
+  activity: (
+    state: S,
+    scope: {
+      readonly deps?: R
+      readonly send: (event: EventInput<E>) => void
+      readonly signal: AbortSignal
+    },
+  ) => void | Promise<void>,
+  catchError: ((error: unknown) => E) | undefined,
+  state: S,
+  scope: {
+    readonly deps?: R
+    readonly send: (event: EventInput<E>) => void
+    readonly signal: AbortSignal
+  },
+): Promise<void> =>
+  // `new Promise` turns a synchronous throw into a rejection, so both take one path.
+  new Promise<void>((resolve) => resolve(activity(state, scope))).catch((error: unknown) => {
+    // The state/region is gone: its late errors are dropped, like its late sends.
+    if (scope.signal.aborted) return
+    if (!catchError) throw error
+    scope.send(catchError(error))
+  })
 
 export const toEvent = <E extends Tagged>(input: EventInput<E>): E =>
   // A string input is always a bare tag for a payloadless event in `E`.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   (typeof input === "string" ? { _tag: input } : input) as E
 
-export const dispatchOutput = <O extends Tagged>(handler: OutputHandler<O>, output: O): void => {
+export const dispatchOutput = <O extends Tagged>(
+  handler: OutputHandler<O>,
+  output: O,
+  meta: OutputMeta,
+): void => {
   if (typeof handler === "function") {
-    handler(output)
+    handler(output, meta)
     return
   }
   // Indexed by `output._tag`, guaranteed to match a key in the exhaustive handler map.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  const map = handler as unknown as Readonly<Record<string, ((value: O) => void) | undefined>>
+  const map = handler as unknown as Readonly<
+    Record<string, ((value: O, meta: OutputMeta) => void) | undefined>
+  >
   if (!Object.hasOwn(map, output._tag)) {
     throw new Error(`Unhandled output "${output._tag}"`)
   }
-  map[output._tag]!(output)
+  map[output._tag]!(output, meta)
 }
 
 export const resolveDeps = <R>(input: DepsInput<R> | undefined): R | undefined =>

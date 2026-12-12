@@ -14,8 +14,8 @@ import {
  * reads `state` or calls `can`, so server rendering never runs them. Read `state` from the object;
  * destructuring it copies one value and loses reactivity.
  */
-export const createActor = <S extends Tagged, E extends Tagged>(
-  running: Actor<S, E>,
+export const createActor = <S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
+  running: Actor<S, E, O>,
 ): {
   readonly state: S
   readonly send: (event: EventInput<E>) => void
@@ -50,4 +50,18 @@ export const createMachine = <
   readonly state: S
   readonly send: (event: EventInput<E>) => void
   readonly can: (event: EventInput<E>) => boolean
-} => createActor(actor(fsm, ...args))
+  readonly actor: Actor<S, E, O>
+} => {
+  const running = actor(fsm, ...args)
+  // Preserve `get state()` from `createActor` (spreading would eagerly read the getter).
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  return Object.defineProperty(createActor(running), "actor", {
+    value: running,
+    enumerable: true,
+  }) as {
+    readonly state: S
+    readonly send: (event: EventInput<E>) => void
+    readonly can: (event: EventInput<E>) => boolean
+    readonly actor: Actor<S, E, O>
+  }
+}

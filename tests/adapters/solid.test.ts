@@ -190,3 +190,24 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
   root.dispose()
   vi.useRealTimers()
 })
+
+test("`createMachine` exposes `actor` as the 4th tuple slot for `waitFor` and `stop`", async () => {
+  const root = createRoot((dispose) => {
+    const [state, send, , running] = createMachine(cartMachine, { onOutput: () => {} })
+    return { state, send, running, dispose }
+  })
+  flush()
+
+  const settled = root.running.waitFor(
+    (r) => r.step._tag === "entered" && r.step.state._tag === "paying",
+  )
+  root.send("add")
+  root.send("pay")
+  flush()
+
+  const record = await settled
+  expect(record.step._tag).toBe("entered")
+  expect(root.state()).toEqual({ _tag: "paying", items: 1 })
+  expect(root.running.get()).toEqual({ _tag: "paying", items: 1 })
+  root.dispose()
+})

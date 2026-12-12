@@ -25,8 +25,8 @@ import {
  * before moving to `running.get()`. Inside an `effectScope` without a component instance,
  * subscription runs immediately and cleans up on scope disposal.
  */
-export const useActor = <S extends Tagged, E extends Tagged>(
-  running: Actor<S, E>,
+export const useActor = <S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
+  running: Actor<S, E, O>,
 ): readonly [
   Readonly<ShallowRef<S>>,
   (event: EventInput<E>) => void,
@@ -66,11 +66,13 @@ export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged 
   Readonly<ShallowRef<S>>,
   (event: EventInput<E>) => void,
   (event: EventInput<E>) => boolean,
+  Actor<S, E, O>,
 ] => {
   const instance = getCurrentInstance()
   const ssr = Boolean(instance && inject(ssrContextKey, null))
   const resolved = ssr && options?.slot ? { ...options, slot: undefined } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
-  return useActor(running)
+  const [state, send, can] = useActor(running)
+  return [state, send, can, running] as const
 }

@@ -222,3 +222,19 @@ test("`useMachine` supports `deps` getter, `invoke`, `after`, and exhaustive `on
   wrapper.unmount()
   vi.useRealTimers()
 })
+
+test("`useMachine` exposes `actor` as the 4th tuple slot for `waitFor` and `stop`", async () => {
+  const scope = effectScope()
+  const [state, send, , running] = scope.run(() => useMachine(cartMachine, { onOutput: () => {} }))!
+
+  const settled = running.waitFor(
+    (r) => r.step._tag === "entered" && r.step.state._tag === "paying",
+  )
+  send("add")
+  send("pay")
+  const record = await settled
+  expect(record.step._tag).toBe("entered")
+  expect(state.value).toEqual({ _tag: "paying", items: 1 })
+  expect(running.get()).toEqual({ _tag: "paying", items: 1 })
+  scope.stop()
+})
