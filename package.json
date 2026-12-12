@@ -61,6 +61,7 @@
     "build": "tsdown",
     "typecheck": "tsrs --noEmit",
     "test": "vitest run",
+    "test:corpus": "vitest run tests/corpus tests/persist/durability.test.ts",
     "lint": "oxlint --deny-warnings",
     "format": "oxfmt",
     "format:check": "oxfmt --check",

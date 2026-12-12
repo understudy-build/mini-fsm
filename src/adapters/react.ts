@@ -11,10 +11,10 @@ import {
   actor,
   type Actor,
   type ActorArgs,
+  type Clock,
   type DepsInput,
   type EventInput,
   type InitialInput,
-  type Machine,
   type OutputHandler,
   type OutputMeta,
   type Slot,
@@ -22,6 +22,7 @@ import {
   type Tagged,
 } from "../index.ts"
 import { dispatchOutput, resolveDeps } from "../internal.ts"
+import type { ActorMachine } from "../types.ts"
 
 const makeSelectedReader = <S>(getRaw: () => S, select: (state: S) => unknown): (() => unknown) => {
   let has = false
@@ -48,27 +49,43 @@ const makeSelectedReader = <S>(getRaw: () => S, select: (state: S) => unknown): 
  * without mismatches. Pass an optional `select` function to subscribe only to a derived slice
  * (compared with `Object.is`) and skip unrelated updates.
  */
-export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
-  running: Actor<S, E, O>,
+export function useActor<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+>(
+  running: Actor<S, E, O, Public>,
 ): {
   readonly state: S
-  readonly send: (event: EventInput<E>) => void
-  readonly can: (event: EventInput<E>) => boolean
+  readonly send: (event: EventInput<Public>) => void
+  readonly can: (event: EventInput<Public>) => boolean
 }
-export function useActor<S extends Tagged, E extends Tagged, Selected, O extends Tagged = Tagged>(
-  running: Actor<S, E, O>,
+export function useActor<
+  S extends Tagged,
+  E extends Tagged,
+  Selected,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+>(
+  running: Actor<S, E, O, Public>,
   select: (state: S) => Selected,
 ): {
   readonly state: Selected
-  readonly send: (event: EventInput<E>) => void
+  readonly send: (event: EventInput<Public>) => void
 }
-export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
-  running: Actor<S, E, O>,
+export function useActor<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+>(
+  running: Actor<S, E, O, Public>,
   select?: (state: S) => unknown,
 ): {
   readonly state: unknown
-  readonly send: (event: EventInput<E>) => void
-  readonly can?: (event: EventInput<E>) => boolean
+  readonly send: (event: EventInput<Public>) => void
+  readonly can?: (event: EventInput<Public>) => boolean
 } {
   const [getSnapshot, getServerSnapshot] = useMemo(
     () =>
@@ -84,7 +101,7 @@ export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = 
   const can = useCallback(
     // `can` is only returned when `select` is absent, where `snapshot` is `S`.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    (event: EventInput<E>) => running.can(event, snapshot as S),
+    (event: EventInput<Public>) => running.can(event, snapshot as S),
     [running, snapshot],
   )
   return select
@@ -93,22 +110,30 @@ export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = 
 }
 
 /**
- * `fsm`, `initial`, and `slot` are read once on mount, like `useState`. Each step, `deps`,
- * `onOutput`, and `onStep` reads the latest render's values, so inline handlers and dependencies
- * stay fresh without `useCallback` or `useMemo`.
+ * Machine, initial state, slot, clock and step limit are fixed on mount.
+ * Dependencies and error, step and output callbacks read the latest committed props.
  */
-export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
-  fsm: Machine<S, E, O, R>,
+export const useMachine = <
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = never,
+  R = never,
+  Public extends E = E,
+>(
+  fsm: ActorMachine<S, E, O, R, Public>,
   ...[options]: ActorArgs<S, E, O, R>
 ): {
   readonly state: S
-  readonly send: (event: EventInput<E>) => void
-  readonly can: (event: EventInput<E>) => boolean
-  readonly actor: Actor<S, E, O>
+  readonly send: (event: EventInput<Public>) => void
+  readonly can: (event: EventInput<Public>) => boolean
+  readonly actor: Actor<S, E, O, Public>
 } => {
   type Opts = {
     readonly initial?: InitialInput<S>
     readonly slot?: Slot<S>
+    readonly clock?: Clock
+    readonly maxSteps?: number
+    readonly onError?: (error: unknown) => void
     readonly deps?: DepsInput<R>
     readonly onStep?: (record: StepRecord<S, E, O>) => void
     readonly onOutput?: OutputHandler<O>
@@ -123,6 +148,13 @@ export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged 
     const actorOpts = {
       initial: initialOpts?.initial,
       slot: initialOpts?.slot,
+      clock: initialOpts?.clock,
+      maxSteps: initialOpts?.maxSteps,
+      onError: (error: unknown) => {
+        const handler = latest.current?.onError
+        if (!handler) throw error
+        handler(error)
+      },
       deps: () => resolveDeps(latest.current?.deps),
       onStep: (record: StepRecord<S, E, O>) => latest.current?.onStep?.(record),
       onOutput: (output: O, meta: OutputMeta) => {

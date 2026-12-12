@@ -13,36 +13,68 @@ export type Storage = {
 /** `"local"` or `"session"` resolves browser Web Storage safely (undefined on SSR or restricted iframes). */
 export type StorageTarget = "local" | "session" | Storage | undefined
 
-/**
- * Why data was discarded or failed to persist. `load`, `json`, `version`, and `invalid`: saved
- * data did not load, so the actor falls back to `initial`. `save`: a write failed (such as over
- * quota), so the key is removed and the next visit starts fresh instead of resuming an older state.
- */
-export type Discard =
-  | { readonly _tag: "load"; readonly error: unknown }
-  | { readonly _tag: "json"; readonly error: unknown }
+type Issues = ReadonlyArray<StandardSchemaV1.Issue>
+type Incompatibility =
   | { readonly _tag: "version"; readonly found: unknown }
-  | { readonly _tag: "invalid"; readonly issues: ReadonlyArray<StandardSchemaV1.Issue> }
-  | { readonly _tag: "save"; readonly error: unknown }
+  | { readonly _tag: "migration"; readonly from: number; readonly issues: Issues }
+  | { readonly _tag: "migration"; readonly from: number; readonly error: unknown }
 
-export type PersistedSlot<S> = Slot<S, Tagged> & {
-  /** Removes the stored key without triggering `onDiscard`. */
-  readonly clear: () => void
+/** A version mismatch must stop the actor before initial work can repeat a saved operation. */
+export class IncompatibleSnapshot extends Error {
+  readonly _tag = "IncompatibleSnapshot"
+  override readonly name = "IncompatibleSnapshot"
+  readonly key: string
+  readonly version: number
+  readonly reason: Incompatibility
+
+  constructor(key: string, { version, reason }: { version: number; reason: Incompatibility }) {
+    const found = reason._tag === "version" ? reason.found : reason.from
+    const saved = isVersion(found) ? `version ${found}` : "a missing or invalid version"
+    super(`"${key}": cannot restore ${saved} as version ${version}`, {
+      cause: "error" in reason ? reason.error : reason,
+    })
+    this.key = key
+    this.version = version
+    this.reason = reason
+  }
 }
 
 /**
- * `schema` is the persistence boundary: states it accepts are saved and restored, and moving to a
- * state outside `schema` (such as a final state) removes the key so the next visit starts fresh
- * without firing `onDiscard`. The schema decodes what `JSON.stringify` wrote, so its encoded form
- * must be the state itself.
+ * Loading falls back to the initial state for `load`, `json` and `invalid`. A `version` or
+ * `migration` failure throws IncompatibleSnapshot. A `conflict` skips a stale write, while
+ * `save` reports a failed write or automatic removal. Neither rolls back the actor.
+ */
+export type Discard =
+  | Incompatibility
+  | { readonly _tag: "load"; readonly error: unknown }
+  | { readonly _tag: "json"; readonly error: unknown }
+  | { readonly _tag: "invalid"; readonly issues: Issues }
+  | { readonly _tag: "save"; readonly error: unknown }
+  | { readonly _tag: "conflict" }
+
+export type PersistedSlot<S> = Slot<S, Tagged> & {
+  /** Explicitly removes the stored key, even after a conflict or incompatible snapshot. */
+  readonly clear: () => void
+}
+
+type Decoder<S> = StandardSchemaV1<unknown, S>
+type Format<S> = {
+  readonly schema: Decoder<S>
+  readonly version: number
+  /** Each synchronous schema decodes one older version directly into the current state. */
+  readonly migrate?: Readonly<Record<number, Decoder<NoInfer<S>>>>
+}
+
+/**
+ * The current schema decodes saved JSON and selects which states and fields to save.
+ * A state outside it removes the checkpoint. Its output must round-trip through JSON.
+ * Pass a schema alone to use the persister's version. For upgrades, pass
+ * `{ schema, version, migrate: { 1: oldSchema.transform(toCurrent) } }`.
+ * The current schema checks the migration result. The next commit writes the new version.
  */
 export type Persist = <S extends Tagged>(
   key: string,
-  schema: StandardSchemaV1<unknown, S>,
-  options?: {
-    /** Overrides the persister's default version for this key. */
-    readonly version?: number
-  },
+  format: Decoder<S> | Format<S>,
 ) => PersistedSlot<S>
 
 const resolve = (target: StorageTarget): Storage | undefined => {
@@ -55,10 +87,14 @@ const resolve = (target: StorageTarget): Storage | undefined => {
   }
 }
 
+const isVersion = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+
 /**
- * Stores `{ version, state }` as JSON under each key, and validates `state` with the key's schema
- * on load and save. Pass `"local"` or `"session"` for SSR-safe browser storage, a custom `Storage`,
- * or `undefined` to disable persistence.
+ * Stores `{ version, state }` as JSON. Use a separate slot per writer. Before each automatic
+ * mutation, compare the bytes last loaded or saved with the current value. This detects a
+ * competing save or deletion already visible to this writer. A concurrent write can still
+ * land between the check and the write. Use a transaction for strict coordination.
  */
 export const createPersister =
   (
@@ -72,64 +108,123 @@ export const createPersister =
       readonly onDiscard?: (key: string, reason: Discard) => void
     } = {},
   ): Persist =>
-  (key, schema, options) => {
-    const version = options?.version ?? defaultVersion
-    const remove = () => {
+  <S extends Tagged>(key: string, format: Decoder<S> | Format<S>): PersistedSlot<S> => {
+    const { schema, version, migrate }: Format<S> =
+      "~standard" in format ? { schema: format, version: defaultVersion } : format
+    if (!isVersion(version)) {
+      throw new RangeError(`"${key}": version must be a nonnegative safe integer`)
+    }
+    for (const source of Object.keys(migrate ?? {})) {
+      const from = Number(source)
+      if (!isVersion(from) || from >= version || source !== String(from)) {
+        throw new RangeError(
+          `"${key}": expected a migration from an older version, got "${source}"`,
+        )
+      }
+    }
+
+    let previous: string | null = null
+    const clear = () => {
+      previous = null
       try {
         resolve(target)?.removeItem(key)
       } catch {
-        // Storage may be unavailable or denied; never crash `send` or `clear`.
+        // Storage may be unavailable or denied.
       }
     }
-    const validate = <T>(value: unknown, validateSchema: StandardSchemaV1<unknown, T>) => {
-      const result = validateSchema["~standard"].validate(value)
-      if ("then" in result) throw new Error(`"${key}": only synchronous schemas are supported`)
+    const read = (storage: Storage) => {
+      try {
+        return storage.getItem(key)
+      } catch (error) {
+        onDiscard(key, { _tag: "load", error })
+      }
+    }
+    const unchanged = (storage: Storage) => {
+      const current = read(storage)
+      if (current === undefined) return false
+      if (current === previous) return true
+      onDiscard(key, { _tag: "conflict" })
+      return false
+    }
+    const validate = (value: unknown, decoder: Decoder<S>) => {
+      const result = decoder["~standard"].validate(value)
+      if ("then" in result) {
+        // A rejecting async schema must not leave a second, unhandled error.
+        void result.catch(() => {})
+        throw new Error(`"${key}": only synchronous schemas are supported`)
+      }
       return result
+    }
+    const incompatible = (reason: Incompatibility): never => {
+      onDiscard(key, reason)
+      throw new IncompatibleSnapshot(key, { version, reason })
+    }
+    const upgrade = (state: unknown, from: unknown): S => {
+      if (!isVersion(from) || from >= version || !migrate || !Object.hasOwn(migrate, from)) {
+        return incompatible({ _tag: "version", found: from })
+      }
+      let result: StandardSchemaV1.Result<S>
+      try {
+        result = validate(state, migrate[from]!)
+        if (!result.issues) result = validate(result.value, schema)
+      } catch (error) {
+        return incompatible({ _tag: "migration", from, error })
+      }
+      if (result.issues) return incompatible({ _tag: "migration", from, issues: result.issues })
+      return result.value
     }
 
     return {
       load: () => {
+        previous = null
         const storage = resolve(target)
-        let text: string | null | undefined
-        try {
-          text = storage?.getItem(key)
-        } catch (error) {
-          onDiscard(key, { _tag: "load", error })
-          return
-        }
+        if (!storage) return
+        const text = read(storage)
         if (text == null) return
-        // Any JSON: reading a property of a number or a string gives undefined too.
-        let saved: { readonly version?: unknown; readonly state?: unknown } | null
+        let saved: unknown
         try {
           saved = JSON.parse(text)
         } catch (error) {
+          previous = text
           onDiscard(key, { _tag: "json", error })
           return
         }
-        const found = saved?.version
+        const record = typeof saved === "object" && saved !== null ? saved : {}
+        const found =
+          "version" in record && Object.hasOwn(record, "version") ? record.version : undefined
+        const state = "state" in record && Object.hasOwn(record, "state") ? record.state : undefined
         if (found !== version) {
-          onDiscard(key, { _tag: "version", found })
-          return
+          const value = upgrade(state, found)
+          previous = text
+          return value
         }
-        const result = validate(saved?.state, schema)
+        const result = validate(state, schema)
+        previous = text
         if (!result.issues) return result.value
         onDiscard(key, { _tag: "invalid", issues: result.issues })
       },
-      // A failed write never comes out of `send`: the step goes on, and the view keeps up.
       save: (state) => {
+        const storage = resolve(target)
+        if (!storage) return
         const result = validate(state, schema)
-        if (result.issues) {
-          remove()
+        let text: string | null
+        try {
+          text = result.issues ? null : JSON.stringify({ version, state: result.value })
+        } catch (error) {
+          if (unchanged(storage)) clear()
+          onDiscard(key, { _tag: "save", error })
           return
         }
-        const storage = resolve(target)
+        if (!unchanged(storage) || text === previous) return
         try {
-          storage?.setItem(key, JSON.stringify({ version, state }))
+          if (text === null) storage.removeItem(key)
+          else storage.setItem(key, text)
+          previous = text
         } catch (error) {
-          remove()
+          if (text !== null && unchanged(storage)) clear()
           onDiscard(key, { _tag: "save", error })
         }
       },
-      clear: remove,
+      clear,
     }
   }

@@ -10,14 +10,8 @@ import {
   type ShallowRef,
 } from "vue"
 
-import {
-  actor,
-  type Actor,
-  type ActorArgs,
-  type EventInput,
-  type Machine,
-  type Tagged,
-} from "../index.ts"
+import { actor, type Actor, type ActorArgs, type EventInput, type Tagged } from "../index.ts"
+import type { ActorMachine } from "../types.ts"
 
 /**
  * Subscribes a Vue component or `effectScope` (such as a Pinia store) to an existing `actor`.
@@ -26,27 +20,43 @@ import {
  * subscription runs immediately and cleans up on scope disposal. Pass an optional `select`
  * function to subscribe only to a derived slice (compared with `Object.is`).
  */
-export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
-  running: Actor<S, E, O>,
+export function useActor<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+>(
+  running: Actor<S, E, O, Public>,
 ): {
   readonly state: Readonly<ShallowRef<S>>
-  readonly send: (event: EventInput<E>) => void
-  readonly can: (event: EventInput<E>) => boolean
+  readonly send: (event: EventInput<Public>) => void
+  readonly can: (event: EventInput<Public>) => boolean
 }
-export function useActor<S extends Tagged, E extends Tagged, Selected, O extends Tagged = Tagged>(
-  running: Actor<S, E, O>,
+export function useActor<
+  S extends Tagged,
+  E extends Tagged,
+  Selected,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+>(
+  running: Actor<S, E, O, Public>,
   select: (state: S) => Selected,
 ): {
   readonly state: Readonly<ShallowRef<Selected>>
-  readonly send: (event: EventInput<E>) => void
+  readonly send: (event: EventInput<Public>) => void
 }
-export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
-  running: Actor<S, E, O>,
+export function useActor<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+>(
+  running: Actor<S, E, O, Public>,
   select?: (state: S) => unknown,
 ): {
   readonly state: Readonly<ShallowRef<unknown>>
-  readonly send: (event: EventInput<E>) => void
-  readonly can?: (event: EventInput<E>) => boolean
+  readonly send: (event: EventInput<Public>) => void
+  readonly can?: (event: EventInput<Public>) => boolean
 } {
   const instance = getCurrentInstance()
   // The server provides its render context, and Vue gives a component its element before setup
@@ -87,14 +97,20 @@ export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = 
  * Creates an actor for `fsm` and binds it to the current Vue component or `effectScope`.
  * On the server, `slot` is skipped so storage is never read during SSR.
  */
-export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
-  fsm: Machine<S, E, O, R>,
+export const useMachine = <
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = never,
+  R = never,
+  Public extends E = E,
+>(
+  fsm: ActorMachine<S, E, O, R, Public>,
   ...[options]: ActorArgs<S, E, O, R>
 ): {
   readonly state: Readonly<ShallowRef<S>>
-  readonly send: (event: EventInput<E>) => void
-  readonly can: (event: EventInput<E>) => boolean
-  readonly actor: Actor<S, E, O>
+  readonly send: (event: EventInput<Public>) => void
+  readonly can: (event: EventInput<Public>) => boolean
+  readonly actor: Actor<S, E, O, Public>
 } => {
   const instance = getCurrentInstance()
   const ssr = Boolean(instance && inject(ssrContextKey, null))

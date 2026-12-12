@@ -37,7 +37,7 @@ createSvelte(cartMachine, { slot: persist("cart", CartEffect), onOutput: noop })
 // `initial` and `slot` can be combined, and `useActor` / `createActor` preserve `State`.
 const shared = actor(cartMachine, {
   initial: { _tag: "cart", items: 3 },
-  slot: persist("cart", CartZod, { version: 2 }),
+  slot: persist("cart", { schema: CartZod, version: 2 }),
   onOutput: noop,
 })
 expectTypeOf(useReactActor(shared).state).toEqualTypeOf<Cart>()
@@ -57,3 +57,22 @@ actor(cartMachine, { slot: partial, onOutput: noop })
 
 // @ts-expect-error the schema must decode a tagged state
 persist("cart", z.number())
+
+const Basket = z.object({ count: z.number() })
+const upgraded = persist("cart", {
+  version: 2,
+  schema: CartEffect,
+  migrate: {
+    0: Basket.transform(({ count }) => ({ _tag: "cart" as const, items: count })),
+    1: CartZod,
+  },
+})
+expectTypeOf(upgraded.load).returns.toEqualTypeOf<Resumable | undefined>()
+persist("cart", {
+  version: 2,
+  schema: CartZod,
+  migrate: {
+    // @ts-expect-error a migration must decode into the current schema's output type
+    1: z.object({ _tag: z.literal("paid") }),
+  },
+})

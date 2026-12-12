@@ -1,3 +1,4 @@
+import type { DistinctEvents, Inferred, Returns } from "./inference.ts"
 import {
   compiledSymbol,
   ignoredStep,
@@ -7,7 +8,6 @@ import {
   resolveDelay,
   runActivity,
   toTagged,
-  type CompiledMachine,
   type CompiledNode,
   type CompiledScopedEffect,
   type LooseEffect,
@@ -22,6 +22,9 @@ import {
 import type { Tagged } from "./match.ts"
 import {
   IllegalTransition,
+  type Alarm,
+  type WorkKey,
+  type SpecEvents,
   type Definition,
   type Emit,
   type EmptyRecord,
@@ -38,6 +41,7 @@ import {
   type SpecOutput,
   type Step,
 } from "./types.ts"
+import { collect } from "./work.ts"
 
 const normalizeTo = (to: string | ReadonlyArray<string> | undefined): ReadonlyArray<string> => {
   if (to === undefined) return []
@@ -115,32 +119,37 @@ const runCollected = <S extends Tagged, O extends Tagged>(
  */
 export const machine =
   <Spec extends MachineSpec>(): (<
+    const H,
+    const Shared,
     const G extends GraphInput<Spec["state"]>,
-    const F extends ScopedMap<Spec["state"], Spec["event"]> = EmptyRecord,
+    const F extends ScopedMap<Spec["state"], SpecEvents<Spec>> = EmptyRecord,
     const Inv extends { readonly [K in Spec["state"]["_tag"]]?: unknown } = EmptyRecord,
     const A extends ScopedEffectMap<Spec["state"]> = EmptyRecord,
   >(
-    definition: Definition<
+    definition: DistinctEvents<Spec> &
+      Returns<Spec["state"], SpecEvents<Spec>, H, Shared> &
+      Definition<Spec["state"], SpecEvents<Spec>, SpecOutput<Spec>, SpecDeps<Spec>, G, F, Inv, A>,
+  ) => Inferred<
+    Spec["state"],
+    SpecEvents<Spec>,
+    SpecOutput<Spec>,
+    NormalizeGraph<Spec["state"], G>,
+    H,
+    Shared,
+    F
+  > &
+    Machine<
       Spec["state"],
-      Spec["event"],
+      SpecEvents<Spec>,
       SpecOutput<Spec>,
       SpecDeps<Spec>,
-      G,
-      F,
-      Inv,
-      A
-    >,
-  ) => Machine<
-    Spec["state"],
-    Spec["event"],
-    SpecOutput<Spec>,
-    SpecDeps<Spec>,
-    NormalizeGraph<Spec["state"], G>,
-    ExtractInvokes<Spec["state"], Inv>
-  >) =>
+      NormalizeGraph<Spec["state"], G>,
+      ExtractInvokes<Spec["state"], Inv>,
+      Spec["event"]
+    >) =>
   (definition) => {
     type S = Spec["state"]
-    type E = Spec["event"]
+    type E = SpecEvents<Spec>
     type O = SpecOutput<Spec>
     type R = SpecDeps<Spec>
 
@@ -158,19 +167,37 @@ export const machine =
       | Readonly<Record<string, LooseScopedEffect<S, E, R> | undefined>>
       | undefined
 
-    const scopedEffects: Array<CompiledScopedEffect<S, E, R>> = []
-    if (rawScopedEffects) {
-      for (const [name, entry] of Object.entries(rawScopedEffects)) {
-        if (entry) scopedEffects.push({ ...entry, name })
+    const initial = toTagged(definition.initial)
+    const requireState = (tag: string, context: string) => {
+      if (!Object.hasOwn(rawStates, tag)) {
+        throw new Error(`Unknown state "${tag}" in ${context}`)
+      }
+    }
+    requireState(initial._tag, "initial")
+    for (const [event, entry] of Object.entries(scopedOn ?? {})) {
+      if (entry && entry.from !== "*") {
+        for (const tag of entry.from) requireState(tag, `on.${event}.from`)
       }
     }
 
-    const states: Record<string, CompiledNode<S, E, O, R>> = {}
+    const scopedEffects: Array<CompiledScopedEffect<S, E, R>> = []
+    if (rawScopedEffects) {
+      for (const [name, entry] of Object.entries(rawScopedEffects)) {
+        if (!entry) continue
+        if (entry.from !== "*") {
+          for (const tag of entry.from) requireState(tag, `effect.${name}.from`)
+        }
+        scopedEffects.push({ ...entry, name })
+      }
+    }
+
+    const states: Record<string, CompiledNode<S, E, O, R>> = Object.create(null)
     for (const [tag, node] of Object.entries(rawStates)) {
+      for (const target of normalizeTo(node.to)) requireState(target, `states.${tag}.to`)
       const mergedOn: Record<
         string,
         ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined
-      > = {}
+      > = Object.create(null)
       if (scopedOn) {
         for (const [eventTag, scoped] of Object.entries(scopedOn)) {
           if (scoped && inFrom(scoped.from, tag)) {
@@ -189,7 +216,7 @@ export const machine =
       validateResetOn(tag, "invoke.resetOn", invoke?.resetOn, mergedOn)
       validateResetOn(tag, "effect.resetOn", effect?.resetOn, mergedOn)
       states[tag] = {
-        to: normalizeTo(node.to),
+        to: Object.freeze([...normalizeTo(node.to)]),
         on: mergedOn,
         invoke,
         after: node.after,
@@ -197,13 +224,14 @@ export const machine =
       }
     }
 
-    const graph = Object.fromEntries(Object.entries(states).map(([tag, node]) => [tag, node.to]))
-    const initial = toTagged(definition.initial)
+    const graph = Object.freeze(
+      Object.fromEntries(Object.entries(states).map(([tag, node]) => [tag, node.to])),
+    )
 
-    const transition = (state: S, input: EventInput<Spec["event"]>): Step<S, O> => {
+    const transition = (state: S, input: EventInput<E>): Step<S, O> => {
       const node = states[state._tag]
       if (!node) return ignoredStep
-      const event = toTagged(input)
+      const event = toTagged<E>(input)
       const handler = node.on[event._tag]
       if (!handler) return ignoredStep
       return runCollected(
@@ -262,6 +290,15 @@ export const machine =
 
     return {
       initial,
+      alarms: (state: S) => {
+        const timers = new Map<WorkKey, Alarm<E>>()
+        if (definition.work) {
+          for (const [key, job] of collect(state, definition.work)) {
+            if (job.kind === "after") timers.set(key, job.alarm)
+          }
+        }
+        return timers
+      },
       // `fromEntries` drops the keys, which are exactly the tags `G` maps.
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       graph: graph as never,
@@ -291,7 +328,6 @@ export const machine =
           },
         )
       },
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      [compiledSymbol]: { states, scopedEffects } as unknown as CompiledMachine,
+      [compiledSymbol]: { states, scopedEffects, work: definition.work },
     }
   }

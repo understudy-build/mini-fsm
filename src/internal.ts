@@ -1,3 +1,4 @@
+import { isTime } from "./clock.ts"
 import type { Tagged } from "./match.ts"
 import type {
   BareTag,
@@ -7,6 +8,7 @@ import type {
   OutputHandler,
   OutputMeta,
   Step,
+  Work,
 } from "./types.ts"
 
 export type LooseResetOn = string | ReadonlyArray<string>
@@ -96,9 +98,10 @@ export type CompiledNode<S extends Tagged, E extends Tagged, O extends Tagged, R
   readonly effect?: LooseEffectConfig<S, E, R> | undefined
 }
 
-export type CompiledMachine = {
-  readonly states: Readonly<Record<string, CompiledNode<Tagged, Tagged, Tagged, unknown>>>
-  readonly scopedEffects: ReadonlyArray<CompiledScopedEffect<Tagged, Tagged, unknown>>
+export type CompiledMachine<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+  readonly work?: (state: S, work: Work<E, R>) => void
+  readonly states: Readonly<Record<string, CompiledNode<S, E, O, R>>>
+  readonly scopedEffects: ReadonlyArray<CompiledScopedEffect<S, E, R>>
 }
 
 /** Symbol carrying compiled metadata on `Machine` instances (survives shallow `{ ...fsm }` copies). */
@@ -127,7 +130,7 @@ export const resolveDelay = <S extends Tagged, O extends Tagged>(
 ): number | undefined => {
   const ms = typeof after.ms === "function" ? after.ms(state) : after.ms
   if (ms === undefined || ms === Infinity) return undefined
-  if (!Number.isFinite(ms) || ms < 0) throw new RangeError(`Invalid after delay: ${ms}`)
+  if (!isTime(ms) || ms < 0) throw new RangeError(`Invalid after delay: ${ms}`)
   return ms
 }
 

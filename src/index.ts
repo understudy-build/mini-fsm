@@ -4,7 +4,11 @@ export { match, matches, type Tagged, type Variant } from "./match.ts"
 export {
   ActorStopped,
   IllegalTransition,
+  StepLimit,
   type Actor,
+  type Alarm,
+  type Cleanup,
+  type Clock,
   type ActorArgs,
   type ActorOptions,
   type AfterConfig,
@@ -44,4 +48,6 @@ export {
   type StepRecord,
   type ToInput,
   type Trigger,
+  type Work,
+  type WorkKey,
 } from "./types.ts"

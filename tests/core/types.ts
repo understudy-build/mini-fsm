@@ -107,9 +107,8 @@ void checkMatches
 
 // Narrowed `transition` return type from a narrowed state.
 const idleStep = searchMachine.transition({ _tag: "idle" }, { _tag: "search", query: "ts" })
-if (idleStep._tag === "entered" || idleStep._tag === "stayed") {
-  expectTypeOf(idleStep.state).toEqualTypeOf<Variant<State, "idle" | "loading">>()
-}
+expectTypeOf(idleStep._tag).toEqualTypeOf<"entered">()
+expectTypeOf(idleStep.state).toEqualTypeOf<Variant<State, "loading">>()
 
 // Specific machines still assign to wide `Machine<S, E>`.
 const acceptWide = <S extends { readonly _tag: string }, E extends { readonly _tag: string }>(
@@ -269,7 +268,14 @@ actor(paymentMachine, { initial: "paying", deps: fakePaymentDeps, onOutput: paym
 // String shorthand works for bare events (`cancel`), and is rejected for payloaded events (`pay`).
 paymentActor.send("cancel")
 paymentActor.can("cancel")
-paymentMachine.transition({ _tag: "paying", invoice: "1" }, "cancel")
+const paying = paymentMachine.transition({ _tag: "idle" }, { _tag: "pay", invoice: "1" })
+expectTypeOf(paying.state).toEqualTypeOf<Variant<Payment, "paying">>()
+const cancelled = paymentMachine.transition(paying.state, "cancel")
+expectTypeOf(cancelled._tag).toEqualTypeOf<"entered" | "refused">()
+if (cancelled._tag === "entered")
+  expectTypeOf(cancelled.state).toEqualTypeOf<Variant<Payment, "idle">>()
+// @ts-expect-error a payment has no amount field
+paymentMachine.transition({ _tag: "idle" }, { _tag: "pay", invoice: "1", amount: 10 })
 // @ts-expect-error `pay` requires `{ invoice: string }`
 paymentActor.send("pay")
 // @ts-expect-error `pay` requires `{ invoice: string }`

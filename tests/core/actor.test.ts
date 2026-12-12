@@ -1063,3 +1063,35 @@ test("`OutputMeta.subscribed` updates dynamically across outputs in a single ste
     ["second", { subscribed: false }],
   ])
 })
+
+test("tags colliding with Object.prototype behave exactly like other states and events", () => {
+  const m = machine<{
+    state: { _tag: "__proto__" } | { _tag: "constructor" }
+    event: { _tag: "__proto__" }
+  }>()({
+    initial: { _tag: "__proto__" },
+    states: {
+      ["__proto__"]: {
+        to: ["constructor"],
+        on: { ["__proto__"]: () => ({ _tag: "constructor" }) },
+      },
+      constructor: { to: [] },
+    },
+  })
+  const running = actor(m)
+  expect(running.can("toString" as never)).toBe(false)
+  expect(m.graph["__proto__"]).toEqual(["constructor"])
+  running.send("__proto__")
+  expect(running.get()).toEqual({ _tag: "constructor" })
+  expect(running.can("__proto__")).toBe(false)
+})
+
+test("a missing state in untyped input fails at construction with the offending path", () => {
+  const define = machine<{ state: { _tag: "open" }; event: never }>()
+  expect(() =>
+    define({ initial: { _tag: "open" }, states: { open: { to: ["bad" as never] } } }),
+  ).toThrow('Unknown state "bad" in states.open.to')
+  expect(() => define({ initial: { _tag: "bad" as never }, states: { open: { to: [] } } })).toThrow(
+    'Unknown state "bad" in initial',
+  )
+})

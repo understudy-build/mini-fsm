@@ -1,14 +1,8 @@
 import { isServer } from "@solidjs/web"
 import { createSignal, isHydrating, onSettled, type Accessor } from "solid-js"
 
-import {
-  actor,
-  type Actor,
-  type ActorArgs,
-  type EventInput,
-  type Machine,
-  type Tagged,
-} from "../index.ts"
+import { actor, type Actor, type ActorArgs, type EventInput, type Tagged } from "../index.ts"
+import type { ActorMachine } from "../types.ts"
 
 /**
  * Subscribes a Solid computation to an existing `actor`. Activities start once the component
@@ -16,32 +10,43 @@ import {
  * computation calling it tracks the actor. Pass an optional `select` function to subscribe only
  * to a derived slice (compared with `Object.is`).
  */
-export function createActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
-  running: Actor<S, E, O>,
+export function createActor<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+>(
+  running: Actor<S, E, O, Public>,
 ): {
   readonly state: Accessor<S>
-  readonly send: (event: EventInput<E>) => void
-  readonly can: (event: EventInput<E>) => boolean
+  readonly send: (event: EventInput<Public>) => void
+  readonly can: (event: EventInput<Public>) => boolean
 }
 export function createActor<
   S extends Tagged,
   E extends Tagged,
   Selected,
   O extends Tagged = Tagged,
+  Public extends E = E,
 >(
-  running: Actor<S, E, O>,
+  running: Actor<S, E, O, Public>,
   select: (state: S) => Selected,
 ): {
   readonly state: Accessor<Selected>
-  readonly send: (event: EventInput<E>) => void
+  readonly send: (event: EventInput<Public>) => void
 }
-export function createActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
-  running: Actor<S, E, O>,
+export function createActor<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+>(
+  running: Actor<S, E, O, Public>,
   select?: (state: S) => unknown,
 ): {
   readonly state: Accessor<unknown>
-  readonly send: (event: EventInput<E>) => void
-  readonly can?: (event: EventInput<E>) => boolean
+  readonly send: (event: EventInput<Public>) => void
+  readonly can?: (event: EventInput<Public>) => boolean
 } {
   let lastRaw = isServer || isHydrating() ? running.initial : running.get()
   let lastValue: unknown = select ? select(lastRaw) : lastRaw
@@ -78,14 +83,15 @@ export const createMachine = <
   E extends Tagged,
   O extends Tagged = never,
   R = never,
+  Public extends E = E,
 >(
-  fsm: Machine<S, E, O, R>,
+  fsm: ActorMachine<S, E, O, R, Public>,
   ...[options]: ActorArgs<S, E, O, R>
 ): {
   readonly state: Accessor<S>
-  readonly send: (event: EventInput<E>) => void
-  readonly can: (event: EventInput<E>) => boolean
-  readonly actor: Actor<S, E, O>
+  readonly send: (event: EventInput<Public>) => void
+  readonly can: (event: EventInput<Public>) => boolean
+  readonly actor: Actor<S, E, O, Public>
 } => {
   const resolved = isServer && options?.slot ? { ...options, slot: undefined } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion

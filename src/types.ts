@@ -27,13 +27,19 @@ type DepsObject = object & {
   readonly bind?: never
 }
 
-/** Named type parameters for `machine<Spec>()`: `state` and `event` are required; `output` and `deps` are optional. */
+/** Named type parameters for `machine<Spec>()`: `state` and `event` are required. */
 export type MachineSpec = {
   readonly state: Tagged
   readonly event: Tagged
+  /** Events accepted by the machine and its work, hidden from actor and UI inputs. */
+  readonly internal?: Tagged
   readonly output?: Tagged
   readonly deps?: DepsObject
 }
+
+export type SpecEvents<Spec extends MachineSpec> =
+  | Spec["event"]
+  | ("internal" extends keyof Spec ? Extract<Spec["internal"], Tagged> : never)
 
 export type SpecOutput<Spec extends MachineSpec> = "output" extends keyof Spec
   ? Exclude<Spec["output"], undefined> extends infer O extends Tagged
@@ -72,6 +78,7 @@ export type OutputOf<M> = M extends {
 
 declare const invokeResultBrand: unique symbol
 declare const machineInvokesBrand: unique symbol
+declare const publicEvents: unique symbol
 declare const machineDepsBrand: unique symbol
 
 /** Extracts the `Deps` type from a `Machine` (`never` when the machine declares no deps). */
@@ -111,6 +118,39 @@ export type ToInput<S extends Tagged, K extends S["_tag"]> =
 /** Per-state raw `to` map inferred by `machine()`. States that omit `to` default to `unknown` (final). */
 export type GraphInput<S extends Tagged> = {
   readonly [K in S["_tag"]]: unknown
+}
+
+/** Scheduler used by both state timers and keyed deadlines. Callbacks run after schedule returns. */
+export type Clock = {
+  readonly now: () => number
+  readonly schedule: (ms: number, fire: () => void) => () => void
+}
+
+export type WorkKey = string | number
+export type Cleanup = () => void | Promise<void>
+export type Start<E extends Tagged, R> = (
+  scope: Scope<E, R> & { readonly clock: Clock },
+) => void | Cleanup | Promise<void | Cleanup>
+
+export type Alarm<E extends Tagged> = { readonly event: EventInput<E> } & (
+  | { readonly ms: number; readonly at?: never }
+  | { readonly at: number; readonly ms?: never }
+)
+
+/** Describe live resources from a snapshot. Equal keys keep their original closure and signal. */
+export type Work<E extends Tagged, R = never> = {
+  readonly run: (key: WorkKey, start: Start<E, R>) => undefined
+  /** One request per key. Map its outcome into an event only while this attempt is live. */
+  readonly task: <A>(
+    key: WorkKey,
+    request: {
+      readonly run: (scope: InvokeScope<R>) => Promise<A>
+      readonly done: (value: NoInfer<A>) => EventInput<E>
+      readonly fail: (error: unknown) => EventInput<E>
+    },
+  ) => undefined
+  /** One-shot. A new delay or absolute deadline replaces the previous timer. */
+  readonly after: (key: WorkKey, timer: Alarm<E>) => undefined
 }
 
 /** For each state tag, the other states it may move to. Staying in the same tag is always allowed. */
@@ -427,6 +467,8 @@ export type Definition<
   A extends ScopedEffectMap<S> = EmptyRecord,
 > = {
   readonly initial: StateInput<S>
+  /** Pure projection of the work this snapshot owns, across any number of states. */
+  readonly work?: (state: S, work: Work<E, R>) => undefined
   /**
    * Shared handlers scoped to an explicit `from` list of state tags (or `"*"` for all states).
    * A state's own `on` overrides a scoped handler for the same event. Return `undefined` to refuse.
@@ -500,9 +542,13 @@ export type Machine<
   // (contravariant `done` parameter) while concrete machines carry exact `ExtractInvokes`.
   // oxlint-disable-next-line typescript/no-explicit-any
   Inv extends Record<string, unknown> = any,
+  Public extends E = NoInfer<E>,
 > = {
+  readonly [publicEvents]?: () => Public
   readonly initial: S
   readonly graph: G
+  /** Collect keyed alarms without starting any work or reading a clock. */
+  readonly alarms: (state: S) => ReadonlyMap<WorkKey, Alarm<E>>
   /**
    * Pure: collects what handlers queue with `emit` into `step.outputs` and runs none of it.
    * Throws `IllegalTransition` when a handler returns a state its `to` does not list.
@@ -537,6 +583,32 @@ export type Machine<
   readonly [machineDepsBrand]?: () => R
 }
 
+/** Machine input for actors and UI bindings. Retains the public event union. */
+// oxlint-disable-next-line typescript/no-explicit-any
+export type ActorMachine<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged,
+  R,
+  Public extends E,
+> = Machine<S, E, O, R, Graph<S>, any, Public>
+
+/** A synchronous chain of sends failed to stabilize within the actor's budget. */
+export class StepLimit extends Error {
+  readonly _tag = "StepLimit"
+  override readonly name = "StepLimit"
+  readonly limit: number
+  readonly state: string
+  readonly trigger: string
+
+  constructor(limit: number, { state, trigger }: { state: string; trigger: string }) {
+    super(`Actor exceeded ${limit} synchronous steps in "${state}" before "${trigger}"`)
+    this.limit = limit
+    this.state = state
+    this.trigger = trigger
+  }
+}
+
 /** Rejected on pending `actor.waitFor` / `actor.waitForStep` promises when `actor.stop()` is called. */
 export class ActorStopped extends Error {
   readonly _tag = "ActorStopped"
@@ -547,13 +619,20 @@ export class ActorStopped extends Error {
   }
 }
 
-export type Actor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged> = {
+export type Actor<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+> = {
   /** Pre-load initial state, used by SSR/hydration before client storage takes over. */
   readonly initial: S
   readonly get: () => S
-  readonly send: (event: EventInput<E>) => void
+  /** Keep the actor active independently of subscriptions, until stop(). Idempotent. */
+  readonly start: () => Actor<S, E, O, Public>
+  readonly send: (event: EventInput<Public>) => void
   /** `machine.can` against the current state (or `at`, when checking a rendered snapshot). */
-  readonly can: (event: EventInput<E>, at?: S) => boolean
+  readonly can: (event: EventInput<Public>, at?: S) => boolean
   /** Svelte store contract: calls `listener` now, then on every change. */
   readonly subscribe: (listener: (state: S) => void) => () => void
   /**
@@ -619,6 +698,12 @@ export type ActorOptions<
 > = {
   /** Starting state (or bare tag) or lazy initializer (also the fallback when `slot` is empty or discards saved data). */
   readonly initial?: InitialInput<S>
+  /** Clock for all timers. Defaults to Date.now and setTimeout. */
+  readonly clock?: Clock
+  /** Maximum synchronous steps in one drain. Defaults to 10,000. */
+  readonly maxSteps?: number
+  /** Reports uncaught background errors. Defaults to throwing on a microtask. */
+  readonly onError?: (error: unknown) => void
   /** Persistence slot loaded once at creation and saved on each committing step. */
   readonly slot?: Slot<S>
   /** Runs for every step, including `ignored` and `refused`, for logging or devtools. */

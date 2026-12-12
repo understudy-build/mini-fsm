@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
 
 import { machine } from "../../src/index.ts"
-import { verify } from "../../src/verify.ts"
+import { replay, verify } from "../../src/verify.ts"
 import { searchMachine } from "../search.ts"
 
 type Job =
@@ -417,6 +417,12 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
     ],
     ["sparse Array(1) vs []", sparse, []],
     ["Set([undefined]) vs Set([null])", new Set([undefined]), new Set([null])],
+    ["present undefined vs absent", { a: undefined }, {}],
+    ["signed zero", -0, 0],
+    ["RegExp cursor", /x/g, Object.assign(/x/g, { lastIndex: 1 })],
+    ["byte ranges", Uint8Array.of(42).buffer, Uint8Array.of(43).buffer],
+    ["typed arrays", Uint8Array.of(1), Int8Array.of(1)],
+    ["fields omitted from toJSON", { n: 1, toJSON: () => 0 }, { n: 2, toJSON: () => 0 }],
     ["NaN vs null", Number.NaN, null],
     ["Infinity vs -Infinity", Infinity, -Infinity],
   ]
@@ -706,4 +712,138 @@ test("`goal` reports `stranded` with shortest traces for trap states, livelock c
       goal: (s) => s._tag === "paid",
     }),
   ).toMatchObject({ _tag: "broken", invariant: "no backoff" })
+})
+
+test("rejects opaque states unless the caller supplies a key", () => {
+  const m = machine<{ state: { _tag: "open"; owner: symbol }; event: { _tag: "close" } }>()({
+    initial: { _tag: "open", owner: Symbol("manager") },
+    states: { open: { to: [] } },
+  })
+  expect(() => verify(m, { events: [] })).toThrow(/symbol.*key/)
+  expect(verify(m, { events: [], key: ({ owner }) => String(owner) })).toEqual({
+    _tag: "verified",
+    states: 1,
+  })
+})
+
+test("custom keys cannot merge tags or hide a bad result on an already visited key", () => {
+  const report = verify(buggy, {
+    events,
+    key: () => "",
+    invariants: { "no retries": (state) => !("attempt" in state) || state.attempt === 1 },
+  })
+  expect(report).toMatchObject({ _tag: "broken", invariant: "no retries" })
+  expect(report._tag === "broken" && report.trace.map(({ state }) => state)).toEqual([
+    { _tag: "running", attempt: 1 },
+    { _tag: "failed", attempt: 1 },
+    { _tag: "running", attempt: 2 },
+  ])
+})
+
+test("rejects invalid search limits instead of reporting a vacuous success", () => {
+  for (const depth of [-1, Number.NaN, 0.1]) {
+    expect(() => verify(fixed, { events, depth })).toThrow(/depth/)
+  }
+  for (const maxStates of [0, Number.NaN, 0.1]) {
+    expect(() => verify(fixed, { events, maxStates })).toThrow(/maxStates/)
+  }
+})
+
+test("expands each reachable state once, including the final frontier", () => {
+  const expanded: Array<Job> = []
+  expect(
+    verify(fixed, {
+      events: (state) => {
+        expanded.push(state)
+        return events
+      },
+      depth: 7,
+    }),
+  ).toEqual({ _tag: "verified", states: 8 })
+  expect(expanded).toHaveLength(8)
+  expect(expanded.at(-1)).toEqual({ _tag: "dead" })
+})
+
+test("long counterexamples keep the first and last step", () => {
+  const attempts = 10_000
+  const report = verify(
+    job(() => false),
+    {
+      events,
+      depth: Infinity,
+      maxStates: 2 * attempts + 1,
+      invariants: { "stop on time": (s) => !("attempt" in s) || s.attempt <= attempts },
+    },
+  )
+  expect(report._tag).toBe("broken")
+  if (report._tag !== "broken") return
+  expect(report.trace).toHaveLength(2 * attempts + 1)
+  expect(report.trace[0]?.step).toEqual({
+    _tag: "entered",
+    state: { _tag: "running", attempt: 1 },
+    outputs: [],
+  })
+  expect(report.trace.at(-1)?.state).toEqual({ _tag: "running", attempt: attempts + 1 })
+})
+
+test("a domain event can own every field used by a recorded step", () => {
+  type Move = {
+    _tag: "move"
+    trigger: string
+    step: number
+    prev: number
+    state: number
+  }
+  const m = machine<{ state: { _tag: "open"; position: number }; event: Move }>()({
+    initial: { _tag: "open", position: 0 },
+    states: {
+      open: {
+        to: [],
+        on: {
+          move: (s, e) => ({ ...s, position: s.position + e.step }),
+        },
+      },
+    },
+  })
+  expect(replay(m, [])).toEqual({ _tag: "replayed", state: m.initial, records: [], outputs: [] })
+  expect(
+    replay(m, [{ _tag: "move", trigger: "scroll", step: 5, prev: 1, state: 3 }]),
+  ).toMatchObject({
+    _tag: "replayed",
+    state: { _tag: "open", position: 5 },
+  })
+})
+
+test("a refused step can emit in the middle of a replay, and ignored events stay in its log", () => {
+  type Status = { _tag: "idle" } | { _tag: "running" }
+  const m = machine<{
+    state: Status
+    event: { _tag: "start" } | { _tag: "stop" }
+    output: { _tag: "busy" }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["running"], on: { start: () => ({ _tag: "running" }) } },
+      running: {
+        to: ["idle"],
+        on: {
+          start: (s, _, emit) => {
+            emit({ _tag: "busy" })
+            return undefined
+          },
+          stop: () => ({ _tag: "idle" }),
+        },
+      },
+    },
+  })
+  const result = replay(m, ["stop", "start", "start", "stop"])
+  expect(result).toMatchObject({ _tag: "replayed", state: m.initial, outputs: [{ _tag: "busy" }] })
+  if (result._tag !== "replayed") return
+  expect(result.records.map(({ step }) => step._tag)).toEqual([
+    "ignored",
+    "entered",
+    "refused",
+    "entered",
+  ])
+  expect(replay(m, result.records)).toEqual(result)
 })

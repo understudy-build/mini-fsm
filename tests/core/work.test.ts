@@ -1,0 +1,294 @@
+import { expect, test } from "vitest"
+
+import { actor, machine, type Work } from "../../src/index.ts"
+import { manualClock } from "../../src/verify.ts"
+
+type Event = { _tag: "tick" } | { _tag: "replace" } | { _tag: "add"; value: number }
+type Counter = { _tag: "count"; n: number; generation: number }
+const counter = (work: (s: Counter, plan: Work<Event>) => undefined) =>
+  machine<{ state: Counter; event: Event }>()({
+    initial: { _tag: "count", n: 0, generation: 1 },
+    states: {
+      count: {
+        to: [],
+        on: {
+          tick: (s) => ({ ...s, n: s.n + 1 }),
+          add: (s, e) => ({ ...s, n: s.n + e.value }),
+          replace: (s) => ({ ...s, generation: s.generation + 1 }),
+        },
+      },
+    },
+    work,
+  })
+
+test("A pinned actor shares a single lifetime with later subscribers and restarts after stop", () => {
+  const observed: string[] = []
+  const m = counter((_, { run }) =>
+    run("feed", () => {
+      observed.push("started")
+      return () => {
+        observed.push("closed")
+      }
+    }),
+  )
+  const running = actor(m)
+  expect(observed).toEqual([])
+  running.start().start()
+  running.subscribe(() => {})()
+  expect(observed).toEqual(["started"])
+  running.stop()
+  running.start()
+  running.stop()
+  expect(observed).toEqual(["started", "closed", "started", "closed"])
+})
+
+test("Removing a key drops the event already queued behind its replacement", () => {
+  const m = counter((s, { run }) => {
+    if (s.generation === 2)
+      run("fetch", ({ send }) => {
+        send("replace")
+        send("tick")
+      })
+  })
+  const running = actor(m).start()
+  running.send("replace")
+  expect(running.get()).toEqual({ _tag: "count", n: 0, generation: 3 })
+})
+
+test("One key's abort callback cannot publish through another retiring key", () => {
+  let publish: (() => void) | undefined
+  const m = counter((_, { run }) => {
+    run("first", ({ signal }) => {
+      signal.addEventListener("abort", () => publish?.())
+    })
+    run("second", ({ send }) => {
+      publish = () => send("tick")
+    })
+  })
+  const running = actor(m).start()
+  running.stop()
+  expect(running.get().n).toBe(0)
+})
+
+test("An invalid plan never starts partial work and leaves the previous timer intact", () => {
+  const clock = manualClock()
+  const m = counter((s, { after }) => {
+    after("increment", { ms: 10, event: "tick" })
+    if (s.generation > 1) after("bad", { ms: -1, event: "tick" })
+  })
+  const running = actor(m, { clock }).start()
+  expect(() => running.send("replace")).toThrow(/bad/)
+  expect(running.get().generation).toBe(1)
+  clock.advance(10)
+  expect(running.get().n).toBe(1)
+  expect(clock.pending).toBe(0)
+})
+
+test("An unchanged deadline gets the latest payload once and remains parked", () => {
+  const clock = manualClock()
+  const m = counter((s, { after }) =>
+    after("one", { ms: 10, event: { _tag: "add", value: s.generation } }),
+  )
+  const running = actor(m, { clock }).start()
+  clock.advance(8)
+  running.send("replace")
+  clock.advance(2)
+  expect(running.get().n).toBe(2)
+  clock.advance(10)
+  expect(running.get().n).toBe(2)
+})
+
+test("Tasks report defects in completion mappers separately from request failures", async () => {
+  const error = new Error("malformed reply")
+  const reported = Promise.withResolvers<unknown>()
+  const m = counter((_, { task }) =>
+    task("reply", {
+      run: async () => 1,
+      done: () => {
+        throw error
+      },
+      fail: () => "tick",
+    }),
+  )
+  const running = actor(m, { onError: reported.resolve }).start()
+  expect(await reported.promise).toBe(error)
+  expect(running.get().n).toBe(0)
+  running.stop()
+})
+
+test("Equal deadlines respect registration order and cancellation, including callbacks already due", () => {
+  const clock = manualClock()
+  const seen: number[] = []
+  clock.schedule(5, () => {
+    seen.push(clock.now())
+    cancel()
+    clock.schedule(0, () => seen.push(clock.now()))
+  })
+  const cancel = clock.schedule(5, () => seen.push(-1))
+  clock.schedule(2, () => seen.push(clock.now()))
+  clock.advance(10)
+  expect(seen).toEqual([2, 5, 5])
+  expect(clock.now()).toBe(10)
+  expect(clock.pending).toBe(0)
+  expect(() => clock.advance(-1)).toThrow(RangeError)
+})
+
+test("A timer already dispatched by a clock cannot touch a replacement", () => {
+  const callbacks: Array<() => void> = []
+  const clock = {
+    now: () => 0,
+    schedule: (_: number, fire: () => void) => {
+      callbacks.push(fire)
+      return () => {}
+    },
+  }
+  const m = counter((s, { after }) => after(s.generation, { ms: 0, event: "tick" }))
+  const running = actor(m, { clock }).start()
+  running.send("replace")
+  callbacks[0]!()
+  expect(running.get().n).toBe(0)
+  callbacks[1]!()
+  expect(running.get().n).toBe(1)
+})
+
+test("A cleared state timer drops even if it fired inside a listener behind a queued restart", () => {
+  const clock = manualClock()
+  const m = machine<{
+    state: { _tag: "open"; ticks: number }
+    event: { _tag: "reset" } | { _tag: "check" }
+  }>()({
+    initial: { _tag: "open", ticks: 0 },
+    states: {
+      open: {
+        to: [],
+        on: { reset: (s) => ({ ...s }), check: (s) => ({ ...s }) },
+        after: { resetOn: "reset", ms: 1, to: (s) => ({ ...s, ticks: s.ticks + 1 }) },
+      },
+    },
+  })
+  const running = actor(m, {
+    clock,
+    onStep: ({ trigger }) => {
+      if (trigger._tag === "event" && trigger.event._tag === "check") {
+        running.send("reset")
+        clock.advance(1)
+      }
+    },
+  }).start()
+  running.send("check")
+  expect(running.get().ticks).toBe(0)
+  clock.advance(1)
+  expect(running.get().ticks).toBe(1)
+  running.stop()
+})
+
+test("A key that changes from a stream to a task retires the stream first", async () => {
+  const calls: string[] = []
+  const m = counter((state, { run, task }) => {
+    if (state.generation === 1)
+      run("file", () => () => {
+        calls.push("closed")
+      })
+    else
+      task("file", {
+        run: async () => {
+          calls.push("download")
+          return 42
+        },
+        done: (value) => ({ _tag: "add", value }),
+        fail: () => "tick",
+      })
+  })
+  const running = actor(m).start()
+  running.send("replace")
+  expect(calls).toEqual(["closed", "download"])
+  await running.waitForStep(({ step }) => "state" in step && step.state.n === 42)
+  expect(calls).toEqual(["closed", "download"])
+  running.stop()
+})
+
+test("An invalid state delay leaves the previous snapshot, its resources and its waiters intact", async () => {
+  const starts: string[] = []
+  const m = machine<{
+    state: { _tag: "waiting" } | { _tag: "retry"; delay: number }
+    event: { _tag: "retry"; delay: number }
+  }>()({
+    initial: { _tag: "waiting" },
+    states: {
+      waiting: { to: ["retry"], on: { retry: (_, { delay }) => ({ _tag: "retry", delay }) } },
+      retry: { to: ["waiting"], after: { ms: (s) => s.delay, to: () => ({ _tag: "waiting" }) } },
+    },
+    work: (state, { run }) => {
+      if (state._tag === "waiting")
+        run("wait", () => {
+          starts.push("start")
+          return () => {
+            starts.push("stop")
+          }
+        })
+    },
+  })
+  const running = actor(m, { clock: manualClock() }).start()
+  const next = running.waitFor("retry")
+  expect(() => running.send({ _tag: "retry", delay: -1 })).toThrow(RangeError)
+  expect(running.get()).toEqual(m.initial)
+  expect(starts).toEqual(["start"])
+  running.send({ _tag: "retry", delay: 500 })
+  expect((await next).delay).toBe(500)
+  expect(starts).toEqual(["start", "stop"])
+  running.stop()
+})
+
+test("Synchronous startup can leave and return to the same snapshot without starting siblings twice", () => {
+  const home = { _tag: "home" } as const
+  const calls: string[] = []
+  const m = machine<{
+    state: typeof home | { _tag: "away" }
+    event: { _tag: "leave" } | { _tag: "back" }
+  }>()({
+    initial: home,
+    states: {
+      home: { to: ["away"], on: { leave: () => ({ _tag: "away" }) } },
+      away: { to: ["home"], on: { back: () => home } },
+    },
+    work: (s, { run }) => {
+      if (s._tag === "away") {
+        run("return", ({ send }) => send("back"))
+        return
+      }
+      run("enter", ({ send }) => {
+        calls.push("enter")
+        if (calls.length === 1) send("leave")
+      })
+      run("stream", () => {
+        calls.push("start")
+        return () => {
+          calls.push("stop")
+        }
+      })
+    },
+  })
+  const running = actor(m).start()
+  running.stop()
+  expect(calls).toEqual(["enter", "enter", "start", "stop"])
+})
+
+test("An already aborted wait rejects even if the actor already has the requested state", async () => {
+  const running = actor(counter(() => {}))
+  const error = new Error("cancelled")
+  await expect(running.waitFor("count", { signal: AbortSignal.abort(error) })).rejects.toBe(error)
+})
+
+test("Timing and drain budgets reject non-progressing numeric inputs", () => {
+  for (const maxSteps of [0, -1, 0.1, NaN]) {
+    expect(() =>
+      actor(
+        counter(() => {}),
+        { maxSteps },
+      ),
+    ).toThrow(RangeError)
+  }
+  expect(() => manualClock().advance(Number.MAX_VALUE)).toThrow(RangeError)
+  const m = counter((_, { after }) => after("bad", { ms: Number.MAX_VALUE, event: "tick" }))
+  expect(() => actor(m).start()).toThrow(RangeError)
+})
