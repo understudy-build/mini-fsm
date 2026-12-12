@@ -1,5 +1,11 @@
 # @understudy-build/mini-fsm
 
+## 0.9.0
+
+### Minor Changes
+
+- [#20](https://github.com/understudy-build/mini-fsm/pull/20) [`19bf138`](https://github.com/understudy-build/mini-fsm/commit/19bf1389ddd3837149d641e71c2059a44d3c6efc) Thanks [@nicolastoulemont](https://github.com/nicolastoulemont)! - Add scoped `run` activities, `actor.waitFor`, `OutputMeta` (`{ subscribed }`) on `onOutput`, adapter `actor` return slot, `/verify` `transitions` invariants with canonical state keys, narrowed `machine.done` / `fail` / `after` types, optional-only bare event strings, and safer `after.ms` scheduling (`undefined`, `Infinity`, `RangeError` validation, and >32-bit timer chunking).
+
 ## 0.8.0
 
 ### Minor Changes
