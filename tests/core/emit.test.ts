@@ -42,7 +42,7 @@ test("a refused step leaves the running activity running", () => {
         on: {
           open: (_, __, emit) => {
             emit("locked")
-            return
+            return undefined
           },
         },
         effect: {

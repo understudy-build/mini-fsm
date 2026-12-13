@@ -115,3 +115,36 @@ const shared = machine<{ state: Route; event: Choose }>()({
 const sharedResult = shared.transition({ _tag: "a" }, { _tag: "choose", stay: false })
 expectTypeOf(sharedResult._tag).toEqualTypeOf<"ignored" | "stayed" | "entered" | "refused">()
 if ("state" in sharedResult) expectTypeOf(sharedResult.state._tag).toEqualTypeOf<"a" | "b">()
+
+type OptionalNode = { to: readonly ["b"]; on?: Required<typeof optional> }
+declare const node: OptionalNode
+const localDefinition = machine<{ state: Route; event: Choose }>()({
+  initial: { _tag: "a" },
+  states: { a: node, b: { to: [] }, c: { to: [] } },
+})
+const optionalResult = localDefinition.transition({ _tag: "a" }, { _tag: "choose", stay: false })
+expectTypeOf<"ignored">().toExtend<typeof optionalResult._tag>()
+if ("state" in optionalResult) expectTypeOf(optionalResult.state._tag).toExtend<"a" | "b">()
+
+declare const nodeUnion: Required<OptionalNode> | Pick<OptionalNode, "to">
+const unionDefinition = machine<{ state: Route; event: Choose }>()({
+  initial: { _tag: "a" },
+  states: { a: nodeUnion, b: { to: [] }, c: { to: [] } },
+})
+const unionResult = unionDefinition.transition({ _tag: "a" }, { _tag: "choose", stay: false })
+expectTypeOf<"ignored">().toExtend<typeof unionResult._tag>()
+if ("state" in unionResult) expectTypeOf(unionResult.state._tag).toExtend<"a" | "b">()
+
+declare const sharedOptions: { on?: Required<typeof handlers> }
+const optionalDefinition = machine<{ state: Route; event: Choose }>()({
+  ...sharedOptions,
+  initial: { _tag: "a" },
+  states: { a: { to: ["b"] }, b: { to: [] }, c: { to: [] } },
+})
+const optionalSharedResult = optionalDefinition.transition(
+  { _tag: "a" },
+  { _tag: "choose", stay: false },
+)
+expectTypeOf<"ignored">().toExtend<typeof optionalSharedResult._tag>()
+if ("state" in optionalSharedResult)
+  expectTypeOf(optionalSharedResult.state._tag).toExtend<"a" | "b">()

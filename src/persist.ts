@@ -67,7 +67,7 @@ type Format<S, Raw> = {
   readonly schema: Decoder<S>
   readonly version?: number
   /** Project a machine state to a checkpoint. Only explicit clear removes it in this mode. */
-  readonly encode?: (state: Raw) => S | typeof skip | typeof clear
+  readonly encode?: (state: Raw) => NoInfer<S> | typeof skip | typeof clear
   /** Each synchronous schema decodes one older version directly into the current state. */
   readonly migrate?: Readonly<Record<number, Decoder<NoInfer<S>>>>
 }

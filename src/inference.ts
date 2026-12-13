@@ -9,21 +9,28 @@ export type DistinctEvents<Spec extends MachineSpec> = [Overlap<Spec>] extends [
   ? unknown
   : { readonly [K in Overlap<Spec> as `Event "${K}" cannot also be internal`]: never }
 
-// Capture only handler results. Inferring the entire definition in an intersection would
-// allow unknown state and event names through TypeScript's excess property checks.
-// Leave handler modifiers intact. Adding `?` here erases optionality during reverse inference.
-export type Returns<S extends Tagged, E extends Tagged, Local, Shared> = {
-  readonly states: {
-    readonly [K in keyof Local & S["_tag"]]: {
-      readonly on?: {
-        readonly [T in keyof Local[K]]: T extends E["_tag"] ? Local[K][T] : never
-      }
-    }
-  }
-  readonly on?: {
-    readonly [T in keyof Shared]: T extends E["_tag"] ? { readonly handle: Shared[T] } : never
+// Pick only the on property to preserve excess-property checks on the definition.
+// Mapping through Key (as in Pick) preserves optionality of the block and its handlers.
+type Handlers<
+  E extends Tagged,
+  Owner,
+  Key extends keyof Owner,
+  Scope extends "local" | "shared",
+> = {
+  readonly [P in Key]: {
+    readonly [T in keyof Owner[P]]: T extends E["_tag"]
+      ? Scope extends "local"
+        ? Owner[P][T]
+        : { readonly handle: Owner[P][T] }
+      : never
   }
 }
+
+export type Returns<S extends Tagged, E extends Tagged, Local, Shared> = {
+  readonly states: {
+    readonly [K in keyof Local & S["_tag"]]: Handlers<E, Local[K], keyof Local[K] & "on", "local">
+  }
+} & Handlers<E, Shared, keyof Shared & "on", "shared">
 
 // Only undefined refuses. A same-tag result may restart its timer or effect.
 // Map the return tag back to the domain variant so literal payloads cannot over-narrow it.
@@ -63,6 +70,8 @@ type SharedOutcome<S extends Tagged, O, K extends S["_tag"], From, Result> = Fro
         : { readonly _tag: "ignored" }
     : Step<S, O>
 
+type LocalTags<Local> = "on" extends keyof Local ? keyof NonNullable<Local["on"]> : never
+
 type ForEvent<
   S extends Tagged,
   O,
@@ -71,15 +80,15 @@ type ForEvent<
   Local,
   Shared,
   F,
-> = T extends keyof Local
-  ? Local extends Record<T, unknown>
-    ? Outcome<S, O, K, Local[T]>
-    : Step<S, O>
-  : T extends keyof Shared & keyof F
-    ? Shared extends Record<T, unknown>
-      ? SharedOutcome<S, O, K, F[T], Shared[T]>
+> = Local extends { readonly on: Record<T, unknown> }
+  ? Outcome<S, O, K, Local["on"][T]>
+  : T extends LocalTags<Local>
+    ? Step<S, O>
+    : T extends keyof F
+      ? Shared extends { readonly on: Record<T, unknown> }
+        ? SharedOutcome<S, O, K, F[T], Shared["on"][T]>
+        : Step<S, O>
       : Step<S, O>
-    : Step<S, O>
 
 export type Inferred<
   S extends Tagged,

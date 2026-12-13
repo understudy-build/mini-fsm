@@ -89,3 +89,9 @@ persist("cart", {
   // @ts-expect-error projected values must match the checkpoint schema
   encode: () => ({ _tag: "lost" }),
 })
+
+persist("cart", {
+  schema: CartZod,
+  // @ts-expect-error a wider input union cannot add paid to the schema's output
+  encode: (s: Cart) => s,
+})
