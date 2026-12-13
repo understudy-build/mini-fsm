@@ -63,6 +63,7 @@ export type PersistedSlot<S, Raw = Tagged> = Slot<S, Raw> & {
 }
 
 type Decoder<S> = StandardSchemaV1<unknown, S>
+type Validation<S> = ReturnType<Decoder<S>["~standard"]["validate"]>
 type Format<S, Raw> = {
   readonly schema: Decoder<S>
   readonly version?: number
@@ -139,14 +140,14 @@ export const createPersister =
     }
 
     let previous: string | null = null
-    const remove = (storage: Storage | undefined) => {
-      storage?.removeItem(key)
+    const remove = (storage: Storage) => {
+      storage.removeItem(key)
       previous = null
     }
-    const synchronous = (result: ReturnType<Decoder<S>["~standard"]["validate"]>) => {
+    const synchronous = (result: Validation<S>) => {
       if ("then" in result) {
         // A rejecting async schema must not leave a second, unhandled error.
-        void result.catch(() => {})
+        void result.then(undefined, () => {})
         throw new Error(`"${key}": only synchronous schemas are supported`)
       }
       return result
@@ -160,7 +161,7 @@ export const createPersister =
         return incompatible({ _tag: "version", found: from })
       }
       const decode = (value: unknown, decoder: Decoder<S>): S => {
-        let pending: ReturnType<Decoder<S>["~standard"]["validate"]>
+        let pending: Validation<S>
         try {
           pending = decoder["~standard"].validate(value)
         } catch (error) {
@@ -222,17 +223,18 @@ export const createPersister =
       save: (state) => {
         const storage = resolve(target)
         if (!storage) return
-        let projected
+        let pending: Validation<S> | typeof clear
         try {
-          projected = encode ? encode(state) : state
+          const projected = encode ? encode(state) : state
+          if (projected === skip) return
+          pending = projected === clear ? clear : schema["~standard"].validate(projected)
         } catch (error) {
           onDiscard(key, { _tag: "save", error })
           return
         }
-        if (projected === skip) return
         let text: string | null = null
-        if (projected !== clear) {
-          const result = synchronous(schema["~standard"].validate(projected))
+        if (pending !== clear) {
+          const result = synchronous(pending)
           if (result.issues) {
             if (encode) {
               onDiscard(key, { _tag: "invalid", issues: result.issues })
@@ -271,8 +273,10 @@ export const createPersister =
         }
       },
       clear: () => {
+        const storage = resolve(target)
+        if (!storage) return
         try {
-          remove(resolve(target))
+          remove(storage)
         } catch {
           // Explicit clear is best effort and leaves the last comparison intact.
         }

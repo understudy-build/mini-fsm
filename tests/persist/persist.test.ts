@@ -383,6 +383,62 @@ test("An invalid projection reports its issues without clearing the last valid c
   expect(reasons).toEqual([{ _tag: "invalid", issues: expect.any(Array) }])
 })
 
+test.each(["encode", "validate"])(
+  "A throw in %s preserves the last checkpoint and reports one failed save",
+  (stage) => {
+    const error = new Error(stage)
+    const reasons: Discard[] = []
+    const persist = createPersister(localStorage, {
+      onDiscard: (_, reason) => reasons.push(reason),
+    })
+    let failing = false
+    const schema: StandardSchemaV1<unknown, Exclude<Cart, { _tag: "paid" }>> = {
+      "~standard": {
+        version: 1,
+        vendor: "test",
+        validate: (value) => {
+          if (failing && stage === "validate") throw error
+          return CartZod["~standard"].validate(value)
+        },
+      },
+    }
+    const slot = persist("cart", {
+      schema,
+      encode: (s: Cart) => {
+        if (failing && stage === "encode") throw error
+        return s._tag === "paid" ? clear : s
+      },
+    })
+    const running = actor(cartMachine, { slot, onOutput: noop })
+    running.send("add")
+    failing = true
+    running.send("add")
+    expect(running.get()).toEqual({ _tag: "cart", items: 2 })
+    expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 1 })
+    failing = false
+    running.send("add")
+    expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 3 })
+    expect(reasons).toEqual([{ _tag: "save", error }])
+  },
+)
+
+test("Clearing unavailable storage leaves the next write able to compare saved bytes", () => {
+  const reasons: Discard[] = []
+  const persist = createPersister("local", { onDiscard: (_, reason) => reasons.push(reason) })
+  const slot = persist("cart", CartZod)
+  const running = actor(cartMachine, { slot, onOutput: noop })
+  running.send("add")
+  vi.stubGlobal("window", undefined)
+  try {
+    slot.clear()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+  running.send("add")
+  expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 2 })
+  expect(reasons).toEqual([])
+})
+
 test("An encoded clear cannot remove a newer writer's checkpoint", () => {
   const reasons: Discard[] = []
   const persist = createPersister(localStorage, { onDiscard: (_, reason) => reasons.push(reason) })
@@ -485,8 +541,10 @@ test("Rejecting async schemas are configuration errors on load, migration and sa
     "~standard": {
       version: 1,
       vendor: "test",
-      validate: async () => {
-        throw new Error("rejected")
+      validate: () => {
+        // A thenable may only expose then, without a catch method.
+        const rejected = Promise.reject(new Error("rejected"))
+        return Object.defineProperty(rejected, "catch", { value: undefined })
       },
     },
   }
