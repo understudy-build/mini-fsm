@@ -9,6 +9,10 @@ export type DistinctEvents<Spec extends MachineSpec> = [Overlap<Spec>] extends [
   ? unknown
   : { readonly [K in Overlap<Spec> as `Event "${K}" cannot also be internal`]: never }
 
+type Keys<T> = T extends unknown ? keyof T : never
+
+type SharedEntry<Entry> = Entry & (Keys<Entry> extends "from" | "handle" ? unknown : never)
+
 // Pick only the on property to preserve excess-property checks on the definition.
 // Mapping through Key (as in Pick) preserves optionality of the block and its handlers.
 type Handlers<
@@ -21,7 +25,7 @@ type Handlers<
     readonly [T in keyof Owner[P]]: T extends E["_tag"]
       ? Scope extends "local"
         ? Owner[P][T]
-        : { readonly handle: Owner[P][T] }
+        : SharedEntry<Owner[P][T]>
       : never
   }
 }
@@ -66,17 +70,24 @@ type Outcome<S extends Tagged, O, K extends S["_tag"], Result> = Result extends 
         : Step<S, O>
 
 // S here is bounded by the current node's graph, including for optional or dynamic handlers.
-type SharedOutcome<S extends Tagged, O, K extends S["_tag"], From, Result> = From extends "*"
-  ? Outcome<S, O, K, Result>
-  : From extends readonly string[]
-    ? number extends From["length"]
-      ? Step<S, O>
-      : K extends From[number]
-        ? Outcome<S, O, K, Result>
-        : { readonly _tag: "ignored" }
-    : Step<S, O>
+type SharedOutcome<S extends Tagged, O, K extends S["_tag"], Entry> = Entry extends {
+  readonly from: infer From
+  readonly handle: infer H
+}
+  ? From extends "*"
+    ? Outcome<S, O, K, H>
+    : From extends readonly string[]
+      ? number extends From["length"]
+        ? Step<S, O>
+        : K extends From[number]
+          ? Outcome<S, O, K, H>
+          : { readonly _tag: "ignored" }
+      : Step<S, O>
+  : Step<S, O>
 
-type Keys<T> = T extends unknown ? keyof T : never
+// An undefined slot falls through to a shared handler or ignored. Only a
+// handler that runs and returns undefined can produce a refusal.
+type Handler = string | ((...args: never[]) => unknown)
 
 type ForEvent<
   S extends Tagged,
@@ -86,15 +97,12 @@ type ForEvent<
   Local,
   Shared,
   Overrides,
-  F,
-> = Local extends { readonly on: Record<T, unknown> }
+> = Local extends { readonly on: Record<T, Handler> }
   ? Outcome<S, O, K, Local["on"][T]>
   : T extends Keys<Overrides>
     ? Step<S, O>
-    : T extends keyof F
-      ? Shared extends { readonly on: Record<T, unknown> }
-        ? SharedOutcome<S, O, K, F[T], Shared["on"][T]>
-        : Step<S, O>
+    : Shared extends { readonly on: Record<T, unknown> }
+      ? SharedOutcome<S, O, K, Shared["on"][T]>
       : Step<S, O>
 
 export type Inferred<
@@ -105,7 +113,6 @@ export type Inferred<
   Local,
   Shared,
   Overrides,
-  F,
 > = {
   readonly transition: <Current extends S, const T extends E["_tag"]>(
     state: Current,
@@ -118,8 +125,7 @@ export type Inferred<
         T,
         Local[Current["_tag"] & keyof Local],
         Shared,
-        Overrides[Current["_tag"] & keyof Overrides],
-        F
+        Overrides[Current["_tag"] & keyof Overrides]
       >
     : never
 }

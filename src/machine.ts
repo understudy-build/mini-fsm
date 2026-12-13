@@ -136,8 +136,7 @@ export const machine =
     NormalizeGraph<Spec["state"], G>,
     H,
     Shared,
-    Overrides,
-    F
+    Overrides
   > &
     Machine<
       Spec["state"],

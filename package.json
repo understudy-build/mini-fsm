@@ -59,7 +59,7 @@
   },
   "scripts": {
     "build": "tsdown",
-    "typecheck": "tsrs --noEmit",
+    "typecheck": "tsrs --noEmit && tsrs -p tests/consumer",
     "test": "vitest run",
     "test:corpus": "vitest run tests/corpus tests/persist/durability.test.ts",
     "lint": "oxlint --deny-warnings",
