@@ -177,20 +177,6 @@ export const createActor = <
     }
   }
 
-  const makeEffectScope = (controller: AbortController, deps: R | undefined): Scope<E, R> => {
-    const owner = lifetime
-    const sendFromRun = (input: EventInput<E>) => {
-      if (lifetime === owner) deliver(controller, input)
-    }
-    // `deps` is present iff `R` is declared on the machine, matching `Scope<E, R>`.
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    return (
-      deps !== undefined
-        ? { deps, send: sendFromRun, signal: controller.signal }
-        : { send: sendFromRun, signal: controller.signal }
-    ) as Scope<E, R>
-  }
-
   const invokeScope = (controller: AbortController): InvokeScope<R> => {
     const deps = resolveDeps(depsInput)
     const { signal } = controller
@@ -199,13 +185,25 @@ export const createActor = <
     return (deps === undefined ? { signal } : { signal, deps }) as InvokeScope<R>
   }
 
+  const effectScope = (controller: AbortController): Scope<E, R> => {
+    const owner = lifetime
+    // Runs add a sender to the same conditional dependency shape as invokes.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    return {
+      ...invokeScope(controller),
+      send: (input) => {
+        if (lifetime === owner) deliver(controller, input)
+      },
+    } as Scope<E, R>
+  }
+
   const work =
     meta.work || meta.scopedEffects.length
       ? reconcile(meta, {
           clock,
           report,
           send: deliver,
-          scope: (controller) => makeEffectScope(controller, resolveDeps(depsInput)),
+          scope: effectScope,
           invoke: invokeScope,
         })
       : undefined
@@ -258,7 +256,7 @@ export const createActor = <
       )
       return
     }
-    void fsm.effect(state, makeEffectScope(controller, resolveDeps(depsInput))).catch(report)
+    void fsm.effect(state, effectScope(controller)).catch(report)
   }
 
   const startTimer = (ms: number) => {

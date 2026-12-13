@@ -53,9 +53,9 @@ export type Discard =
   | { readonly _tag: "conflict" }
 
 /** Leave the previous checkpoint untouched. */
-export const skip = Symbol("mini-fsm.persist.skip")
+export const skip: unique symbol = Symbol("mini-fsm.persist.skip")
 /** Remove the current checkpoint, subject to the same conflict check as a write. */
-export const clear = Symbol("mini-fsm.persist.clear")
+export const clear: unique symbol = Symbol("mini-fsm.persist.clear")
 
 export type PersistedSlot<S, Raw = Tagged> = Slot<S, Raw> & {
   /** Explicitly removes the stored key, even after a conflict or incompatible snapshot. */

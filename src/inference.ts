@@ -11,6 +11,7 @@ export type DistinctEvents<Spec extends MachineSpec> = [Overlap<Spec>] extends [
 
 // Capture only handler results. Inferring the entire definition in an intersection would
 // allow unknown state and event names through TypeScript's excess property checks.
+// Leave handler modifiers intact. Adding `?` here erases optionality during reverse inference.
 export type Returns<S extends Tagged, E extends Tagged, Local, Shared> = {
   readonly states: {
     readonly [K in keyof Local & S["_tag"]]: {

@@ -228,3 +228,64 @@ test("A failed activation rolls back detached ownership", () => {
   running.start()
   expect(clock.pending).toBe(1)
 })
+
+test("A scheduler failure after startup tears down the detached activity and permits retry", () => {
+  const clock = manualClock()
+  const signals: AbortSignal[] = []
+  const m = machine<{ state: { _tag: "polling" }; event: { _tag: "refresh" } }>()({
+    initial: { _tag: "polling" },
+    states: {
+      polling: {
+        to: [],
+        detached: true,
+        effect: (_, { signal }) => {
+          signals.push(signal)
+        },
+        on: { refresh: (s) => ({ ...s }) },
+        after: { ms: 5, to: (s) => s },
+      },
+    },
+  })
+  let unavailable = true
+  const running = actor(m, {
+    clock: {
+      now: clock.now,
+      schedule: (ms, fire) => {
+        if (unavailable) throw new Error("scheduler offline")
+        return clock.schedule(ms, fire)
+      },
+    },
+  })
+  expect(() => running.start()).toThrow("scheduler offline")
+  unavailable = false
+  running.send("refresh")
+  expect(signals.map((s) => s.aborted)).toEqual([true])
+  expect(clock.pending).toBe(0)
+  running.subscribe(() => {})()
+  expect(signals.map((s) => s.aborted)).toEqual([true, false])
+  expect(clock.pending).toBe(1)
+  running.stop()
+})
+
+test("Terminal cleanup reports every synchronous failure and still rejects pending waits", async () => {
+  const m = machine<{ state: { _tag: "open" }; event: never }>()({
+    initial: { _tag: "open" },
+    states: { open: { to: [] } },
+    work: (_, { run }) => {
+      for (const name of ["first", "second"])
+        run(name, () => () => {
+          throw new Error(name)
+        })
+    },
+  })
+  const running = actor(m).start()
+  const pending = running.waitForStep(() => true)
+  expect(running.stop).toThrow(
+    expect.objectContaining({
+      name: "AggregateError",
+      errors: [new Error("first"), new Error("second")],
+    }),
+  )
+  await expect(pending).rejects.toBeInstanceOf(ActorStopped)
+  expect(running.stop).not.toThrow()
+})

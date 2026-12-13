@@ -92,10 +92,7 @@ const renderCartOnServer = async (persist: Persist) => {
   }
 }
 
-// Svelte has no public way to tell hydration apart: it renders the saved state while hydrating and
-// repairs the server's text and attributes, and the first subscriber's update re-runs the template
-// once hydration is done, which fixes the `href` hydration kept. Svelte logs nothing either way, so
-// `recover: false` makes a mismatch that would remount throw instead.
+// A mismatch that would force a remount must throw instead of hiding a hydration failure.
 test("hydrating a server render keeps its nodes and ends on the saved state", async () => {
   localStorage.setItem("cart", JSON.stringify({ version: 0, state: { _tag: "cart", items: 2 } }))
   // The server must skip the incompatible checkpoint even when storage is available.
