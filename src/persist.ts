@@ -52,30 +52,38 @@ export type Discard =
   | { readonly _tag: "save"; readonly error: unknown }
   | { readonly _tag: "conflict" }
 
-export type PersistedSlot<S> = Slot<S, Tagged> & {
+/** Leave the previous checkpoint untouched. */
+export const skip = Symbol("mini-fsm.persist.skip")
+/** Remove the current checkpoint, subject to the same conflict check as a write. */
+export const clear = Symbol("mini-fsm.persist.clear")
+
+export type PersistedSlot<S, Raw = Tagged> = Slot<S, Raw> & {
   /** Explicitly removes the stored key, even after a conflict or incompatible snapshot. */
   readonly clear: () => void
 }
 
 type Decoder<S> = StandardSchemaV1<unknown, S>
-type Format<S> = {
+type Format<S, Raw> = {
   readonly schema: Decoder<S>
-  readonly version: number
+  readonly version?: number
+  /** Project a machine state to a checkpoint. Only explicit clear removes it in this mode. */
+  readonly encode?: (state: Raw) => S | typeof skip | typeof clear
   /** Each synchronous schema decodes one older version directly into the current state. */
   readonly migrate?: Readonly<Record<number, Decoder<NoInfer<S>>>>
 }
 
 /**
  * The current schema decodes saved JSON and selects which states and fields to save.
- * A state outside it removes the checkpoint. Its output must round-trip through JSON.
+ * Without encode, states outside the schema remove the checkpoint. With encode, invalid
+ * projections report issues and preserve the previous checkpoint.
  * Pass a schema alone to use the persister's version. For upgrades, pass
  * `{ schema, version, migrate: { 1: oldSchema.transform(toCurrent) } }`.
  * The current schema checks the migration result. The next commit writes the new version.
  */
-export type Persist = <S extends Tagged>(
+export type Persist = <const S extends Tagged, Raw extends Tagged = Tagged>(
   key: string,
-  format: Decoder<S> | Format<S>,
-) => PersistedSlot<S>
+  format: Decoder<S> | Format<S, Raw>,
+) => PersistedSlot<S, Raw>
 
 const resolve = (target: StorageTarget): Storage | undefined => {
   if (target !== "local" && target !== "session") return target
@@ -108,9 +116,16 @@ export const createPersister =
       readonly onDiscard?: (key: string, reason: Discard) => void
     } = {},
   ): Persist =>
-  <S extends Tagged>(key: string, format: Decoder<S> | Format<S>): PersistedSlot<S> => {
-    const { schema, version, migrate }: Format<S> =
-      "~standard" in format ? { schema: format, version: defaultVersion } : format
+  <const S extends Tagged, Raw extends Tagged = Tagged>(
+    key: string,
+    format: Decoder<S> | Format<S, Raw>,
+  ): PersistedSlot<S, Raw> => {
+    const {
+      schema,
+      version = defaultVersion,
+      migrate,
+      encode,
+    }: Format<S, Raw> = "~standard" in format ? { schema: format } : format
     if (!isVersion(version)) {
       throw new RangeError(`"${key}": version must be a nonnegative safe integer`)
     }
@@ -124,30 +139,11 @@ export const createPersister =
     }
 
     let previous: string | null = null
-    const clear = () => {
+    const remove = (storage: Storage | undefined) => {
+      storage?.removeItem(key)
       previous = null
-      try {
-        resolve(target)?.removeItem(key)
-      } catch {
-        // Storage may be unavailable or denied.
-      }
     }
-    const read = (storage: Storage) => {
-      try {
-        return storage.getItem(key)
-      } catch (error) {
-        onDiscard(key, { _tag: "load", error })
-      }
-    }
-    const unchanged = (storage: Storage) => {
-      const current = read(storage)
-      if (current === undefined) return false
-      if (current === previous) return true
-      onDiscard(key, { _tag: "conflict" })
-      return false
-    }
-    const validate = (value: unknown, decoder: Decoder<S>) => {
-      const result = decoder["~standard"].validate(value)
+    const synchronous = (result: ReturnType<Decoder<S>["~standard"]["validate"]>) => {
       if ("then" in result) {
         // A rejecting async schema must not leave a second, unhandled error.
         void result.catch(() => {})
@@ -163,15 +159,29 @@ export const createPersister =
       if (!isVersion(from) || from >= version || !migrate || !Object.hasOwn(migrate, from)) {
         return incompatible({ _tag: "version", found: from })
       }
-      let result: StandardSchemaV1.Result<S>
-      try {
-        result = validate(state, migrate[from]!)
-        if (!result.issues) result = validate(result.value, schema)
-      } catch (error) {
-        return incompatible({ _tag: "migration", from, error })
+      const decode = (value: unknown, decoder: Decoder<S>): S => {
+        let pending: ReturnType<Decoder<S>["~standard"]["validate"]>
+        try {
+          pending = decoder["~standard"].validate(value)
+        } catch (error) {
+          return incompatible({ _tag: "migration", from, error })
+        }
+        const result = synchronous(pending)
+        if (result.issues) return incompatible({ _tag: "migration", from, issues: result.issues })
+        return result.value
       }
-      if (result.issues) return incompatible({ _tag: "migration", from, issues: result.issues })
-      return result.value
+      return decode(decode(state, migrate[from]!), schema)
+    }
+
+    // Rollback is best effort. A failed comparison or cleanup must never mask
+    // the original write failure or delete a concurrent writer's checkpoint.
+    const rollback = (storage: Storage, error: unknown) => {
+      try {
+        if (storage.getItem(key) === previous) remove(storage)
+      } catch {
+        // Keep the last known bytes if the rollback itself failed.
+      }
+      onDiscard(key, { _tag: "save", error })
     }
 
     return {
@@ -179,8 +189,14 @@ export const createPersister =
         previous = null
         const storage = resolve(target)
         if (!storage) return
-        const text = read(storage)
-        if (text == null) return
+        let text: string | null
+        try {
+          text = storage.getItem(key)
+        } catch (error) {
+          onDiscard(key, { _tag: "load", error })
+          return
+        }
+        if (text === null) return
         let saved: unknown
         try {
           saved = JSON.parse(text)
@@ -198,7 +214,7 @@ export const createPersister =
           previous = text
           return value
         }
-        const result = validate(state, schema)
+        const result = synchronous(schema["~standard"].validate(state))
         previous = text
         if (!result.issues) return result.value
         onDiscard(key, { _tag: "invalid", issues: result.issues })
@@ -206,25 +222,60 @@ export const createPersister =
       save: (state) => {
         const storage = resolve(target)
         if (!storage) return
-        const result = validate(state, schema)
-        let text: string | null
+        let projected
         try {
-          text = result.issues ? null : JSON.stringify({ version, state: result.value })
+          projected = encode ? encode(state) : state
         } catch (error) {
-          if (unchanged(storage)) clear()
           onDiscard(key, { _tag: "save", error })
           return
         }
-        if (!unchanged(storage) || text === previous) return
+        if (projected === skip) return
+        let text: string | null = null
+        if (projected !== clear) {
+          const result = synchronous(schema["~standard"].validate(projected))
+          if (result.issues) {
+            if (encode) {
+              onDiscard(key, { _tag: "invalid", issues: result.issues })
+              return
+            }
+          } else {
+            try {
+              text = JSON.stringify({ version, state: result.value })
+            } catch (error) {
+              rollback(storage, error)
+              return
+            }
+          }
+        }
+        let current: string | null
         try {
-          if (text === null) storage.removeItem(key)
-          else storage.setItem(key, text)
-          previous = text
+          current = storage.getItem(key)
         } catch (error) {
-          if (text !== null && unchanged(storage)) clear()
           onDiscard(key, { _tag: "save", error })
+          return
+        }
+        if (current !== previous) {
+          onDiscard(key, { _tag: "conflict" })
+          return
+        }
+        if (text === previous) return
+        try {
+          if (text === null) remove(storage)
+          else {
+            storage.setItem(key, text)
+            previous = text
+          }
+        } catch (error) {
+          if (text !== null) rollback(storage, error)
+          else onDiscard(key, { _tag: "save", error })
         }
       },
-      clear,
+      clear: () => {
+        try {
+          remove(resolve(target))
+        } catch {
+          // Explicit clear is best effort and leaves the last comparison intact.
+        }
+      },
     }
   }

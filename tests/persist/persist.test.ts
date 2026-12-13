@@ -3,7 +3,9 @@ import { afterEach, expect, test, vi } from "vitest"
 
 import { actor } from "../../src/index.ts"
 import {
+  clear,
   createPersister,
+  skip,
   IncompatibleSnapshot,
   type Discard,
   type StandardSchemaV1,
@@ -344,4 +346,160 @@ test("a string version cannot select a numeric migration", () => {
     migrate: { 1: CartZod },
   })
   expect(() => actor(cartMachine, { slot, onOutput: noop })).toThrow(IncompatibleSnapshot)
+})
+
+test("A transient payment preserves its cart and confirmation clears it", () => {
+  const reasons: Discard[] = []
+  const persist = createPersister(localStorage, {
+    version: 3,
+    onDiscard: (_, reason) => reasons.push(reason),
+  })
+  const slot = persist("cart", {
+    schema: CartZod,
+    encode: (s: Cart) => (s._tag === "paying" ? skip : s._tag === "paid" ? clear : s),
+  })
+  const running = actor(cartMachine, { slot, onOutput: noop })
+  running.send("add")
+  running.send("pay")
+  expect(running.get()._tag).toBe("paying")
+  expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 1 })
+  running.send("confirm")
+  expect(localStorage.getItem("cart")).toBeNull()
+  expect(reasons).toEqual([])
+})
+
+test("An invalid projection reports its issues without clearing the last valid checkpoint", () => {
+  const reasons: Discard[] = []
+  const persist = createPersister(localStorage, { onDiscard: (_, reason) => reasons.push(reason) })
+  const slot = persist("cart", {
+    schema: CartZod,
+    encode: (s: Cart) =>
+      s._tag === "paid" ? clear : { _tag: "cart", items: s.items === 2 ? NaN : s.items },
+  })
+  const running = actor(cartMachine, { slot, onOutput: noop })
+  running.send("add")
+  running.send("add")
+  expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 1 })
+  expect(reasons).toEqual([{ _tag: "invalid", issues: expect.any(Array) }])
+})
+
+test("An encoded clear cannot remove a newer writer's checkpoint", () => {
+  const reasons: Discard[] = []
+  const persist = createPersister(localStorage, { onDiscard: (_, reason) => reasons.push(reason) })
+  const slot = persist("cart", { schema: CartZod, encode: () => clear })
+  slot.load()
+  const other: Cart = { _tag: "cart", items: 2 }
+  persist("cart", CartZod).save(other)
+  slot.save({ _tag: "paid" })
+  expect(reasons).toEqual([{ _tag: "conflict" }])
+  expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 2 })
+})
+
+const storageWith = (overrides: Partial<Storage>): Storage => ({
+  getItem: (key) => localStorage.getItem(key),
+  setItem: (key, value) => localStorage.setItem(key, value),
+  removeItem: (key) => localStorage.removeItem(key),
+  ...overrides,
+})
+
+test("A failed explicit clear leaves the writer able to update its own checkpoint", () => {
+  const storage = storageWith({
+    removeItem: () => {
+      throw new Error("read only")
+    },
+  })
+  const reasons: Discard[] = []
+  const persist = createPersister(storage, { onDiscard: (_, reason) => reasons.push(reason) })
+  const slot = persist("cart", CartZod)
+  const running = actor(cartMachine, { slot, onOutput: noop })
+  running.send("add")
+  slot.clear()
+  running.send("add")
+  expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 2 })
+  expect(reasons).toEqual([])
+})
+
+test("A comparison read failure during save reports one save error and permits retry", () => {
+  const error = new Error("temporarily denied")
+  let denied = false
+  const storage = storageWith({
+    getItem: (key) => {
+      if (denied) throw error
+      return localStorage.getItem(key)
+    },
+  })
+  const reasons: Discard[] = []
+  const persist = createPersister(storage, { onDiscard: (_, reason) => reasons.push(reason) })
+  const running = actor(cartMachine, { slot: persist("cart", CartZod), onOutput: noop })
+  running.send("add")
+  denied = true
+  running.send("add")
+  denied = false
+  expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 1 })
+  running.send("add")
+  expect(persist("cart", CartZod).load()).toEqual({ _tag: "cart", items: 3 })
+  expect(reasons).toEqual([{ _tag: "save", error }])
+})
+
+test("A rollback read failure cannot report a second discard", () => {
+  const error = new Error("quota")
+  let denied = false
+  const storage = storageWith({
+    getItem: (key) => {
+      if (denied) throw new Error("read failed")
+      return localStorage.getItem(key)
+    },
+    setItem: () => {
+      denied = true
+      throw error
+    },
+  })
+  const reasons: Discard[] = []
+  const persist = createPersister(storage, { onDiscard: (_, reason) => reasons.push(reason) })
+  actor(cartMachine, { slot: persist("cart", CartZod), onOutput: noop }).send("add")
+  expect(reasons).toEqual([{ _tag: "save", error }])
+})
+
+test("Failed JSON serialization preserves another writer's checkpoint and reports only save", () => {
+  const schema: StandardSchemaV1<unknown, { _tag: "amount"; amount: bigint }> = {
+    "~standard": {
+      version: 1,
+      vendor: "test",
+      validate: () => ({ value: { _tag: "amount", amount: 1n } }),
+    },
+  }
+  const reasons: Discard[] = []
+  const slot = createPersister(localStorage, { onDiscard: (_, reason) => reasons.push(reason) })(
+    "cart",
+    schema,
+  )
+  slot.load()
+  localStorage.setItem("cart", "newer")
+  slot.save({ _tag: "amount" })
+  expect(reasons).toEqual([{ _tag: "save", error: expect.any(TypeError) }])
+  expect(localStorage.getItem("cart")).toBe("newer")
+})
+
+test("Rejecting async schemas are configuration errors on load, migration and save", () => {
+  const asyncSchema: StandardSchemaV1<unknown, Exclude<Cart, { _tag: "paid" }>> = {
+    "~standard": {
+      version: 1,
+      vendor: "test",
+      validate: async () => {
+        throw new Error("rejected")
+      },
+    },
+  }
+  const reasons: Discard[] = []
+  const persist = createPersister(localStorage, { onDiscard: (_, reason) => reasons.push(reason) })
+  const saved = JSON.stringify({ version: 0, state: { _tag: "cart", items: 1 } })
+  localStorage.setItem("cart", saved)
+  const current = persist("cart", asyncSchema)
+  const migrating = persist("cart", { schema: CartZod, version: 1, migrate: { 0: asyncSchema } })
+  const checking = persist("cart", { schema: asyncSchema, version: 1, migrate: { 0: CartZod } })
+  for (const slot of [current, migrating, checking])
+    expect(slot.load).toThrow(/only synchronous schemas/)
+  expect(() => current.save({ _tag: "cart" })).toThrow(/only synchronous schemas/)
+  expect(reasons).toEqual([])
+  expect(localStorage.getItem("cart")).toBe(saved)
 })

@@ -76,3 +76,16 @@ persist("cart", {
     1: z.object({ _tag: z.literal("paid") }),
   },
 })
+
+const projected = persist("cart", {
+  schema: CartZod,
+  encode: (s: Cart) => ({ _tag: "cart", items: s._tag === "paid" ? 0 : s.items }),
+})
+expectTypeOf(projected.save).parameter(0).toEqualTypeOf<Cart>()
+expectTypeOf(projected.load).returns.toEqualTypeOf<z.output<typeof CartZod> | undefined>()
+actor(cartMachine, { slot: projected, onOutput: noop })
+persist("cart", {
+  schema: CartZod,
+  // @ts-expect-error projected values must match the checkpoint schema
+  encode: () => ({ _tag: "lost" }),
+})
