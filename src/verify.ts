@@ -1,5 +1,6 @@
 import type { EventInput, Graph, Machine, StateInput, Step, Tagged } from "./index.ts"
 import { toTagged } from "./internal.ts"
+import type { EmptyRecord } from "./types.ts"
 
 export type VerifyTrigger<E extends Tagged, Result = unknown> =
   | { readonly _tag: "event"; readonly event: E }
@@ -65,6 +66,9 @@ export type Report<S extends Tagged, E extends Tagged, O extends Tagged = Tagged
       readonly trace: Trace<S, E, O>
       /** Present when a `transitions` predicate failed (distinguishes `refused`/`ignored` from `stayed`). */
       readonly step?: Step<S, O>
+      /** Exploration errors preserve the completed trace and the input that threw, if any. */
+      readonly error?: unknown
+      readonly trigger?: VerifyTrigger<E>
     }
 
 export type InvokeSample<A> = (0 extends 1 & A
@@ -79,9 +83,6 @@ export type InvokeSamples<Inv extends Record<string, unknown>> = {
   readonly [K in keyof Inv]: InvokeSample<Inv[K]>
 }
 
-// oxlint-disable-next-line typescript/no-generated-empty-object-type
-type EmptyRecord = Record<never, never>
-
 export type VerifyOptions<
   S extends Tagged,
   E extends Tagged,
@@ -93,6 +94,8 @@ export type VerifyOptions<
     ReadonlyArray<EventInput<E>> | ((state: S) => ReadonlyArray<EventInput<E>>)
   >
   readonly invariants?: Readonly<Record<string, (state: NoInfer<S>) => boolean>>
+  /** From every reachable state, at least one path must reach a matching state (AG EF). */
+  readonly eventually?: Readonly<Record<string, (state: NoInfer<S>) => boolean>>
   readonly transitions?: Readonly<
     Record<string, (record: VerifyRecord<NoInfer<S>, NoInfer<E>, NoInfer<O>>) => boolean>
   >
@@ -220,6 +223,13 @@ const evaluate =
     }
   }
 
+type ReplayRow<S extends Tagged, E extends Tagged, O extends Tagged, Result = unknown> = {
+  readonly trigger: VerifyTrigger<E, Result>
+  readonly prev?: S | undefined
+  readonly state?: S | undefined
+  readonly step?: Step<S, O> | undefined
+}
+
 /** An event, an explicit timer or invocation outcome, or a record to check against. */
 export type ReplayInput<
   S extends Tagged,
@@ -231,12 +241,7 @@ export type ReplayInput<
   // Recorded settlements carry unknown results. Handwritten ones must match an invocation.
   | VerifyRecord<S, E, O>
   | Edge<S, E, O>
-  | {
-      readonly trigger: VerifyTrigger<E, Result>
-      readonly prev?: S
-      readonly state?: S
-      readonly step?: Step<S, O>
-    }
+  | ReplayRow<S, E, O, Result>
 
 export type Replay<S extends Tagged, E extends Tagged, O extends Tagged = Tagged> =
   | {
@@ -289,18 +294,18 @@ export const replay = <
   const outputs: Array<O> = []
   for (const [index, input] of inputs.entries()) {
     // Domain events can have fields named trigger, prev, state or step.
-    const row =
+    const row: ReplayRow<S, E, O> =
       typeof input === "string" || "_tag" in input
         ? { trigger: { _tag: "event" as const, event: toTagged(input) } }
         : input
     const { trigger } = row
-    if ("prev" in row && !same(row.prev, state)) {
+    if (row.prev !== undefined && !same(row.prev, state)) {
       return { _tag: "diverged", index, trigger, reason: "prev", expected: row.prev, actual: state }
     }
     const step = apply(state, trigger)
     records.push({ prev: state, trigger, step })
     if ("state" in step) state = step.state
-    if ("state" in row && !same(row.state, state)) {
+    if (row.state !== undefined && !same(row.state, state)) {
       return {
         _tag: "diverged",
         index,
@@ -310,7 +315,7 @@ export const replay = <
         actual: state,
       }
     }
-    if ("step" in row && !same(row.step, step)) {
+    if (row.step !== undefined && !same(row.step, step)) {
       return { _tag: "diverged", index, trigger, reason: "step", expected: row.step, actual: step }
     }
     if ("outputs" in step) for (const output of step.outputs) outputs.push(output)
@@ -337,7 +342,7 @@ const trace = <S extends Tagged, E extends Tagged, O extends Tagged>(
 /**
  * Explores every reachable state breadth first from `from` (`machine.initial` by default), firing
  * sample `events`, sample `invokes` settlements, and `after` timers, and returns the shortest
- * trace that breaks any state `invariant` or `transition` invariant.
+ * counterexample for safety and reachability properties over the sampled graph.
  */
 export const verify = <
   S extends Tagged,
@@ -355,6 +360,7 @@ export const verify = <
     events,
     invariants = {},
     transitions = {},
+    eventually = {},
     goal,
     from,
     depth = 12,
@@ -382,8 +388,6 @@ export const verify = <
   const transitionNames = Object.keys(transitions)
   const broken = (state: S) => invariantNames.find((name) => !invariants[name]!(state))
   const eventsFor = typeof events === "function" ? events : () => events
-  const first = broken(initial)
-  if (first !== undefined) return { _tag: "broken", invariant: first, initial, trace: [] }
 
   function* triggers(state: S): Generator<VerifyTrigger<E>> {
     for (const input of eventsFor(state)) yield { _tag: "event", event: toTagged(input) }
@@ -398,86 +402,143 @@ export const verify = <
     }
   }
 
-  const start = key(initial)
-  type Visit = { state: S; path?: Path<S, E, O>; parents: Visit[] }
-  const seen = new Map<string, Visit>([[start, { state: initial, parents: [] }]])
+  // The path remembers the first incoming edge for a shortest witness. Reverse
+  // edges also include rediscoveries, since a cycle can lead back to a known exit.
+  type Visit = { state: S; path: Path<S, E, O> | undefined; parents: Visit[] }
+  const seen = new Map<string, Visit>()
+  const exits = new Set<Visit>()
   const reached = new Set<S["_tag"]>()
-  const stuck = new Set<S["_tag"]>()
+  const root: Visit = { state: initial, path: undefined, parents: [] }
+  const failure = (
+    error: unknown,
+    { path, trigger }: { path: Visit["path"]; trigger?: VerifyTrigger<E> },
+  ): Report<S, E, O> => ({
+    _tag: "broken",
+    invariant:
+      error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "Exploration failed",
+    initial,
+    trace: trace(path),
+    error,
+    ...(trigger && { trigger }),
+  })
+  try {
+    const first = broken(initial)
+    if (first !== undefined) return { _tag: "broken", invariant: first, initial, trace: [] }
+    seen.set(key(initial), root)
+  } catch (error) {
+    return failure(error, root)
+  }
+
   let cut = false
-  let frontier: Array<{ state: S; id: string; path?: Path<S, E, O> }> = [
-    { state: initial, id: start },
-  ]
+  let frontier = [root]
   for (let level = 0; frontier.length; level++) {
-    const next: typeof frontier = []
-    for (const { state: prev, id, path } of frontier) {
+    const next: Visit[] = []
+    for (const visit of frontier) {
+      const { state: prev, path } = visit
       reached.add(prev._tag)
-      let moved = false
-      for (const trigger of triggers(prev)) {
-        const step = apply(prev, trigger)
-        if (trigger._tag === "after" && step._tag === "ignored") continue
-        const violation = transitionNames.find(
-          (name) => !transitions[name]!({ prev, trigger, step }),
-        )
-        if (violation !== undefined) {
-          const state = "state" in step ? step.state : prev
-          return {
-            _tag: "broken",
-            invariant: violation,
-            initial,
-            trace: trace(path, { trigger, step, state }),
-            step,
+      try {
+        for (const trigger of triggers(prev)) {
+          try {
+            const step = apply(prev, trigger)
+            if (trigger._tag === "after" && step._tag === "ignored") continue
+            const state = "state" in step ? step.state : prev
+            const edge = { trigger, step, state }
+            const violation = transitionNames.find(
+              (name) => !transitions[name]!({ prev, trigger, step }),
+            )
+            if (violation !== undefined)
+              return {
+                _tag: "broken",
+                invariant: violation,
+                initial,
+                trace: trace(path, edge),
+                step,
+              }
+            if (!("state" in step)) continue
+            const id = key(state)
+            let target = seen.get(id)
+            if (level === depth && !target) {
+              cut = true
+              continue
+            }
+            // Check every concrete result even if the group already has a representative.
+            const invariant = broken(state)
+            if (invariant !== undefined)
+              return {
+                _tag: "broken",
+                invariant,
+                initial,
+                trace: trace(path, edge),
+              }
+            if (!target) {
+              if (seen.size >= maxStates)
+                return { _tag: "partial", states: seen.size, reason: "maxStates", limit: maxStates }
+              target = { state, path: { parent: path, edge }, parents: [] }
+              seen.set(id, target)
+              next.push(target)
+            }
+            if (target !== visit) target.parents.push(visit)
+            if (prev._tag !== state._tag) exits.add(visit)
+          } catch (error) {
+            return failure(error, { path, trigger })
           }
         }
-        if (!("state" in step)) continue
-        const state = step.state
-        const target = key(state)
-        if (target !== id) moved = true
-        const known = seen.has(target)
-        // Inspect outgoing transitions at the depth limit too. A back edge can break a
-        // transition invariant even when no new state is reachable.
-        if (level === depth && !known) {
-          cut = true
-          continue
-        }
-        // A coarse key limits expansion, but must never hide an observed violation.
-        const invariant = broken(state)
-        if (invariant !== undefined) {
-          return {
-            _tag: "broken",
-            invariant,
-            initial,
-            trace: trace(path, { trigger, step, state }),
-          }
-        }
-        if (known) {
-          if (goal) seen.get(target)!.parents.push(seen.get(id)!)
-          continue
-        }
-        if (seen.size >= maxStates) {
-          return { _tag: "partial", states: seen.size, reason: "maxStates", limit: maxStates }
-        }
-        const pathTo = { edge: { trigger, step, state }, parent: path }
-        seen.set(target, { state, path: pathTo, parents: [seen.get(id)!] })
-        next.push({ state, id: target, path: pathTo })
+      } catch (error) {
+        return failure(error, visit)
       }
-      if (!moved && fsm.graph[prev._tag as S["_tag"]].length > 0) stuck.add(prev._tag)
     }
     frontier = next
   }
-
   if (cut) return { _tag: "partial", states: seen.size, reason: "depth", limit: depth }
+
+  // Set iteration visits newly appended parents once, giving a multi-source BFS.
+  const backwards = (seeds: Set<Visit>) => {
+    for (const visit of seeds) for (const parent of visit.parents) seeds.add(parent)
+  }
+  const reach = (goal: (state: S) => boolean) => {
+    const reachable = new Set<Visit>()
+    for (const visit of seen.values()) {
+      try {
+        if (goal(visit.state)) reachable.add(visit)
+      } catch (error) {
+        return failure(error, visit)
+      }
+    }
+    backwards(reachable)
+    return reachable
+  }
+  const failures = new Map<Visit, string>()
+  for (const [name, goal] of Object.entries(eventually)) {
+    const reachable = reach(goal)
+    if (!(reachable instanceof Set)) return reachable
+    for (const visit of seen.values()) {
+      if (reachable.has(visit)) continue
+      if (!failures.has(visit)) failures.set(visit, name)
+      break
+    }
+  }
+
+  // Any parent with an edge across tags already belongs to exits, so walking
+  // all incoming edges is equivalent to following same-tag predecessors only.
+  backwards(exits)
+  const stuck = new Set<S["_tag"]>()
+  for (const visit of seen.values()) {
+    const invariant = failures.get(visit)
+    if (invariant !== undefined)
+      return { _tag: "broken", invariant, initial, trace: trace(visit.path) }
+    const tag = visit.state._tag as S["_tag"]
+    if (!exits.has(visit) && fsm.graph[tag].length) stuck.add(tag)
+  }
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   const tags = Object.keys(fsm.graph) as Array<S["_tag"]>
   const unreached = tags.filter((tag) => !reached.has(tag))
-  const backwards = (reachable: Set<Visit>) => {
-    for (const visit of reachable) for (const parent of visit.parents) reachable.add(parent)
-  }
   if (goal && !stuck.size && (from !== undefined || !unreached.length)) {
-    const reachable = new Set<Visit>()
-    for (const visit of seen.values()) {
-      if (goal(visit.state)) reachable.add(visit)
-    }
-    backwards(reachable)
+    const reachable = reach(goal)
+    if (!(reachable instanceof Set)) return reachable
     const stranded: Array<StrandedState<S, E>> = []
     for (const visit of seen.values()) {
       if (!reachable.has(visit)) {

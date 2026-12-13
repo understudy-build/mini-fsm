@@ -489,14 +489,18 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
   })
   expect(verify(mapOrderMachine, { events: ["a", "b"] })).toEqual({ _tag: "verified", states: 2 })
 
-  // Circular references throw TypeError with guidance.
+  // Circular references produce a broken report with guidance.
   const cyclic: { _tag: "loop"; self?: unknown } = { _tag: "loop" }
   cyclic.self = cyclic
   const cyclicMachine = machine<{ state: typeof cyclic; event: { readonly _tag: "noop" } }>()({
     initial: cyclic,
     states: { loop: { to: [] } },
   })
-  expect(() => verify(cyclicMachine, { events: [] })).toThrow(TypeError)
+  expect(verify(cyclicMachine, { events: [] })).toMatchObject({
+    _tag: "broken",
+    error: expect.any(TypeError),
+    trace: [],
+  })
 })
 
 test("`goal` verifies when every reachable state has a path to a goal state (including via cross-edges and final frontier back-edges)", () => {
@@ -719,7 +723,11 @@ test("rejects opaque states unless the caller supplies a key", () => {
     initial: { _tag: "open", owner: Symbol("manager") },
     states: { open: { to: [] } },
   })
-  expect(() => verify(m, { events: [] })).toThrow(/symbol.*key/)
+  expect(verify(m, { events: [] })).toMatchObject({
+    _tag: "broken",
+    invariant: expect.stringMatching(/symbol.*key/),
+    error: expect.any(TypeError),
+  })
   expect(verify(m, { events: [], key: ({ owner }) => String(owner) })).toEqual({
     _tag: "verified",
     states: 1,
@@ -846,4 +854,145 @@ test("a refused step can emit in the middle of a replay, and ignored events stay
     "entered",
   ])
   expect(replay(m, result.records)).toEqual(result)
+})
+
+type Reading = { _tag: "scanning"; page: number } | { _tag: "complete" }
+type ReadEvent = { _tag: "next" } | { _tag: "submit" } | { _tag: "reset" }
+const scanner = machine<{ state: Reading; event: ReadEvent }>()({
+  initial: { _tag: "scanning", page: 0 },
+  states: {
+    scanning: {
+      to: ["complete"],
+      on: {
+        next: (s) => ({ ...s, page: s.page === 2 ? 1 : s.page + 1 }),
+        submit: (s) => (s.page === 0 ? { _tag: "complete" } : undefined),
+        reset: (s) => ({ ...s, page: 0 }),
+      },
+    },
+    complete: { to: [] },
+  },
+})
+
+test("A trapped same-tag cycle is stuck even when another instance of that tag can leave", () => {
+  expect(verify(scanner, { events: ["next", "submit"] })).toEqual({
+    _tag: "incomplete",
+    states: 4,
+    unreached: [],
+    stuck: ["scanning"],
+  })
+})
+
+test("Every state needs a path to the goal, including states reached after the first success", () => {
+  const eventually = { finish: (s: Reading) => s._tag === "complete" }
+  const broken = verify(scanner, { events: ["submit", "next"], eventually })
+  expect(broken).toMatchObject({ _tag: "broken", invariant: "finish" })
+  if (broken._tag !== "broken") return
+  expect(broken.trace).toHaveLength(1)
+  expect(replay(scanner, broken)).toMatchObject({
+    _tag: "replayed",
+    state: { _tag: "scanning", page: 1 },
+  })
+  // A back edge to the already discovered start restores a path, even if next can loop forever.
+  expect(verify(scanner, { events: ["next", "submit", "reset"], eventually })).toEqual({
+    _tag: "verified",
+    states: 4,
+  })
+})
+
+test("An incomplete search cannot disprove reachability and a final state still needs to satisfy the goal", () => {
+  const eventually = { scan: (s: Reading) => s._tag === "scanning" }
+  const inputs = ["next", "submit", "reset"] as const
+  expect(verify(scanner, { events: inputs, eventually, depth: 1 })).toMatchObject({
+    _tag: "partial",
+    reason: "depth",
+  })
+  expect(verify(scanner, { events: inputs, eventually, maxStates: 3 })).toMatchObject({
+    _tag: "partial",
+    reason: "maxStates",
+  })
+  expect(verify(scanner, { events: inputs, eventually })).toMatchObject({
+    _tag: "broken",
+    invariant: "scan",
+    trace: [{ state: { _tag: "complete" } }],
+  })
+})
+
+test("Multiple reachability goals return the shortest counterexample across goals", () => {
+  expect(
+    verify(scanner, {
+      events: ["submit", "next"],
+      eventually: {
+        finish: (s) => s._tag === "complete",
+        impossible: () => false,
+      },
+    }),
+  ).toMatchObject({ _tag: "broken", invariant: "impossible", trace: [] })
+})
+
+test("A throwing transition reports the failed trigger separately from the replayable prefix", () => {
+  const error = new Error("limit check failed")
+  const m = job(() => {
+    throw error
+  })
+  const report = verify(m, { events })
+  expect(report).toMatchObject({
+    _tag: "broken",
+    error,
+    trigger: { _tag: "event", event: { _tag: "retry" } },
+  })
+  if (report._tag !== "broken") return
+  expect(replay(m, report)).toMatchObject({
+    _tag: "replayed",
+    state: { _tag: "failed", attempt: 1 },
+  })
+})
+
+test("Work planning failures preserve the path to the invalid snapshot", () => {
+  const m = machine<{ state: Reading; event: ReadEvent }>()({
+    initial: { _tag: "scanning", page: 0 },
+    states: {
+      scanning: { to: ["complete"], on: { submit: () => ({ _tag: "complete" }) } },
+      complete: { to: [] },
+    },
+    work: (s, { after }) => {
+      if (s._tag === "complete") after("cleanup", { ms: -1, event: "reset" })
+    },
+  })
+  const report = verify(m, { events: ["submit"] })
+  expect(report).toMatchObject({
+    _tag: "broken",
+    error: expect.any(RangeError),
+    trace: [{ state: { _tag: "complete" } }],
+  })
+  expect(report).not.toHaveProperty("trigger")
+})
+
+test("Throwing input generators and goals identify the offending state", () => {
+  const error = new Error("no examples")
+  const inputs = (s: Reading) => {
+    if (s._tag === "complete") throw error
+    return ["submit"] as const
+  }
+  for (const report of [
+    verify(scanner, { events: inputs }),
+    verify(scanner, { events: ["submit"], eventually: { ready: (s) => inputs(s).length > 0 } }),
+  ])
+    expect(report).toMatchObject({
+      _tag: "broken",
+      error,
+      trace: [{ state: { _tag: "complete" } }],
+    })
+})
+
+test("Replay rows with undefined expectations behave like omitted fields", () => {
+  expect(
+    replay(scanner, [
+      {
+        trigger: { _tag: "event", event: { _tag: "next" } },
+        prev: undefined,
+        state: undefined,
+        step: undefined,
+      },
+    ]),
+  ).toMatchObject({ _tag: "replayed", state: { _tag: "scanning", page: 1 } })
 })
