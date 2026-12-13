@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
-import { StrictMode } from "react"
+import { StrictMode, useLayoutEffect, useState } from "react"
 import { hydrateRoot } from "react-dom/client"
 import { renderToString } from "react-dom/server"
 import { afterEach, expect, test, vi } from "vitest"
@@ -464,4 +464,66 @@ test("`useActor` with `select` skips unrelated updates, tracks captured props an
   act(() => actorB.send("confirm"))
   expect(screen.getByText("tag:v2:paid")).toBeTruthy()
   expect(screen.getByText("derived:paid")).toBeTruthy()
+})
+
+test("A layout effect can wait for the saved tag before React subscribes", async () => {
+  const controller = new AbortController()
+  let waiting: Promise<unknown> | undefined
+  const View = () => {
+    const { state, actor: running } = useMachine(cartMachine, {
+      slot: { load: () => ({ _tag: "paid" }), save: () => {} },
+      onOutput: () => {},
+    })
+    useLayoutEffect(() => {
+      waiting = running.waitFor("paid", { signal: controller.signal })
+    }, [running])
+    return <p>{state._tag}</p>
+  }
+  render(<View />)
+  expect(screen.getByText("paid")).toBeTruthy()
+  controller.abort()
+  await expect(waiting).resolves.toEqual({ _tag: "paid" })
+})
+
+const updates = machine<{
+  state: { _tag: "online" }
+  event: never
+  deps: { stream: Promise<void> }
+}>()({
+  initial: { _tag: "online" },
+  states: { online: { to: [] } },
+  work: (_, { run }) => run("updates", ({ deps }) => deps.stream),
+})
+
+test("An existing subscription reports its failure to the latest committed error handler", async () => {
+  const stream = Promise.withResolvers<void>()
+  const View = ({ channel }: { channel: string }) => {
+    const [message, setMessage] = useState("")
+    useMachine(updates, {
+      deps: { stream: stream.promise },
+      onError: (error) => setMessage(channel + " " + String(error)),
+    })
+    return <p role="alert">{message}</p>
+  }
+  const { rerender } = render(<View channel="first" />)
+  rerender(<View channel="second" />)
+  await act(async () => stream.reject(new Error("offline")))
+  expect(screen.getByRole("alert").textContent).toBe("second Error: offline")
+})
+
+test("Without an error handler a background failure is rethrown on a microtask", async () => {
+  const stream = Promise.withResolvers<void>()
+  const View = () => {
+    const { state } = useMachine(updates, { deps: { stream: stream.promise } })
+    return <p>{state._tag}</p>
+  }
+  render(<View />)
+  const tasks: Array<() => void> = []
+  vi.stubGlobal("queueMicrotask", (task: () => void) => tasks.push(task))
+  const error = new Error("offline")
+  stream.reject(error)
+  await expect(stream.promise).rejects.toBe(error)
+  expect(() => {
+    for (const task of tasks) task()
+  }).toThrow(error)
 })

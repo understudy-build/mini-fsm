@@ -360,3 +360,26 @@ test("The manual clock rejects recursion and bounds zero-delay feedback without 
   expect(count).toBe(10_001)
   expect(clock.now()).toBe(2)
 })
+
+test("A failed clock read during an update leaves the same deadline eligible for retry", () => {
+  const clock = manualClock()
+  let available = false
+  const m = counter(({ n }, { after }) => {
+    if (n) after("alarm", { at: 5, event: "replace" })
+  })
+  const running = actor(m, {
+    clock: {
+      schedule: clock.schedule,
+      now: () => {
+        if (!available) throw new Error("clock offline")
+        return clock.now()
+      },
+    },
+  }).start()
+  expect(() => running.send("tick")).toThrow("clock offline")
+  available = true
+  running.send("tick")
+  clock.advance(5)
+  expect(running.get().generation).toBe(2)
+  running.stop()
+})

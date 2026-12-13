@@ -505,7 +505,7 @@ const slot: Slot<Cart> = {
 
 ### Server rendering
 
-These rules apply to actors created by the adapters. A shared `actor(...)` reads its slot at creation. React and Svelte also restore before an explicit `start()` or `send()` that precedes the first subscription.
+These rules apply to actors created by the adapters. A shared `actor(...)` reads its slot at creation. React and Svelte also restore before an explicit `start()`, `send()` or `waitFor()` that precedes the first subscription. A wait alone still starts no work.
 
 | Adapter | SSR and hydration behavior                                                                            |
 | ------- | ----------------------------------------------------------------------------------------------------- |
@@ -566,6 +566,7 @@ A verified result covers the sampled model. Timers are explored as possible inpu
 | Report                                                                   | Meaning                                                                                    |
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
 | `{ _tag: "verified", states }`                                           | search finished, every state tag was reached, none was stuck, all invariants held          |
+| `{ _tag: "stranded", states, initial, stranded }`                        | snapshots without a path to `goal`, each with a shortest trace                             |
 | `{ _tag: "incomplete", states, unreached, stuck }`                       | invariants held, but some tags were never reached or a snapshot had no path out of its tag |
 | `{ _tag: "partial", states, reason, limit }`                             | nothing broke, but `depth` or `maxStates` cut the search off                               |
 | `{ _tag: "broken", invariant, initial, trace, step?, error?, trigger? }` | a failed property or exploration error with its shortest completed trace                   |
@@ -598,7 +599,7 @@ const result = replay(paymentMachine, [
 1. Compute the pure step and validate the work plan. Detach all retiring handles, abort their controllers, then run cleanups. If an abort callback stops the actor, the pending transition never commits.
 2. Commit, save, call `onStep`, notify remaining subscribers, then dispatch outputs in order. A subscriber added during notification gets one immediate snapshot. Removing a subscriber takes effect immediately.
 3. Notify waiters registered before the step, then start pending state activities, scoped effects, the state timer and keyed work. Ignored and refused steps still notify `onStep` and waiters. A refusal can emit outputs.
-4. Drain nested sends in order, including sends queued during startup. Check ownership again on dequeue. A `StepLimit` error reports the state and next trigger if the chain exceeds `maxSteps` (default 10,000, configurable up to `Infinity`).
+4. Drain nested sends in order, including sends queued during startup. Check ownership again on dequeue. Repeated activation during startup counts toward the same budget as nested sends. A `StepLimit` error reports the state and next trigger if the chain exceeds `maxSteps` (default 10,000, configurable up to `Infinity`).
 
 A synchronous failure in a save, observer, output or cleanup leaves siblings free to finish. The caller receives the original error for a single failure or an `AggregateError` for several. Background errors go to `onError`, which defaults to throwing on a microtask.
 

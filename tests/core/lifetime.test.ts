@@ -289,3 +289,191 @@ test("Terminal cleanup reports every synchronous failure and still rejects pendi
   await expect(pending).rejects.toBeInstanceOf(ActorStopped)
   expect(running.stop).not.toThrow()
 })
+
+test("Leaving detached work rechecks ownership if cleanup removes the last subscriber", () => {
+  const clock = manualClock()
+  const signals: AbortSignal[] = []
+  const m = machine<{
+    state: { _tag: "saving" } | { _tag: "waiting" } | { _tag: "done" }
+    event: { _tag: "saved" }
+  }>()({
+    initial: { _tag: "saving" },
+    states: {
+      saving: { to: ["waiting"], detached: true, on: { saved: () => ({ _tag: "waiting" }) } },
+      waiting: { to: ["done"], after: { ms: 5, to: () => ({ _tag: "done" }) } },
+      done: { to: [] },
+    },
+    effect: {
+      connection: {
+        from: "*",
+        start: (_, { signal }) => {
+          signals.push(signal)
+        },
+      },
+    },
+    work: (s, { run }) => {
+      run("stream", ({ signal }) => {
+        signals.push(signal)
+      })
+      if (s._tag === "saving") run("editor", () => () => unsubscribe())
+    },
+  })
+  const running = actor(m, { clock })
+  const unsubscribe = running.subscribe(() => {})
+  running.send("saved")
+  expect(signals.map((signal) => signal.aborted)).toEqual([true, true])
+  expect(clock.pending).toBe(0)
+  running.start()
+  expect(signals.map((signal) => signal.aborted)).toEqual([true, true, false, false])
+  clock.advance(5)
+  expect(running.get()._tag).toBe("done")
+  running.stop()
+})
+
+test("A replacement subscriber during startup reactivates the committed state", () => {
+  const clock = manualClock()
+  const signals: AbortSignal[] = []
+  const m = machine<{
+    state: { _tag: "idle" } | { _tag: "waiting" } | { _tag: "done" }
+    event: { _tag: "begin" }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: { to: ["waiting"], on: { begin: () => ({ _tag: "waiting" }) } },
+      waiting: {
+        to: ["done"],
+        effect: (_, { signal }) => {
+          signals.push(signal)
+          if (signals.length === 1) {
+            unsubscribe()
+            running.subscribe(() => {})
+          }
+        },
+        after: { ms: 1, to: () => ({ _tag: "done" }) },
+      },
+      done: { to: [] },
+    },
+  })
+  const running = actor(m, { clock })
+  const unsubscribe = running.subscribe(() => {})
+  running.send("begin")
+  expect(signals.map((s) => s.aborted)).toEqual([true, false])
+  clock.advance(1)
+  expect(running.get()._tag).toBe("done")
+})
+
+test("Repeated subscriber replacement during keyed startup consumes the same synchronous budget as sends", () => {
+  let starts = 0
+  const m = machine<{ state: { _tag: "idle" } | { _tag: "busy" }; event: { _tag: "begin" } }>()({
+    initial: { _tag: "idle" },
+    states: { idle: { to: ["busy"], on: { begin: () => ({ _tag: "busy" }) } }, busy: { to: [] } },
+    work: (s, { run }) => {
+      if (s._tag === "busy")
+        run("connection", () => {
+          starts++
+          unsubscribe()
+          unsubscribe = running.subscribe(() => {})
+        })
+    },
+  })
+  const running = actor(m, { maxSteps: 3 })
+  let unsubscribe = running.subscribe(() => {})
+  expect(() => running.send("begin")).toThrow(
+    expect.objectContaining({ _tag: "StepLimit", limit: 3, state: "busy", trigger: "start" }),
+  )
+  expect(starts).toBe(3)
+  running.stop()
+})
+
+test("A failed keyed deadline rolls back detached startup and can be scheduled again", () => {
+  const clock = manualClock()
+  let unavailable = true
+  const m = machine<{
+    state: { _tag: "waiting" } | { _tag: "done" }
+    event: { _tag: "finish" } | { _tag: "update" }
+  }>()({
+    initial: { _tag: "waiting" },
+    states: {
+      waiting: {
+        detached: true,
+        to: ["done"],
+        on: { finish: () => ({ _tag: "done" }), update: (s) => ({ ...s }) },
+      },
+      done: { to: [] },
+    },
+    work: (s, { after }) => {
+      if (s._tag === "waiting") after("finish", { at: 5, event: "finish" })
+    },
+  })
+  const reported: unknown[] = []
+  const running = actor(m, {
+    clock: {
+      now: clock.now,
+      schedule: (ms, fire) => {
+        if (unavailable) throw new Error("offline")
+        return clock.schedule(ms, fire)
+      },
+    },
+    onError: (e) => reported.push(e),
+  })
+  expect(running.start).toThrow("offline")
+  unavailable = false
+  running.send("update")
+  expect(clock.pending).toBe(0)
+  running.start()
+  clock.advance(5)
+  expect(running.get()._tag).toBe("done")
+  expect(reported).toEqual([])
+})
+
+test("Activation rollback preserves sibling and cleanup errors in a single aggregate", () => {
+  const m = machine<{ state: { _tag: "ready"; started: boolean }; event: { _tag: "begin" } }>()({
+    initial: { _tag: "ready", started: false },
+    states: { ready: { to: [], on: { begin: (s) => ({ ...s, started: true }) } } },
+    work: (_, { run }) =>
+      run("request", ({ send }) => {
+        send("begin")
+        return () => fail("cleanup")
+      }),
+  })
+  const running = actor(m, {
+    onStep: () => fail("step"),
+    slot: { load: () => undefined, save: () => fail("save") },
+  })
+  expect(running.start).toThrow(
+    expect.objectContaining({
+      name: "AggregateError",
+      errors: ["save", "step", "cleanup"].map((message) => new Error(message)),
+    }),
+  )
+})
+
+test("The initial subscriber can leave a state before its effects start", () => {
+  const started: string[] = []
+  const m = machine<{
+    state: { _tag: "loading" } | { _tag: "ready" }
+    event: { _tag: "cached" }
+  }>()({
+    initial: { _tag: "loading" },
+    states: {
+      loading: {
+        to: ["ready"],
+        on: { cached: () => ({ _tag: "ready" }) },
+        effect: () => {
+          started.push("loading")
+        },
+      },
+      ready: {
+        to: [],
+        effect: () => {
+          started.push("ready")
+        },
+      },
+    },
+  })
+  const running = actor(m)
+  running.subscribe((s) => {
+    if (s._tag === "loading") running.send("cached")
+  })
+  expect(started).toEqual(["ready"])
+})

@@ -10,8 +10,14 @@ import {
   type ShallowRef,
 } from "vue"
 
-import { actor, type Actor, type ActorArgs, type EventInput, type Tagged } from "../index.ts"
-import type { ActorMachine } from "../types.ts"
+import { createActor as bind } from "../actor.ts"
+import {
+  type Actor,
+  type ActorArgs,
+  type ActorMachine,
+  type EventInput,
+  type Tagged,
+} from "../index.ts"
 
 /**
  * Subscribes a Vue component or `effectScope` (such as a Pinia store) to an existing `actor`.
@@ -114,9 +120,12 @@ export const useMachine = <
 } => {
   const instance = getCurrentInstance()
   const ssr = Boolean(instance && inject(ssrContextKey, null))
-  const resolved = ssr && options?.slot ? { ...options, slot: undefined } : options
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
+  const { slot, ...rest } = options ?? {}
+  const running = bind<S, E, O, R, Public>(fsm, {
+    ...rest,
+    ...(!ssr && slot && { slot }),
+    restore: "now",
+  })
   const { state, send, can } = useActor(running)
   return { state, send, can, actor: running }
 }

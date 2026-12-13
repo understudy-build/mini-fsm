@@ -188,6 +188,12 @@ export const reconcile = <S extends Tagged, E extends Tagged, R>(
           }
         }
       } catch (error) {
+        // A failed deadline has no live timer. Let activation roll back just
+        // as it would for a state timer, and leave this key eligible for retry.
+        if (job.kind === "after") {
+          live.delete(key)
+          throw error
+        }
         report(error)
       }
     }

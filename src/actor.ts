@@ -209,20 +209,20 @@ export const createActor = <
       : undefined
 
   // Detach every handle before the first abort, since callbacks may subscribe again.
-  const detachAll = (batch: Teardown) => {
+  const teardownAll = (errors: unknown[]) => {
+    const batch = teardown()
     effectsActive = false
     lifetime++
     detachTimer(batch)
     detachActivity(batch)
     work?.stop(batch)
+    release(batch, errors)
   }
 
   const cleanupIdle = () => {
     if (!effectsActive || active(state)) return
     const errors: unknown[] = []
-    const batch = teardown()
-    detachAll(batch)
-    release(batch, errors)
+    teardownAll(errors)
     raise(errors)
   }
 
@@ -281,8 +281,13 @@ export const createActor = <
     return { delay }
   }
 
-  const ensureStarted = (plan?: ReturnType<typeof prepare>) => {
-    if (!active(state)) return
+  const ensureStarted = (errors: unknown[], plan?: ReturnType<typeof prepare>) => {
+    // Cleanup may remove the final subscriber while the old detached state is
+    // still visible. Check ownership again against the committed state.
+    if (!active(state)) {
+      if (effectsActive) teardownAll(errors)
+      return
+    }
     if (!plan) {
       if (effectsActive) return
       plan = prepare(state, teardown())
@@ -334,8 +339,8 @@ export const createActor = <
     let pending: Array<(state: S) => void> = []
     if ("state" in result) {
       const next = result.state
-      const batch = teardown()
       if (active(next)) {
+        const batch = teardown()
         const node = nodeFor(prev)
         const restart = next._tag !== prev._tag || trigger._tag !== "event"
         const resetActivity =
@@ -351,8 +356,8 @@ export const createActor = <
         plan = prepare(next, batch)
         if (resetActivity) detachActivity(batch)
         if (resetTimer || plan.delay === undefined) detachTimer(batch)
-      } else if (effectsActive) detachAll(batch)
-      release(batch, errors)
+        release(batch, errors)
+      } else if (effectsActive) teardownAll(errors)
       if (stopped) return
 
       state = next
@@ -371,7 +376,7 @@ export const createActor = <
       }
     }
     if (!stopped) notifyWaiters(pendingWaiters, record)
-    if (!stopped) ensureStarted(plan)
+    if (!stopped) ensureStarted(errors, plan)
   }
 
   // Startup shares the same drain as normal transitions. A synchronous send waits
@@ -380,19 +385,30 @@ export const createActor = <
     if (draining || stopped) return
     draining = true
     const errors: unknown[] = []
+    let steps = 0
+    const charge = (trigger: string) => {
+      if (++steps > maxSteps) throw new StepLimit(maxSteps, { state: state._tag, trigger })
+    }
+    // A startup callback may replace the last subscriber. Its nested drain is
+    // locked, so finish the new activation before processing the next input.
+    const resume = () => {
+      for (;;) {
+        if (effectsActive || !active(state)) return
+        charge("start")
+        ensureStarted(errors)
+      }
+    }
     try {
-      if (!queue.length) ensureStarted()
-      let steps = 0
+      if (!queue.length) {
+        ensureStarted(errors)
+        resume()
+      }
       for (let cursor = 0; cursor < queue.length; cursor++) {
         const { trigger: next, stale } = queue[cursor]!
         if (stale?.()) continue
-        if (++steps > maxSteps) {
-          throw new StepLimit(maxSteps, {
-            state: state._tag,
-            trigger: next._tag === "event" ? next.event._tag : next._tag,
-          })
-        }
+        charge(next._tag === "event" ? next.event._tag : next._tag)
         runStep(next, errors)
+        resume()
       }
     } catch (error) {
       errors.push(error)
@@ -422,12 +438,10 @@ export const createActor = <
       drain()
     } catch (error) {
       undo()
-      const errors = [error]
-      if (!wasActive && !observed() && effectsActive) {
-        const batch = teardown()
-        detachAll(batch)
-        release(batch, errors)
-      }
+      if (wasActive || observed() || !effectsActive) throw error
+      const errors: unknown[] =
+        error instanceof AggregateError && error.errors.length ? [...error.errors] : [error]
+      teardownAll(errors)
       raise(errors)
     }
   }
@@ -473,10 +487,8 @@ export const createActor = <
     queue.length = 0
     const pending = [...waiters]
     waiters.clear()
-    const batch = teardown()
     const errors: unknown[] = []
-    detachAll(batch)
-    release(batch, errors)
+    teardownAll(errors)
     for (const waiter of pending) {
       if (waiter.cleanup) attempt(errors, waiter.cleanup)
       waiter.reject(new ActorStopped())
@@ -492,6 +504,7 @@ export const createActor = <
   ): Promise<S> => {
     if (stopped) throw new ActorStopped()
     waitOptions?.signal?.throwIfAborted()
+    restore()
     const check: (s: S) => boolean =
       typeof matcher === "function"
         ? matcher

@@ -1,8 +1,14 @@
 import { isServer } from "@solidjs/web"
 import { createSignal, isHydrating, onSettled, type Accessor } from "solid-js"
 
-import { actor, type Actor, type ActorArgs, type EventInput, type Tagged } from "../index.ts"
-import type { ActorMachine } from "../types.ts"
+import { createActor as bind } from "../actor.ts"
+import {
+  type Actor,
+  type ActorArgs,
+  type ActorMachine,
+  type EventInput,
+  type Tagged,
+} from "../index.ts"
 
 /**
  * Subscribes a Solid computation to an existing `actor`. Activities start once the component
@@ -93,9 +99,12 @@ export const createMachine = <
   readonly can: (event: EventInput<Public>) => boolean
   readonly actor: Actor<S, E, O, Public>
 } => {
-  const resolved = isServer && options?.slot ? { ...options, slot: undefined } : options
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
+  const { slot, ...rest } = options ?? {}
+  const running = bind<S, E, O, R, Public>(fsm, {
+    ...rest,
+    ...(!isServer && slot && { slot }),
+    restore: "now",
+  })
   const { state, send, can } = createActor(running)
   return { state, send, can, actor: running }
 }
