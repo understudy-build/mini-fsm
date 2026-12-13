@@ -383,3 +383,60 @@ test("A failed clock read during an update leaves the same deadline eligible for
   expect(running.get().generation).toBe(2)
   running.stop()
 })
+
+test.each(["state", "keyed"])(
+  "A failed %s timer preserves sibling work, queued events and same-state retries",
+  (kind) => {
+    const clock = manualClock()
+    let offline = true
+    const starts: string[] = []
+    const steps: string[] = []
+    const m = machine<{
+      state: { _tag: "idle" } | { _tag: "waiting" } | { _tag: "done" }
+      event: { _tag: "begin" } | { _tag: "ready" } | { _tag: "retry" } | { _tag: "finish" }
+    }>()({
+      initial: "idle",
+      states: {
+        idle: { to: "waiting", on: { begin: "waiting" } },
+        waiting: {
+          to: "done",
+          on: { retry: (s) => s, finish: "done" },
+          after: { ms: kind === "state" ? 5 : undefined, to: "done" },
+        },
+        done: {},
+      },
+      work: (s, { run, after }) => {
+        if (s._tag !== "waiting") return
+        run("source", ({ send }) => send("ready"))
+        if (kind === "keyed") after("timeout", { ms: 5, event: "finish" })
+        run("stream", () => {
+          starts.push("stream")
+        })
+      },
+    })
+    const running = actor(m, {
+      clock: {
+        now: clock.now,
+        schedule: (ms, fire) => {
+          if (offline) throw new Error("offline")
+          return clock.schedule(ms, fire)
+        },
+      },
+      onStep: ({ trigger }) => {
+        if (trigger._tag === "event") steps.push(trigger.event._tag)
+      },
+    }).start()
+
+    expect(() => running.send("begin")).toThrow("offline")
+    expect(running.get()._tag).toBe("waiting")
+    expect(starts).toEqual(["stream"])
+    expect(steps).toEqual(["begin", "ready"])
+    offline = false
+    running.send("retry")
+    expect(starts).toEqual(["stream"])
+    expect(clock.pending).toBe(1)
+    clock.advance(5)
+    expect(running.get()._tag).toBe("done")
+    running.stop()
+  },
+)

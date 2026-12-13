@@ -288,6 +288,9 @@ export const createActor = <
       if (effectsActive) teardownAll(errors)
       return
     }
+    // A failed activation rolls back. After a commit, finish independent
+    // work and queued events before reporting scheduling errors.
+    const committed = plan !== undefined
     if (!plan) {
       if (effectsActive) return
       plan = prepare(state, teardown())
@@ -300,8 +303,12 @@ export const createActor = <
     if (!effectsActive) return
     work?.startScopes(state)
     if (!effectsActive) return
-    if (timer === undefined && plan.delay !== undefined) startTimer(plan.delay)
-    if (effectsActive) work?.start()
+    const { delay } = plan
+    if (timer === undefined && delay !== undefined) {
+      if (committed) attempt(errors, () => startTimer(delay))
+      else startTimer(delay)
+    }
+    if (effectsActive) work?.start(committed ? errors : undefined)
   }
 
   const notifyWaiters = (pending: ReadonlyArray<Waiter<S, E, O>>, record: StepRecord<S, E, O>) => {

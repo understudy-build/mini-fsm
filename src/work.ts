@@ -144,9 +144,8 @@ export const reconcile = <S extends Tagged, E extends Tagged, R>(
     }
   }
 
-  const start = () => {
+  const start = (errors?: unknown[]) => {
     for (const [key, job] of jobs) {
-      jobs.delete(key)
       const handle = open(key, job.kind === "after" ? job.alarm : job.kind)
       const { controller } = handle
       const attach = (dispose: Cleanup | void) => {
@@ -188,14 +187,17 @@ export const reconcile = <S extends Tagged, E extends Tagged, R>(
           }
         }
       } catch (error) {
-        // A failed deadline has no live timer. Let activation roll back just
-        // as it would for a state timer, and leave this key eligible for retry.
         if (job.kind === "after") {
+          // Leave only the failed deadline pending. A same-object update
+          // reuses this plan, including the original scoped effect keys.
           live.delete(key)
-          throw error
+          if (!errors) throw error
+          errors.push(error)
+          continue
         }
         report(error)
       }
+      jobs.delete(key)
     }
   }
 
