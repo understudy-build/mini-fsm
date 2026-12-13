@@ -455,7 +455,10 @@ export const createActor = <
   }
 
   const subscribe = (listener: (state: S) => void) => {
-    if (stopped) return () => {}
+    if (stopped) {
+      listener(state)
+      return () => {}
+    }
     const entry = (next: S) => listener(next)
     listeners.add(entry)
     activate(() => listeners.delete(entry), entry)

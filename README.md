@@ -631,7 +631,9 @@ const result = replay(paymentMachine, [
 
 A synchronous failure in a save, observer, output or cleanup leaves siblings free to finish. The caller receives the original error for a single failure or an `AggregateError` for several. Background errors go to `onError`, which defaults to throwing on a microtask.
 
-`stop()` sets `stopped` permanently, interrupts listener and output delivery, drops queued events, cancels work and rejects waits. Later `send()`, `start()` and `subscribe()` calls do nothing. `get()` still returns the last committed state and `can()` returns false.
+If a timer fails to start during activation, the actor rolls back that activation. If scheduling fails after a transition commits, the actor starts the other jobs and processes queued events before throwing. The next accepted update retries any failed timer still needed, even if the handler returns the same state object.
+
+`stop()` sets `stopped` permanently, interrupts listener and output delivery, drops queued events, cancels work and rejects waits. Later `send()` and `start()` calls do nothing. `get()` still returns the last committed state and `can()` returns false. A new `subscribe()` call delivers that final snapshot once, without retaining the listener or restarting work. This keeps Svelte store reads available after shutdown.
 
 ## Upgrading from 0.9
 

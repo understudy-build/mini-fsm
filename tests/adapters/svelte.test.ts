@@ -5,12 +5,13 @@ import { fireEvent, screen } from "@testing-library/dom"
 import { flushSync, hydrate, mount, unmount, type Component } from "svelte"
 import { compile } from "svelte/compiler"
 import { render } from "svelte/server"
+import { get } from "svelte/store"
 import { afterEach, expect, test, vi } from "vitest"
 
 import { createActor, createMachine } from "../../src/adapters/svelte.ts"
 import { actor, machine } from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
-import { cartMachine } from "../shop.ts"
+import { cartMachine, shop } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 import Badge from "./Badge.svelte"
 import Cart from "./Cart.svelte"
@@ -25,6 +26,17 @@ afterEach(() => {
 })
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test("A store read after stop returns the final payment without charging again", () => {
+  const charge = vi.fn<() => void>()
+  const shared = actor(shop(charge), { onOutput: () => {} }).start()
+  shared.send("add")
+  shared.send("pay")
+  shared.stop()
+
+  expect(get(shared)).toEqual({ _tag: "paying", items: 1 })
+  expect(charge).toHaveBeenCalledTimes(1)
+})
 
 test("shows results after a search", async () => {
   const requests = fakeFetch()

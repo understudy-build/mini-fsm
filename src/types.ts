@@ -633,7 +633,7 @@ export type Actor<
   readonly send: (event: EventInput<Public>) => void
   /** `machine.can` against the current state (or `at`, when checking a rendered snapshot). */
   readonly can: (event: EventInput<Public>, at?: S) => boolean
-  /** Svelte store contract: calls `listener` now, then on every change. */
+  /** Calls the listener now and on every change. After stop, delivers only the final snapshot. */
   readonly subscribe: (listener: (state: S) => void) => () => void
   /**
    * Resolves with the first state matching a tag, list of tags, or predicate. Checks `actor.get()`

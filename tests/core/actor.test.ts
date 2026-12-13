@@ -766,11 +766,11 @@ test("stopping from an output cancels delivery and rejects all waits, including 
   running.start()
   const pending = running.waitForStep(() => true)
   running.send("tick")
-  running.start().subscribe(() => events.push("subscriber"))
+  running.start().subscribe(({ n }) => events.push(`snapshot:${n}`))
   running.send("tick")
   expect(running.stopped).toBe(true)
   expect(running.can("tick")).toBe(false)
-  expect(events).toEqual(["first"])
+  expect(events).toEqual(["first", "snapshot:1"])
   expect(running.get().n).toBe(1)
   await Promise.all(
     [pending, duringAbort, running.waitForStep(() => true), running.waitFor("live")].map(
