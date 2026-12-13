@@ -1,5 +1,5 @@
-import { machine, type StepRecord } from "../../src/index.ts"
 import { replay, verify } from "../../src/verify.ts"
+import { machine, type StepRecord } from "../../src/work.ts"
 
 type Balance = { _tag: "ready"; amount: number } | { _tag: "loading" }
 type Request = { _tag: "load" } | { _tag: "debit"; amount: number }

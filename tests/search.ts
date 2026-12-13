@@ -1,4 +1,4 @@
-import { machine } from "../src/index.ts"
+import { machine } from "../src/work.ts"
 
 export type State =
   | { readonly _tag: "idle" }

@@ -1,4 +1,4 @@
-import { machine, type Emit } from "../../src/index.ts"
+import { machine, type Emit } from "../../src/work.ts"
 
 // communications/outbox.md. IDs identify local attempts, never remote delivery.
 export type Draft = {

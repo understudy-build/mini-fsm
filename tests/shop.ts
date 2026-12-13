@@ -1,7 +1,7 @@
 import { Schema } from "effect"
 import { z } from "zod"
 
-import { machine } from "../src/index.ts"
+import { machine } from "../src/work.ts"
 
 export type Cart =
   | { readonly _tag: "cart"; readonly items: number }

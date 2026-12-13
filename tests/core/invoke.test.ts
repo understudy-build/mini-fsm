@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest"
 
+import { verify } from "../../src/verify.ts"
 import {
   actor,
   IllegalTransition,
@@ -7,8 +8,7 @@ import {
   match,
   matches,
   type StepRecord,
-} from "../../src/index.ts"
-import { verify } from "../../src/verify.ts"
+} from "../../src/work.ts"
 
 afterEach(() => {
   vi.useRealTimers()

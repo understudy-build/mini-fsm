@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
 
-import { actor, machine, type Work } from "../../src/index.ts"
 import { manualClock } from "../../src/verify.ts"
+import { actor, machine, type Work } from "../../src/work.ts"
 
 type Event = { _tag: "tick" } | { _tag: "replace" } | { _tag: "add"; value: number }
 type Counter = { _tag: "count"; n: number; generation: number }

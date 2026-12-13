@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
 
-import { actor, machine, type Emit, type StepRecord } from "../../src/index.ts"
 import { replay, verify } from "../../src/verify.ts"
+import { actor, machine, type Emit, type StepRecord } from "../../src/work.ts"
 
 // original/coordination/barrier.md. First reproduce the count-based join, then
 // require one distinct page per slot. Failure still waits for the deadline.

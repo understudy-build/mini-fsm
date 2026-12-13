@@ -4,8 +4,8 @@ import { useActor, useMachine } from "../../src/adapters/react.ts"
 import { createMachine as solid } from "../../src/adapters/solid.ts"
 import { createMachine as svelte } from "../../src/adapters/svelte.ts"
 import { useMachine as vue } from "../../src/adapters/vue.ts"
-import { actor, machine, type EventOf } from "../../src/index.ts"
 import { verify } from "../../src/verify.ts"
+import { actor, machine, type EventOf } from "../../src/work.ts"
 
 type Command = { _tag: "connect" }
 type Message = { _tag: "online"; id: number }

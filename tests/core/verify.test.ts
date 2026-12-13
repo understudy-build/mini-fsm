@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
 
-import { machine } from "../../src/index.ts"
 import { replay, verify } from "../../src/verify.ts"
+import { machine } from "../../src/work.ts"
 import { searchMachine } from "../search.ts"
 
 type Job =

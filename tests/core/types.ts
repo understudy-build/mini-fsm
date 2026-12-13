@@ -15,6 +15,7 @@ import {
   createMachine as createSvelte,
 } from "../../src/adapters/svelte.ts"
 import { useActor as useVueActor, useMachine as useVue } from "../../src/adapters/vue.ts"
+import { verify, type Report, type VerifyOptions } from "../../src/verify.ts"
 import {
   actor,
   machine,
@@ -32,8 +33,7 @@ import {
   type StepRecord,
   type Tagged,
   type Variant,
-} from "../../src/index.ts"
-import { verify, type Report, type VerifyOptions } from "../../src/verify.ts"
+} from "../../src/work.ts"
 import { searchMachine, type Event, type State } from "../search.ts"
 import { cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
 

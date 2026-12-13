@@ -92,12 +92,12 @@ export type CompiledNode<S extends Tagged, E extends Tagged, O extends Tagged, R
 }
 
 export type CompiledMachine<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
-  readonly work?: (state: S, work: Work<E, R>) => void
+  readonly work: ((state: S, work: Work<E, R>) => void) | undefined
   readonly states: Readonly<Record<string, CompiledNode<S, E, O, R>>>
   readonly scopedEffects: ReadonlyArray<LooseScopedEffect<S, E, R>>
 }
 
-/** Symbol carrying compiled metadata on `Machine` instances (survives shallow `{ ...fsm }` copies). */
+/** The actor binds work through this symbol. A null value marks an event-only machine. Shallow copies retain it. */
 export const compiledSymbol: unique symbol = Symbol("mini-fsm.compiled")
 
 export const ignoredStep: Step<never> = { _tag: "ignored" }
@@ -108,11 +108,18 @@ export const keyChanged = <S>(
   next: S,
 ): boolean => Boolean(key && !Object.is(key(prev), key(next)))
 
-export const matchesResetOn = (resetOn: LooseResetOn | undefined, eventTag: string): boolean => {
+const matchesResetOn = (resetOn: LooseResetOn | undefined, eventTag: string): boolean => {
   if (resetOn === undefined) return false
   if (resetOn === "*") return true
   return typeof resetOn === "string" ? resetOn === eventTag : resetOn.includes(eventTag)
 }
+
+export type Change<S> = { prev: S; next: S; event: string }
+
+export const resets = <S>(
+  activity: { readonly resetOn?: LooseResetOn; readonly key?: (state: S) => unknown } | undefined,
+  { prev, next, event }: Change<S>,
+): boolean => matchesResetOn(activity?.resetOn, event) || keyChanged(activity?.key, prev, next)
 
 export const inFrom = (from: "*" | ReadonlyArray<string>, tag: string): boolean =>
   from === "*" || from.includes(tag)
@@ -174,3 +181,16 @@ export const resolveDeps = <R>(input: DepsInput<R> | undefined): R | undefined =
   // `MachineSpec["deps"]` excludes callable types, so a function here is always a `() => R` getter.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   typeof input === "function" ? (input as () => R)() : input
+
+export const attempt = (errors: unknown[], action: () => void): void => {
+  try {
+    action()
+  } catch (error) {
+    errors.push(error)
+  }
+}
+
+export const raise = (errors: unknown[]): void => {
+  if (errors.length === 1) throw errors[0]
+  if (errors.length) throw new AggregateError(errors, "Multiple actor callbacks failed")
+}

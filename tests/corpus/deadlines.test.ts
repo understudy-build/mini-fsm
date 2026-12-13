@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
 
-import { actor, ActorStopped, machine, type StateOf } from "../../src/index.ts"
 import { manualClock, replay, verify } from "../../src/verify.ts"
+import { actor, ActorStopped, machine, type StateOf } from "../../src/work.ts"
 
 // original/hierarchy/exam.md. Instructions overlay the section. They never own its time.
 const minute = 60_000

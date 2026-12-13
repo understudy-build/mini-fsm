@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest"
 
-import { actor, IllegalTransition, machine, type Emit } from "../../src/index.ts"
 import { verify } from "../../src/verify.ts"
+import { actor, IllegalTransition, machine, type Emit } from "../../src/work.ts"
 import { cartMachine, formatOutput, shop, type Cart } from "../shop.ts"
 
 afterEach(() => {

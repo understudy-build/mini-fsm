@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
 
-import { actor, ActorStopped, machine } from "../../src/index.ts"
 import { manualClock } from "../../src/verify.ts"
+import { actor, ActorStopped, machine } from "../../src/work.ts"
 
 const fail = (where: string) => {
   throw new Error(where)

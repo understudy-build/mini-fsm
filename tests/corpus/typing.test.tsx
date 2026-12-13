@@ -4,8 +4,8 @@ import { StrictMode } from "react"
 import { afterEach, expect, test } from "vitest"
 
 import { useMachine } from "../../src/adapters/react.ts"
-import { actor, machine, type DepsOf } from "../../src/index.ts"
 import { manualClock } from "../../src/verify.ts"
+import { actor, machine, type DepsOf } from "../../src/work.ts"
 
 afterEach(cleanup)
 

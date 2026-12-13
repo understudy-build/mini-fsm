@@ -8,6 +8,7 @@ Use `manualClock` and `replay` from `/verify` to reproduce schedules and compare
 
 Breaking changes
 
+- Import `machine` from `@understudy-build/mini-fsm/work` for `invoke`, `effect`, `after`, `detached` or keyed `work`. The default import path keeps the event-driven core under 3 kB gzipped. Both paths export the same `actor`.
 - `transition()` narrows the possible results of known handlers. Remove impossible branches.
 - `actor.stop()` is terminal. A later subscription receives the final snapshot once. Unsubscribe to pause or create a fresh actor to restart. Pending and future `waitFor()` and `waitForStep()` calls reject with `ActorStopped`.
 - Replace invoke-level `abortOnUnsubscribe: false` with state-level `detached: true`. All work in a detached state survives unmount, including chains of detached states.

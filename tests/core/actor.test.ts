@@ -7,7 +7,7 @@ import {
   machine,
   type OutputMeta,
   type StepRecord,
-} from "../../src/index.ts"
+} from "../../src/work.ts"
 import { searchMachine, type Event, type State } from "../search.ts"
 import { fakeFetch } from "../utils.ts"
 

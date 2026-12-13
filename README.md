@@ -7,7 +7,9 @@
   mini-fsm
 </h1>
 
-mini-fsm runs finite state machines in TypeScript. Each state has a `_tag` and its own data. For example, `{ _tag: "paying", invoice: "inv-42" }` tells you which invoice is in progress. A **machine** describes how each event changes state and which outputs it produces. An **actor** is a running instance that holds the current state and manages requests, timers and subscriptions. The core has zero runtime dependencies.
+mini-fsm runs finite state machines in TypeScript. Each state has a `_tag` and its own data. A **machine** describes how events change state and which outputs they produce. An **actor** holds the current state and delivers those outputs.
+
+The core is **2.8 kB gzipped** with no runtime dependencies. Use [`/work`](#timed-notices) when the machine also owns timers, requests or subscriptions.
 
 [Payment](#payment) · [Parallel work](#parallel-work) · [Frameworks](#frameworks) · [Persistence](#persisting-state-persist) · [Verification](#verifying-verify) · [Corpus replays](docs/corpus.md) · [Upgrading](#upgrading-from-09)
 
@@ -16,6 +18,39 @@ mini-fsm runs finite state machines in TypeScript. Each state has a `_tag` and i
 ```sh
 pnpm add @understudy-build/mini-fsm
 ```
+
+A reader can open a notice and then dismiss it. The machine lists the events each state accepts. The actor starts in `hidden` and processes events immediately.
+
+```ts
+import { actor, machine } from "@understudy-build/mini-fsm"
+
+const notice = machine<{
+  state: { _tag: "hidden" } | { _tag: "visible"; message: string }
+  event: { _tag: "show"; message: string } | { _tag: "dismiss" }
+}>()({
+  initial: "hidden",
+  states: {
+    hidden: {
+      to: "visible",
+      on: { show: (_, { message }) => ({ _tag: "visible", message }) },
+    },
+    visible: { to: "hidden", on: { dismiss: "hidden" } },
+  },
+})
+
+const banner = actor(notice)
+banner.send({ _tag: "show", message: "Saved" })
+console.log(banner.get()) // { _tag: "visible", message: "Saved" }
+banner.send("dismiss")
+console.log(banner.get()) // { _tag: "hidden" }
+banner.stop()
+```
+
+The core includes guards, shared handlers, outputs, subscriptions, state waits and storage slots. Use the same [framework adapters](#frameworks) with either entry point.
+
+### Timed notices
+
+To dismiss notices automatically, import `machine` from `@understudy-build/mini-fsm/work`. It adds `invoke`, `effect`, `after`, `detached` and keyed `work`. It also exports the same `actor` as the core, so you can keep both imports together.
 
 Each notice gets five seconds on screen. Showing B two seconds after A leaves A’s deadline unchanged.
 
@@ -30,8 +65,8 @@ Time   Event        Visible   Deadlines
 At two seconds, `work` lists both timers. The actor recognizes A by its **key**, the notice’s `id`, and keeps its original deadline. Only B gets a new timer. Use `manualClock` to run the whole example without waiting seven seconds.
 
 ```ts
-import { actor, machine } from "@understudy-build/mini-fsm"
 import { manualClock } from "@understudy-build/mini-fsm/verify"
+import { actor, machine } from "@understudy-build/mini-fsm/work"
 
 const notices = machine<{
   state: { _tag: "open"; ids: readonly string[] }
@@ -82,7 +117,7 @@ Omit `clock` for real time. Here `start()` keeps the actor running until `stop()
 The payment machine shares cancellation across two states. Each request owns its success and failure handlers. A redirect is a one-shot output.
 
 ```ts
-import { actor, machine, matches, type OutputHandler } from "@understudy-build/mini-fsm"
+import { actor, machine, matches, type OutputHandler } from "@understudy-build/mini-fsm/work"
 
 type Payment =
   | { readonly _tag: "idle" }
@@ -637,6 +672,13 @@ If a timer fails to start during activation, the actor rolls back that activatio
 
 ## Upgrading from 0.9
 
+If a machine uses `invoke`, `after`, `effect`, `work` or `detached`, change its import. Event-only machines can keep the original import. The core rejects work declarations when you define a machine, including in JavaScript.
+
+```diff
+-import { actor, machine } from "@understudy-build/mini-fsm"
++import { actor, machine } from "@understudy-build/mini-fsm/work"
+```
+
 | In 0.9                                             | Now                                                                                                                        |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | Return the current state object to refuse an event | Return `undefined`. Returning the current object accepts the event.                                                        |
@@ -659,6 +701,7 @@ Use one [storage slot](#upgrading-snapshots) per writer and handle `Incompatible
 | API                                                                | Contract                                                                                                                                             |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `machine<{ state, event, internal?, output?, deps? }>()(def)`      | `{ initial, graph, transition, can, done, fail, after, alarms, effect }`                                                                             |
+| `/work` `machine`                                                  | Adds `invoke`, `after`, `effect`, `detached` and keyed `work` to the definition.                                                                     |
 | `work(state, { run, task, after })`                                | Declare the current set of [keyed subscriptions, requests and timers](#parallel-work).                                                               |
 | `machine.alarms(state)`                                            | Collect keyed timers without starting them or reading the clock.                                                                                     |
 | `actor(machine, options?)`                                         | `{ initial, stopped, start(), get(), send(event), can(event, at?), subscribe(listener), waitFor(matcher, opts?), waitForStep(pred, opts?), stop() }` |
@@ -683,7 +726,14 @@ Use one [storage slot](#upgrading-snapshots) per writer and handle `Incompatible
 | `/solid` `createMachine` / `createActor`                           | `{ state: Accessor, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                                  |
 | `/svelte` `createMachine` / `createActor`                          | `{ state, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                                            |
 
-With Rolldown minification, the core is about 11.7 kB (4.8 kB gzipped). Persistence and verification are optional imports. The package has no runtime dependencies.
+## Bundle size
+
+| Entry point                                       | Minified | Gzipped |
+| ------------------------------------------------- | -------: | ------: |
+| `@understudy-build/mini-fsm`                      |  6,074 B | 2,788 B |
+| `@understudy-build/mini-fsm/work` (includes core) | 12,213 B | 5,108 B |
+
+Run `pnpm build && pnpm size` to reproduce these totals. [The size check](scripts/size.mjs) bundles every export of each entry with Rolldown, including shared chunks, then applies Node’s default gzip compression. `pnpm check` fails if the core reaches 3,000 gzipped bytes. Persistence, verification and framework adapters are separate imports.
 
 ## Licence
 
