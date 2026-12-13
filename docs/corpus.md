@@ -8,7 +8,7 @@ The [dispatch examples](../tests/corpus/dispatch.test.ts) use the core. Machines
 
 A dashboard shows games A and B. Remove B, put it back, then deliver an old score for B. Looking up B in the current state finds the right game and the wrong stream.
 
-A hand-written registry can handle all three scoreboard schedules. Give each stream a fresh entry, check that the entry is still current before accepting a score, remove it before calling close, and dispose late handles. Both that implementation and the [dashboard machine](../tests/corpus/ownership.test.ts) kept A live, stopped both B streams and ignored the obsolete score in the comparison. With keyed work, this is all the subscription management the caller writes.
+A hand-written registry can handle all three scoreboard schedules. Give each stream a fresh entry, check that the entry is still current before accepting a score, remove it before calling close, and dispose late handles. Both that implementation and the [dashboard machine](../tests/corpus/ownership.test.ts) kept A live, stopped both B streams and ignored the obsolete score in the comparison. With `import * as f from "@understudy-build/mini-fsm"`, the machine owns the subscriptions through one `f.work` declaration.
 
 ```ts
 use: f.work(({ boards }, { run }) => {
@@ -18,7 +18,7 @@ use: f.work(({ boards }, { run }) => {
 })
 ```
 
-The actor compares the complete set on each active commit. That costs a pass over the declared jobs. A hand-written registry can process a single incremental update more cheaply if the source already delivers exact additions and removals. For one state-bound request, use `invoke` to avoid declaring the reply events.
+The actor compares the complete set on each active commit. That costs a pass over the declared jobs. A hand-written registry can process a single incremental update more cheaply if the source already delivers exact additions and removals. For one state-bound request, use `f.invoke` to avoid declaring the reply events.
 
 Keys identify attempts. Use a game ID for a stream that survives score changes. Use a revision for a particular export or autosave. For an exclusive device that must finish closing before the next open, wait in a releasing state. Cancellation only revokes the right to publish to this actor. A remote write may have committed.
 

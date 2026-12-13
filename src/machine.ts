@@ -77,7 +77,7 @@ export const runCollected = <S extends Tagged, O extends Tagged>(
 /**
  * Curried with named type arguments so `state`, `event`, optional `output`, and optional `deps`
  * are explicit while the `graph`, scoped `on` lists, and `invoke` result types are inferred:
- * `machine<{ state: S; event: E; output?: O; deps?: R }>()({ ... })`.
+ * `f.machine<{ state: S; event: E; output?: O; deps?: R }>()({ ... })`.
  */
 type Builder<Spec extends MachineSpec> = <
   const H,

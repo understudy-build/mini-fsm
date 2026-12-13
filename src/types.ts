@@ -28,7 +28,7 @@ type DepsObject = object & {
   readonly bind?: never
 }
 
-/** Named type parameters for `machine<Spec>()`: `state` and `event` are required. */
+/** Named type parameters for `f.machine<Spec>()`: `state` and `event` are required. */
 export type MachineSpec = {
   readonly state: Tagged
   readonly event: Tagged
@@ -116,7 +116,7 @@ export type ToInput<S extends Tagged, K extends S["_tag"]> =
   | Exclude<S["_tag"], K>
   | ReadonlyArray<Exclude<S["_tag"], K>>
 
-/** Per-state raw `to` map inferred by `machine()`. States that omit `to` default to `unknown` (final). */
+/** Per-state raw `to` map inferred by `f.machine()`. States that omit `to` default to `unknown` (final). */
 export type GraphInput<S extends Tagged> = {
   readonly [K in S["_tag"]]: unknown
 }

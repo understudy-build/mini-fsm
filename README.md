@@ -76,11 +76,11 @@ Time   Event        Visible   Deadlines
 7 s    B expires    None      None
 ```
 
-At two seconds, `work` lists both timers. The actor recognizes A by its **key**, the notice’s `id`, and keeps its original deadline. Only B gets a new timer. Use `manualClock` to run the whole example without waiting seven seconds.
+At two seconds, the `f.work` callback lists both timers. The actor recognizes A by its **key**, the notice’s `id`, and keeps its original deadline. Only B gets a new timer. Use `checks.manualClock()` to run the whole example without waiting seven seconds.
 
 ```ts
 import * as f from "@understudy-build/mini-fsm"
-import { manualClock } from "@understudy-build/mini-fsm/verify"
+import * as checks from "@understudy-build/mini-fsm/verify"
 
 const notices = f.machine<{
   state: { _tag: "open"; ids: readonly string[] }
@@ -102,7 +102,7 @@ const notices = f.machine<{
   }),
 })
 
-const clock = manualClock()
+const clock = checks.manualClock()
 const feed = f.actor(notices, { clock }).start()
 feed.send({ _tag: "show", id: "A" })
 clock.advance(2_000)
@@ -118,7 +118,7 @@ Omit `clock` for real time. Here `start()` keeps the actor running until `stop()
 
 ### Which kind of work fits?
 
-Choose the owner of the work. Put `use` on a state for work that ends on exit. Put it on the machine for work that spans states. Import each helper from `@understudy-build/mini-fsm`.
+Choose the owner of the work. Put `use` on a state for work that ends on exit. Put it on the machine for work that spans states. The state and machine helpers come from `import * as f from "@understudy-build/mini-fsm"`.
 
 | What needs to run?                                  | Declaration                                    | Example                                                                               |
 | --------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------- |
@@ -259,9 +259,9 @@ const invoice: string = step.state.invoice // step._tag is "entered"
 
 Each state's `to` lists the other states it may move to: a single tag (`to: "paying"`), a list (`to: ["idle", "confirming"]`), or omitted (`paid: {}`, equivalent to `to: []`) for a final state. Same-tag updates are always allowed.
 
-Return `undefined` to refuse a transition in `on`, a shared handler, `after.to`, `invoke.done` or `invoke.fail`. Returning the current state accepts the event. The step is `stayed` unless a resource restarts. A bare `return` works in a guard. For a handler that always refuses, write `return undefined` so TypeScript 5.9 infers the expected return type.
+Return `undefined` to refuse a transition in `on`, a shared handler, the `to` callback of `f.after`, or the `done` or `fail` callback of `f.invoke`. Returning the current state accepts the event. The step is `stayed` unless a resource restarts. A bare `return` works in a guard. For a handler that always refuses, write `return undefined` so TypeScript 5.9 infers the expected return type.
 
-Use top-level `on` to share one handler across a subset of states without duplicating it or reaching for `Variant` casts:
+Use top-level `on` to share a handler across states. TypeScript narrows the state to the tags in `from`.
 
 ```ts
 on: {
@@ -281,8 +281,8 @@ A state's own `on` overrides a scoped handler for the same event. `handle` recei
 
 Variants with no required fields beyond `_tag` (including optional-only payloads) accept bare tag strings everywhere:
 
-- Events: `send("cancel")`, `can("retry")`, `transition(state, "cancel")`, `effect.catch: () => "fail"`
-- States: `initial: "idle"`, `actor(m, { initial: "idle" })`, static targets (`cancel: "idle"`, `to: "idle"`, `done: "saved"`, `fail: "idle"`), and handler returns (`() => "idle"`)
+- Events: `send("cancel")`, `can("retry")`, `transition(state, "cancel")`, `catch: () => "fail"` in `f.effect`
+- States: `initial: "idle"`, `f.actor(m, { initial: "idle" })`, static targets (`cancel: "idle"`, `to: "idle"`, `done: "saved"`, `fail: "idle"`), and handler returns (`() => "idle"`)
 - Outputs: `emit("saved")`
 
 Variants with required fields always require an explicit object (`{ _tag, ... }`).
@@ -291,18 +291,18 @@ Compile-time checks fail the build when:
 
 - `states` misses a tag from `state` or adds an unknown one
 - `to` names an unknown tag or the state itself
-- a state handler, `invoke.done`/`fail`, or `after.to` returns or targets a tag outside `to`
+- an event handler, `f.invoke` or `f.after` changes the tag to one missing from `to`
 - a scoped `on` handler targets a tag forbidden by any state in `from`, or a top-level `f.effects` entry names an unknown state tag
 - `on` or `resetOn` names an unknown event
-- per-state `invoke` is combined with per-state `effect`, or `invoke.run` does not return a `Promise`
+- a state combines `f.invoke` with `f.effect`, or the request’s `run` does not return a `Promise`
 - `machine.done(state, result)` passes a wrong result type for a narrowed invoking state
-- `actor` or an adapter omits `deps` or `onOutput` when declared, or misses a key in an `onOutput` map
+- `f.actor` or an adapter omits `deps` or `onOutput` when declared, or misses a key in an `onOutput` map
 
-`machine` checks `initial`, `to` and `from` at construction. Each explicit `resetOn` event must have a handler in that state. An undeclared destination at runtime throws `IllegalTransition` with `from`, `to` and `trigger`.
+`f.machine` checks `initial`, `to` and `from` at construction. Each explicit `resetOn` event must have a handler in that state. An undeclared destination at runtime throws `f.IllegalTransition` with `from`, `to` and `trigger`.
 
 ### Pure steps and `can`
 
-`machine.transition(state, event)`, `machine.done(state, result)`, `machine.fail(state, error)`, and `machine.after(state)` are pure and return a `Step`:
+`machine.transition(state, event)`, `machine.done(state, result)`, `machine.fail(state, error)`, and `machine.after(state)` are pure and return a result of type `f.Step`.
 
 | Step                                  | Meaning                                                           |
 | ------------------------------------- | ----------------------------------------------------------------- |
@@ -313,11 +313,13 @@ Compile-time checks fail the build when:
 
 `can(state, event)` is `true` for `stayed` and `entered`, and `false` for `ignored` and `refused`. It discards outputs, so UI controls can derive `disabled` directly from machine rules.
 
-Use `matches(state, ...tags)` as a narrowing type guard and `match(state, handlers)` for exhaustive branching returning the union of all arm results:
+Use `f.matches(state, ...tags)` to narrow a state. `f.match` checks that every tag has a handler and returns the union of their results.
 
 ```tsx
-match(payment, {
-  idle: () => <button onClick={() => send({ _tag: "pay", invoice })}>Pay</button>,
+import * as f from "@understudy-build/mini-fsm"
+
+f.match(payment.get(), {
+  idle: () => <button onClick={() => payment.send({ _tag: "pay", invoice })}>Pay</button>,
   paying: ({ invoice }) => <Spinner label={`Paying ${invoice}`} />,
   confirming: () => <Spinner label="Confirming" />,
   redirecting: () => <p>Redirecting...</p>,
@@ -366,15 +368,15 @@ Keep time values within the safe numeric range for milliseconds. Keep `work` syn
 
 Removal aborts the signal and calls cleanup, including cleanups that arrive after cancellation. The actor starts replacements without waiting for asynchronous cleanup. Model an explicit releasing state for exclusive resources. The actor runs every cleanup even if one throws. Synchronous cleanup errors reach the caller. Rejected cleanup promises and unexpected background failures go to `onError`.
 
-Declare worker messages such as `expire` and `settle` under `internal` in `machine<{ state, event, internal, output?, deps? }>()`. Public and internal event tags must be disjoint. Use `event: never` for a fully autonomous worker. Actor and adapter `send` and `can` only accept public events. Pure transitions, work, logs and verification see both unions. `EventOf<typeof running>` exposes public events. `EventOf<typeof machineDefinition>` includes internal events too. This is a TypeScript boundary. Decode wire input before dispatch.
+Declare worker messages such as `expire` and `settle` under `internal` in `f.machine<{ state, event, internal, output?, deps? }>()`. Public and internal event tags must be disjoint. Use `event: never` for a fully autonomous worker. Actor and adapter `send` and `can` only accept public events. Pure transitions, work, logs and verification see both unions. `f.EventOf<typeof running>` exposes public events. `f.EventOf<typeof machineDefinition>` includes internal events too. This is a TypeScript boundary. Decode wire input before dispatch.
 
 ## State activities and outputs
 
-For a single request tied to one state, `invoke` usually needs fewer types than `task` because its outcomes go straight to handlers. State activities can coexist with keyed work.
+For a single request tied to one state, `f.invoke` usually needs fewer types than `task` because its outcomes go straight to handlers. State activities can coexist with keyed work.
 
 - `f.invoke({ run, done, fail })` runs one request. Supply `run(state, { deps?, signal })`, `done` and `fail`. A successful or failed settlement uses the latest state. Returning the same tag starts another request. Returning `undefined` refuses the step.
 - `f.after(ms, to)` schedules a transition. Use `f.after({ ms, to, resetOn, key })` to control restarts. A delay can depend on the snapshot. `undefined` or `Infinity` disables the timer. A negative or invalid delay throws `RangeError`. The clock splits long delays into chunks.
-- `f.effect` starts a stream or observer. Supply a function `(state, { deps?, send, signal }) => void | Promise<void>` or `{ start, catch?, key?, resetOn? }`. A state can declare at most one of `effect` and `invoke`. A machine-level `use: f.effects({ [name]: { from, start, catch?, key? } })` can span states. It stays active within `from` until its key changes.
+- `f.effect` starts a stream or observer. Supply a function `(state, { deps?, send, signal }) => void | Promise<void>` or `{ start, catch?, key?, resetOn? }`. A state can declare at most one of `f.effect` and `f.invoke`. A machine-level `use: f.effects({ [name]: { from, start, catch?, key? } })` can span states. It stays active within `from` until its key changes.
 - Each state timer, effect or invoke can set its own `key` or `resetOn`. A changed key (compared with `Object.is`) or an accepted same-tag event matching `resetOn` restarts just that resource. Use one tag, a tag array, or `"*"` for all events.
 - `emit` queues one-shot outputs. The actor dispatches them through `onOutput` in order. Check `meta.subscribed` to suppress UI notifications after unmount. Outputs never replay on restore, subscribe, `can`, or `verify`.
 - `detached: true` belongs on the state. Once active, the actor keeps its timers, invokes, effects and keyed work alive after the last unsubscribe. It can start more work in that state and continue through other detached states. Entering an ordinary state with no subscribers or pin tears down the effects. Sending an event to an idle actor changes state without activating work. A later subscription or `start()` activates it again.
@@ -389,9 +391,9 @@ running.send("save")
 const result = await settled
 ```
 
-For lower-level step inspection (including `ignored`, `refused`, `trigger`, and `outputs`), use `actor.waitForStep(predicate, { signal? })`, which resolves with the first subsequent `StepRecord` (`{ prev, trigger, step }`). Register `waitForStep` **before** calling `send` so follow-up steps produced inside the same synchronous drain are not missed.
+For lower-level step inspection (including `ignored`, `refused`, `trigger`, and `outputs`), use `actor.waitForStep(predicate, { signal? })`, which resolves with the first subsequent `f.StepRecord` (`{ prev, trigger, step }`). Register `waitForStep` **before** calling `send` so follow-up steps produced inside the same synchronous drain are not missed.
 
-Neither method subscribes or starts work. `waitFor` restores a deferred slot before checking the state. Pass an `AbortSignal` to cancel a wait. Stopping an actor rejects pending and future waits with `ActorStopped`, even when the current snapshot matches.
+Neither method subscribes or starts work. `waitFor` restores a deferred slot before checking the state. Pass an `AbortSignal` to cancel a wait. Stopping an actor rejects pending and future waits with `f.ActorStopped`, even when the current snapshot matches.
 
 ### Debounced auto-save queue
 
@@ -450,19 +452,21 @@ export const autoSaveMachine = f.machine<{
 
 ## Frameworks
 
-Every adapter exports a local binding (`useMachine` / `createMachine`, returning `{ state, send, can, actor }`) and a shared actor binding (`useActor` / `createActor`, returning `{ state, send, can }` or `{ state, send }` when given a `select` function to subscribe only to a derived slice compared with `Object.is`). `deps` accepts either an object or a `() => deps` getter (useful in setup-once frameworks when dependencies come from reactive props).
+Each example imports its framework adapter as `f` in a separate module. For a local actor, `f.useMachine` or `f.createMachine` returns `{ state, send, can, actor }`. For a shared actor, `f.useActor` or `f.createActor` returns `{ state, send, can }`. Pass a selector to get `{ state, send }` and subscribe only to changes in the selected value, compared with `Object.is`.
+
+`deps` accepts an object or a getter. A getter lets frameworks that run setup once read the latest props.
 
 ### React
 
 ```tsx
-import { useActor, useMachine } from "@understudy-build/mini-fsm/react"
+import * as f from "@understudy-build/mini-fsm/react"
 
 const PaymentView = () => {
   const {
     state: payment,
     send,
     can,
-  } = useMachine(paymentMachine, {
+  } = f.useMachine(paymentMachine, {
     deps: { pay, confirm },
     onOutput: {
       redirect: ({ url }) => window.location.assign(url),
@@ -481,54 +485,54 @@ const PaymentView = () => {
 }
 ```
 
-React captures `fsm`, `initial`, `slot`, `clock` and `maxSteps` on mount. It reads `onError`, `deps`, `onOutput` and `onStep` from the latest committed render. `send` stays stable and `can` is memoized per rendered snapshot. Share an actor with `useActor(shared)` or narrow updates with `useActor(shared, (s) => s._tag)`.
+React captures `fsm`, `initial`, `slot`, `clock` and `maxSteps` on mount. It reads `onError`, `deps`, `onOutput` and `onStep` from the latest committed render. `send` stays stable and `can` is memoized per rendered snapshot. Share an actor with `f.useActor(shared)` or narrow updates with `f.useActor(shared, (s) => s._tag)`.
 
 ### Vue
 
 ```vue
 <script setup lang="ts">
-import { useActor, useMachine } from "@understudy-build/mini-fsm/vue"
+import * as f from "@understudy-build/mini-fsm/vue"
 
-const { state, send, can } = useMachine(paymentMachine, {
+const { state, send, can } = f.useMachine(paymentMachine, {
   deps: () => ({ pay: props.pay, confirm: props.confirm }),
   onOutput: { redirect, payFailed },
 })
 </script>
 ```
 
-`state` is a `Readonly<ShallowRef<State>>` and `can` tracks `state.value`. Inside a component, activities start on mount; inside an `effectScope` outside a component (such as a Pinia store), subscription starts immediately and cleans up on `onScopeDispose`. Use `useActor(shared)` or `useActor(shared, (s) => s._tag)` for shared actors.
+`state` is a `Readonly<ShallowRef<State>>` and `can` tracks `state.value`. Inside a component, activities start on mount; inside an `effectScope` outside a component (such as a Pinia store), subscription starts immediately and cleans up on `onScopeDispose`. Use `f.useActor(shared)` or `f.useActor(shared, (s) => s._tag)` for shared actors.
 
 ### Solid
 
 ```tsx
-import { createActor, createMachine } from "@understudy-build/mini-fsm/solid"
+import * as f from "@understudy-build/mini-fsm/solid"
 
-const { state, send, can } = createMachine(paymentMachine, { deps, onOutput })
+const { state, send, can } = f.createMachine(paymentMachine, { deps, onOutput })
 ```
 
-Requires Solid 2 and `@solidjs/web`. `state()` is an accessor, `can(event)` tracks it, and activities start on `onSettled`. Use `createActor(shared)` or `createActor(shared, (s) => s._tag)` for shared actors.
+Requires Solid 2 and `@solidjs/web`. `state()` is an accessor, `can(event)` tracks it, and activities start on `onSettled`. Use `f.createActor(shared)` or `f.createActor(shared, (s) => s._tag)` for shared actors.
 
 ### Svelte
 
 ```svelte
 <script lang="ts">
-  import { createMachine } from "@understudy-build/mini-fsm/svelte"
+  import * as f from "@understudy-build/mini-fsm/svelte"
 
-  const payment = createMachine(paymentMachine, { deps, onOutput })
+  const payment = f.createMachine(paymentMachine, { deps, onOutput })
 </script>
 
 <button onclick={() => payment.send({ _tag: "pay", invoice: "inv-42" })}>Pay</button>
 ```
 
-Requires Svelte 5.7. Read `payment.state` on the object (destructuring breaks reactivity). Activities stay active while a template or `$effect` reads `state` or calls `can`. Use `createActor(shared)` or `createActor(shared, (s) => s._tag)` with runes, or `actor(paymentMachine, ...)` and `$payment` with Svelte stores.
+Requires Svelte 5.7. Read `payment.state` on the object (destructuring breaks reactivity). Activities stay active while a template or `$effect` reads `state` or calls `can`. Use `f.createActor(shared)` or `f.createActor(shared, (s) => s._tag)` with runes, or read a shared actor as `$payment` with Svelte stores.
 
 ## Persisting state (`/persist`)
 
-`actor(machine, { initial?, slot?, ... })` and all adapters take a `Slot` (`{ load, save, clear? }`). `/persist` creates slots over Web Storage validated with any synchronous [Standard Schema](https://standardschema.dev) (Zod, Valibot, ArkType, or Effect Schema via `Schema.toStandardSchemaV1`):
+`f.actor(machine, { initial?, slot?, ... })` and all adapters accept a storage slot of type `f.Slot` (`{ load, save, clear? }`). `/persist` creates slots over Web Storage validated with any synchronous [Standard Schema](https://standardschema.dev) (Zod, Valibot, ArkType, or Effect Schema via `Schema.toStandardSchemaV1`):
 
 ```ts
-import { actor } from "@understudy-build/mini-fsm"
-import { clear, createPersister, skip } from "@understudy-build/mini-fsm/persist"
+import * as f from "@understudy-build/mini-fsm"
+import * as storage from "@understudy-build/mini-fsm/persist"
 import { z } from "zod"
 
 const CartSchema = z.discriminatedUnion("_tag", [
@@ -536,7 +540,7 @@ const CartSchema = z.discriminatedUnion("_tag", [
   z.object({ _tag: z.literal("paying"), items: z.array(z.string()), attempt: z.string() }),
 ])
 
-const persist = createPersister("local", {
+const persist = storage.createPersister("local", {
   onDiscard: (key, reason) => console.warn(`Dropped ${key}: ${reason._tag}`),
 })
 
@@ -545,18 +549,18 @@ const cartSlot = persist("cart", {
   schema: CartSchema,
   version: 1,
   encode: (state: Checkout) => {
-    if (state._tag === "paying") return skip
-    if (state._tag === "paid") return clear
+    if (state._tag === "paying") return storage.skip
+    if (state._tag === "paid") return storage.clear
     return state
   },
 })
-export const cart = actor(cartMachine, { slot: cartSlot, onOutput })
+export const cart = f.actor(cartMachine, { slot: cartSlot, onOutput })
 ```
 
 Key rules:
 
 - `"local"` and `"session"` return `undefined` during server rendering and catch `SecurityError` in restricted iframes. You can also pass any `{ getItem, setItem, removeItem }` storage or `undefined`.
-- `encode` chooses what to save. Here `skip` keeps the last cart while payment is in flight. `clear` removes it after confirmation. The schema checks any projected snapshot. If it rejects the projection, the slot reports `invalid` and keeps the previous checkpoint.
+- `encode` chooses what to save. Here `storage.skip` keeps the last cart while payment is in flight. `storage.clear` removes it after confirmation. The schema checks any projected snapshot. If it rejects the projection, the slot reports `invalid` and keeps the previous checkpoint.
 - Without `encode`, each state passes directly through the schema. A state outside the schema removes the checkpoint without firing `onDiscard`.
 - If `encode` or the schema throws during a save, the slot reports `save` once and keeps the previous checkpoint. The actor keeps its new state.
 - Use a separate slot per writer. On each save or automatic removal, the slot compares the stored bytes to what it last loaded or saved. If another writer changed the key, `onDiscard` receives `{ _tag: "conflict" }` and the actor continues in memory. Web Storage cannot make the comparison and write atomic.
@@ -578,26 +582,27 @@ const position = persist("position", {
 })
 ```
 
-An unsupported version or failed migration reports `version` or `migration` and throws `IncompatibleSnapshot` from `/persist` before an actor can start from the wrong state. Inspect `error.key`, `error.version` and `error.reason`. Leave the checkpoint intact until a compatible release or an explicit reset.
+An unsupported version or failed migration reports `version` or `migration` and throws `storage.IncompatibleSnapshot` before an actor can start from the wrong state. Inspect `error.key`, `error.version` and `error.reason`. Leave the checkpoint intact until a compatible release or an explicit reset.
 
 ### Async backends
 
-`load` is synchronous. For IndexedDB or AsyncStorage, read before creating the actor and wrap a custom `Slot`:
+`load` is synchronous. For IndexedDB or AsyncStorage, read before creating the actor. This alternative uses the same `CartSchema` and `Checkout` types as the example above.
 
 ```ts
-import type { Slot } from "@understudy-build/mini-fsm"
+import * as f from "@understudy-build/mini-fsm"
 import { get, set } from "idb-keyval"
 
-const parsed = CartSchema.safeParse(await get("cart"))
-const slot: Slot<Cart> = {
+const parsed = CartSchema.safeParse(await get<unknown>("cart"))
+const slot: f.Slot<Checkout> = {
   load: () => (parsed.success ? parsed.data : undefined),
   save: (state) => void set("cart", state).catch(report),
 }
+const cart = f.actor(cartMachine, { slot, onOutput })
 ```
 
 ### Server rendering
 
-These rules apply to actors created by the adapters. A shared `actor(...)` reads its slot at creation. React and Svelte also restore before an explicit `start()`, `send()` or `waitFor()` that precedes the first subscription. A wait alone still starts no work.
+These rules apply to actors created by the adapters. A shared `f.actor(...)` reads its slot at creation. React and Svelte also restore before an explicit `start()`, `send()` or `waitFor()` that precedes the first subscription. A wait alone still starts no work.
 
 | Adapter | Server rendering and hydration                                                                        |
 | ------- | ----------------------------------------------------------------------------------------------------- |
@@ -608,7 +613,7 @@ These rules apply to actors created by the adapters. A shared `actor(...)` reads
 
 ## Server workflows
 
-For database-backed workflows, skip `actor`, call `transition`, guard writes with optimistic locking, and store `step.outputs` in an outbox table inside the same transaction:
+For database-backed workflows, skip `f.actor`, call `transition`, guard writes with optimistic locking, and store `step.outputs` in an outbox table inside the same transaction:
 
 ```ts
 const step = orderMachine.transition(row.state, event)
@@ -626,12 +631,12 @@ await db.transaction(async (tx) => {
 
 ## Verifying (`/verify`)
 
-Can the customer still leave checkout after the bank asks for confirmation? Give `verify` the events and request outcomes to try. It explores the shortest paths first, without calling the bank.
+Can the customer still leave checkout after the bank asks for confirmation? Give `f.verify` the events and request outcomes to try. It explores the shortest paths first, without calling the bank.
 
 ```ts
-import { verify } from "@understudy-build/mini-fsm/verify"
+import * as f from "@understudy-build/mini-fsm/verify"
 
-const report = verify(paymentMachine, {
+const report = f.verify(paymentMachine, {
   events: [{ _tag: "pay", invoice: "inv-1" }, "cancel"],
   eventually: {
     "can leave checkout": (s) => s._tag === "idle" || s._tag === "redirecting",
@@ -653,9 +658,9 @@ A non-final tag appears in `stuck` if any reachable snapshot with that tag has n
 
 After a complete search, the verifier follows incoming edges backwards from each goal and from tag exits. Each pass costs O(states + edges). A search cut short by either limit returns `partial` before drawing conclusions about reachability.
 
-If a handler, work projection, key or predicate throws during exploration, `verify` returns `broken` with the original `error`. The trace contains the completed steps to the failing snapshot. When an input caused the exception, `trigger` identifies that input separately so the trace still replays. Invalid search limits throw `RangeError`.
+If a handler, work projection, key or predicate throws during exploration, `f.verify` returns `broken` with the original `error`. The trace contains the completed steps to the failing snapshot. When an input caused the exception, `trigger` identifies that input separately so the trace still replays. Invalid search limits throw `RangeError`.
 
-A verified result covers the sampled model. Timers are explored as possible inputs without elapsed time or a record of previously fired keys. Use `manualClock` for actual scheduling. The default structural key ignores object key order and Set/Map insertion order. It distinguishes missing fields from `undefined`, signed zero, non-finite numbers, sparse arrays, dates, errors and byte views. Use a custom `key` for cycles, opaque values or ordering-sensitive data. A custom key groups values within a state tag. Only the first value in each group expands.
+A verified result covers the sampled model. Timers are explored as possible inputs without elapsed time or a record of previously fired keys. Use `f.manualClock()` for actual scheduling. The default structural key ignores object key order and Set/Map insertion order. It distinguishes missing fields from `undefined`, signed zero, non-finite numbers, sparse arrays, dates, errors and byte views. Use a custom `key` for cycles, opaque values or ordering-sensitive data. A custom key groups values within a state tag. Only the first value in each group expands.
 
 | Report                                                                   | Meaning                                                                                    |
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
@@ -670,30 +675,30 @@ Use `goal` to list **all** snapshots without a path to one target. The `stranded
 ### Replaying a failure
 
 ```ts
-import { replay } from "@understudy-build/mini-fsm/verify"
+import * as f from "@understudy-build/mini-fsm/verify"
 
 if (report._tag === "broken") {
-  const result = replay(paymentMachine, report)
+  const result = f.replay(paymentMachine, report)
   if (result._tag === "diverged") console.log(result.index, result.reason, result.actual)
 }
 
-const result = replay(paymentMachine, [
+const result = f.replay(paymentMachine, [
   { _tag: "pay", invoice: "inv-1" },
   { trigger: { _tag: "done", result: "challenged" } },
   "cancel",
 ])
 ```
 
-`replay` also accepts an array captured by `onStep`. A recording starts at its first `prev`. Pass `{ initial, trace }` to check a checkpoint explicitly. Replay returns `{ _tag: "replayed", state, records, outputs }` or the first disagreement as `{ _tag: "diverged", index, reason, trigger, expected, actual }`. Indices start at zero. The comparison covers the previous state, resulting state and step, including output order. Replay never dispatches outputs. Use structural data and decode external logs before replay.
+`f.replay` also accepts an array captured by `onStep`. A recording starts at its first `prev`. Pass `{ initial, trace }` to check a checkpoint explicitly. Replay returns `{ _tag: "replayed", state, records, outputs }` or the first disagreement as `{ _tag: "diverged", index, reason, trigger, expected, actual }`. Indices start at zero. The comparison covers the previous state, resulting state and step, including output order. Replay never dispatches outputs. Use structural data and decode external logs before replay.
 
-`manualClock(initialMs = 0)` provides `now()`, `advance(ms)` and `pending`. Equal deadlines run in registration order. `advance(0)` runs due callbacks. Advancing is synchronous, so await promise continuations separately. The clock rejects nested calls to `advance` and throws a `RangeError` if more than 10,000 callbacks are due at the same instant.
+`f.manualClock(initialMs = 0)` provides `now()`, `advance(ms)` and `pending`. Equal deadlines run in registration order. `advance(0)` runs due callbacks. Advancing is synchronous, so await promise continuations separately. The clock rejects nested calls to `advance` and throws a `RangeError` if more than 10,000 callbacks are due at the same instant.
 
 ## Execution order
 
 1. Compute the pure step and validate the work plan. Detach all retiring handles, abort their controllers, then run cleanups. If an abort callback stops the actor, the pending transition never commits.
 2. Commit, save, call `onStep`, notify remaining subscribers, then dispatch outputs in order. A subscriber added during notification gets one immediate snapshot. Removing a subscriber takes effect immediately.
 3. Notify waiters registered before the step, then start pending state activities, scoped effects, the state timer and keyed work. Ignored and refused steps still notify `onStep` and waiters. A refusal can emit outputs.
-4. Drain nested sends in order, including sends queued during startup. Check ownership again on dequeue. Repeated activation during startup counts toward the same budget as nested sends. A `StepLimit` error reports the state and next trigger if the chain exceeds `maxSteps` (default 10,000, configurable up to `Infinity`).
+4. Drain nested sends in order, including sends queued during startup. Check ownership again on dequeue. Repeated activation during startup counts toward the same budget as nested sends. The `f.StepLimit` error reports the state and next trigger if the chain exceeds `maxSteps` (default 10,000, configurable up to `Infinity`).
 
 A synchronous failure in a save, observer, output or cleanup leaves siblings free to finish. The caller receives the original error for a single failure or an `AggregateError` for several. Background errors go to `onError`, which defaults to throwing on a microtask.
 
@@ -703,15 +708,14 @@ If a timer fails to start during activation, the actor rolls back that activatio
 
 ## Upgrading from 0.9
 
-Keep the root import and the same `machine` and `actor` calls. Move each activity to `use`. Call `invoke` directly with the request configuration. A timer can take just a delay and a target.
+Keep the same namespace import and the same `f.machine` and `f.actor` calls. Move each activity to `use`. Pass the request configuration to `f.invoke` and the delay and target to `f.after`.
 
 ```diff
--import { actor, machine } from "@understudy-build/mini-fsm"
-+import { actor, after, invoke, machine } from "@understudy-build/mini-fsm"
+ import * as f from "@understudy-build/mini-fsm"
 
 -  invoke: (task) => task({ run, done, fail }),
 -  after: { ms: 10_000, to: "expired" },
-+  use: [invoke({ run, done, fail }), after(10_000, "expired")],
++  use: [f.invoke({ run, done, fail }), f.after(10_000, "expired")],
 ```
 
 | In 0.9                                             | Now                                                                                                                                         |
@@ -721,11 +725,11 @@ Keep the root import and the same `machine` and `actor` calls. Move each activit
 | State-level `restart`                              | Set `resetOn` on each timer, invoke or effect that should restart.                                                                          |
 | `waitFor(predicate)` inspects step records         | Use `waitForStep(predicate)` for records. `waitFor` checks the current state, then waits for a match.                                       |
 | React, Vue and Solid return tuples                 | Destructure `{ state, send, can, actor }` by name from the local machine binding.                                                           |
-| `stop()` followed by a new subscription            | Unsubscribe to pause a view. `stop()` ends the actor permanently and rejects pending and future waits with `ActorStopped`.                  |
+| `stop()` followed by a new subscription            | Unsubscribe to pause a view. `stop()` ends the actor permanently and rejects pending and future waits with `f.ActorStopped`.                |
 | `abortOnUnsubscribe: false` on an invoke           | Set `detached: true` on its state. All work in that state survives unmount, including work in subsequent detached states.                   |
 | `persist(key, schema, { version })`                | Use `persist(key, { schema, version })`. The plain `persist(key, schema)` form still works.                                                 |
 
-Keep the inferred machine type. A handler that always changes tags now yields only `entered`, so remove branches TypeScript proves unreachable. Widening to `Machine<State, AllEvents>` also loses the distinction between public and internal events.
+Keep the inferred machine type. A handler that always changes tags now yields only `entered`, so remove branches TypeScript proves unreachable. Widening to `f.Machine<State, AllEvents>` also loses the distinction between public and internal events.
 
 Check [execution order](#execution-order) if you send events during startup or from observers. Nested sends queue, sibling observers still run if one throws, and `maxSteps` limits synchronous chains.
 
@@ -733,48 +737,52 @@ Use one [storage slot](#upgrading-snapshots) per writer and handle `Incompatible
 
 ## API
 
-| API                                                                | Contract                                                                                                                                             |
-| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `machine<{ state, event, internal?, output?, deps? }>()(def)`      | `{ initial, graph, transition, can, done, fail, after, alarms, effect }`                                                                             |
-| `states[tag].use`                                                  | `after(ms, to)` or `after({ ms, to, key?, resetOn? })`, optionally paired with `invoke(config)` or `effect(startOrConfig)`. Each also works alone.   |
-| Machine-level `use`                                                | `effects({ name: { from, start, key?, catch? } })`, `work((state, { run, task, after }) => …)`, or both. See [parallel work](#parallel-work).        |
-| `machine.alarms(state)`                                            | Collect keyed timers without starting them or reading the clock.                                                                                     |
-| `actor(machine, options?)`                                         | `{ initial, stopped, start(), get(), send(event), can(event, at?), subscribe(listener), waitFor(matcher, opts?), waitForStep(pred, opts?), stop() }` |
-| `matches(state, ...tags)`                                          | narrowing type guard `state is Variant<S, K>`                                                                                                        |
-| `match(value, handlers)`                                           | exhaustive branch over any `Tagged` union, returning the union of arm results                                                                        |
-| `Slot<State, Saved = State>`                                       | `{ load() => State \| undefined, save(state: Saved), clear?() }`                                                                                     |
-| `OutputMeta`                                                       | `{ readonly subscribed: boolean }` passed as the 2nd argument to `onOutput` handlers                                                                 |
-| `IllegalTransition`                                                | `Error` with `_tag`, `name`, `from`, `to`, `trigger`                                                                                                 |
-| `ActorStopped`                                                     | Rejects pending and future `waitFor()` and `waitForStep()` calls after `stop()`.                                                                     |
-| `StepLimit`                                                        | Error with `limit`, `state` and `trigger` when a synchronous chain exceeds `maxSteps`.                                                               |
-| `states[tag].detached`                                             | Keep active work running after the last unsubscribe.                                                                                                 |
-| `Variant`, `StateOf`, `EventOf`, `OutputOf`, `DepsOf`, `InvokesOf` | Narrow a tagged union or extract state, event and output types. `DepsOf` and `InvokesOf` extract dependencies and request results from a machine.    |
-| `/persist` `createPersister(target, options?)`                     | Returns `persist(key, schema or { schema, version?, migrate?, encode? })`.                                                                           |
-| `/persist` `encode(state)`, `skip`, `clear`                        | Return a snapshot, preserve the current checkpoint, or remove it.                                                                                    |
-| `/persist` `IncompatibleSnapshot`                                  | Restore error with `key`, `version` and `reason` for an unsupported version or failed migration.                                                     |
-| `/verify` `eventually`, `stuck`                                    | Named goal predicates and the list of non-final tags with a trapped snapshot.                                                                        |
-| `/verify` `verify(machine, options)`                               | `{ _tag: "verified" \| "stranded" \| "incomplete" \| "partial" \| "broken", ... }`                                                                   |
-| `/verify` `replay(machine, source)`                                | `{ _tag: "replayed" \| "diverged", ... }`                                                                                                            |
-| `/verify` `manualClock(initialMs?)`                                | `{ now(), schedule(ms, callback), advance(ms), pending }`                                                                                            |
-| `/react` `useMachine` / `useActor`                                 | `{ state, send, can, actor }` / `{ state, send, can }` or `useActor(a, select) => { state, send }`                                                   |
-| `/vue` `useMachine` / `useActor`                                   | `{ state: Readonly<ShallowRef>, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                      |
-| `/solid` `createMachine` / `createActor`                           | `{ state: Accessor, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                                  |
-| `/svelte` `createMachine` / `createActor`                          | `{ state, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                                            |
+`f` refers to the package root unless the row names a subpath. When an example uses two entry points, `f` stays on the root and the second namespace is `checks` for `/verify` or `storage` for `/persist`.
+
+| API                                                                            | Contract                                                                                                                                                   |
+| ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `f.machine<{ state, event, internal?, output?, deps? }>()(def)`                | `{ initial, graph, transition, can, done, fail, after, alarms, effect }`                                                                                   |
+| `states[tag].use`                                                              | `f.after(ms, to)` or `f.after({ ms, to, key?, resetOn? })`, optionally paired with `f.invoke(config)` or `f.effect(startOrConfig)`. Each also works alone. |
+| Machine-level `use`                                                            | `f.effects({ name: { from, start, key?, catch? } })`, `f.work((state, { run, task, after }) => …)`, or both. See [parallel work](#parallel-work).          |
+| `machine.alarms(state)`                                                        | Collect keyed timers without starting them or reading the clock.                                                                                           |
+| `f.actor(machine, options?)`                                                   | `{ initial, stopped, start(), get(), send(event), can(event, at?), subscribe(listener), waitFor(matcher, opts?), waitForStep(pred, opts?), stop() }`       |
+| `f.matches(state, ...tags)`                                                    | narrowing type guard `state is f.Variant<S, K>`                                                                                                            |
+| `f.match(value, handlers)`                                                     | exhaustive branch over any `f.Tagged` union, returning the union of arm results                                                                            |
+| `f.Slot<State, Saved = State>`                                                 | `{ load() => State \| undefined, save(state: Saved), clear?() }`                                                                                           |
+| `f.OutputMeta`                                                                 | `{ readonly subscribed: boolean }` passed as the 2nd argument to `onOutput` handlers                                                                       |
+| `f.IllegalTransition`                                                          | `Error` with `_tag`, `name`, `from`, `to`, `trigger`                                                                                                       |
+| `f.ActorStopped`                                                               | Rejects pending and future `waitFor()` and `waitForStep()` calls after `stop()`.                                                                           |
+| `f.StepLimit`                                                                  | Error with `limit`, `state` and `trigger` when a synchronous chain exceeds `maxSteps`.                                                                     |
+| `states[tag].detached`                                                         | Keep active work running after the last unsubscribe.                                                                                                       |
+| `f.Variant`, `f.StateOf`, `f.EventOf`, `f.OutputOf`, `f.DepsOf`, `f.InvokesOf` | Narrow a tagged union or extract state, event and output types. `f.DepsOf` and `f.InvokesOf` extract dependencies and request results from a machine.      |
+| `/persist` `storage.createPersister(target, options?)`                         | Returns `persist(key, schema or { schema, version?, migrate?, encode? })`.                                                                                 |
+| `/persist` `encode(state)`, `storage.skip`, `storage.clear`                    | Return a snapshot, preserve the current checkpoint, or remove it.                                                                                          |
+| `/persist` `storage.IncompatibleSnapshot`                                      | Restore error with `key`, `version` and `reason` for an unsupported version or failed migration.                                                           |
+| `/verify` `eventually`, `stuck`                                                | Named goal predicates and the list of non-final tags with a trapped snapshot.                                                                              |
+| `/verify` `f.verify(machine, options)`                                         | `{ _tag: "verified" \| "stranded" \| "incomplete" \| "partial" \| "broken", ... }`                                                                         |
+| `/verify` `f.replay(machine, source)`                                          | `{ _tag: "replayed" \| "diverged", ... }`                                                                                                                  |
+| `/verify` `f.manualClock(initialMs?)`                                          | `{ now(), schedule(ms, callback), advance(ms), pending }`                                                                                                  |
+| `/react` `f.useMachine` / `f.useActor`                                         | `{ state, send, can, actor }` / `{ state, send, can }` or `f.useActor(a, select) => { state, send }`                                                       |
+| `/vue` `f.useMachine` / `f.useActor`                                           | `{ state: Readonly<ShallowRef>, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                            |
+| `/solid` `f.createMachine` / `f.createActor`                                   | `{ state: Accessor, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                                        |
+| `/svelte` `f.createMachine` / `f.createActor`                                  | `{ state, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                                                  |
 
 ## Bundle size
 
-The core row includes `machine`, `actor`, `match`, `matches`, `ActorStopped`, `IllegalTransition` and `StepLimit`. Each activity row includes `machine`, `actor` and the named helpers. Totals count shared code once.
+With `import * as f from "@understudy-build/mini-fsm"`, a bundler can drop unused helpers when you access exports directly, as in `f.machine` and `f.actor`. Passing the entire namespace to another function can retain more code.
 
-| Library imports                                        | Minified | Gzipped |
-| ------------------------------------------------------ | -------: | ------: |
-| Event-driven core                                      |  6,008 B | 2,730 B |
-| `invoke`                                               |  9,240 B | 3,972 B |
-| `after`                                                |  9,541 B | 4,146 B |
-| `effect`                                               | 10,118 B | 4,293 B |
-| `effects`                                              | 10,120 B | 4,294 B |
-| `after` and `invoke`                                   | 10,307 B | 4,401 B |
-| Keyed `work` (includes `run`, `task` and keyed timers) | 11,365 B | 4,784 B |
-| All root exports                                       | 14,067 B | 5,677 B |
+The core row includes `f.machine`, `f.actor`, `f.match`, `f.matches`, `f.ActorStopped`, `f.IllegalTransition` and `f.StepLimit`. Each activity row includes `f.machine`, `f.actor` and the named helpers. Totals count shared code once.
+
+| Library imports                                          | Minified | Gzipped |
+| -------------------------------------------------------- | -------: | ------: |
+| Event-driven core                                        |  6,008 B | 2,730 B |
+| `f.invoke`                                               |  9,240 B | 3,972 B |
+| `f.after`                                                |  9,541 B | 4,146 B |
+| `f.effect`                                               | 10,118 B | 4,293 B |
+| `f.effects`                                              | 10,120 B | 4,294 B |
+| `f.after` and `f.invoke`                                 | 10,307 B | 4,401 B |
+| Keyed `f.work` (includes `run`, `task` and keyed timers) | 11,365 B | 4,784 B |
+| All root exports                                         | 14,067 B | 5,677 B |
 
 Run `pnpm build && pnpm size` to reproduce the measurements. [The size check](scripts/size.mjs) minifies the built package with Rolldown, applies Node’s default gzip compression and checks which activity implementations remain in the source bundles. `pnpm check` fails if the core reaches 3,000 gzipped bytes. These figures exclude application code, persistence, verification and framework adapters.
 
