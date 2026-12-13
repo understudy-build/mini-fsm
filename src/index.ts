@@ -1,3 +1,4 @@
+export { after, effect, effects, invoke, work, type Activity } from "./use.ts"
 export { actor } from "./actor.ts"
 export { machine } from "./machine.ts"
 export { match, matches, type Tagged, type Variant } from "./match.ts"
@@ -28,7 +29,6 @@ export {
   type Graph,
   type GraphInput,
   type InitialInput,
-  type InvokeBuilder,
   type InvokeConfig,
   type InvokeDef,
   type InvokeScope,
@@ -53,3 +53,4 @@ export {
   type Work,
   type WorkKey,
 } from "./types.ts"
+export type { Transition } from "./inference.ts"

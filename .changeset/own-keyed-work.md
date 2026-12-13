@@ -8,7 +8,7 @@ Use `manualClock` and `replay` from `/verify` to reproduce schedules and compare
 
 Breaking changes
 
-- Keep the root import for event-driven machines. For machine-owned work, import `withWork` and the features you need from `@understudy-build/mini-fsm/work`. For example, `const machine = withWork({ after, invoke })` adds state timers and requests. Select `work` for keyed jobs and `effect` for subscriptions. The actor API is shared.
+- Import activities from the root and declare them in `use`. Replace a state's `invoke: (task) => task(config)` and `after: { ms, to }` with `use: [invoke(config), after(ms, to)]`. A single activity needs no array. Use `effect` for a state subscription and `effects` for subscriptions shared across states. Declare keyed jobs with `use: work(describe)` on the machine. Bundlers can omit unused activities.
 - `transition()` narrows the possible results of known handlers. Remove impossible branches.
 - `actor.stop()` is terminal. A later subscription receives the final snapshot once. Unsubscribe to pause or create a fresh actor to restart. Pending and future `waitFor()` and `waitForStep()` calls reject with `ActorStopped`.
 - Replace invoke-level `abortOnUnsubscribe: false` with state-level `detached: true`. All work in a detached state survives unmount, including chains of detached states.

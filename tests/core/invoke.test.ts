@@ -1,19 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest"
 
+import * as f from "../../src/index.ts"
 import { verify } from "../../src/verify.ts"
-import {
-  actor,
-  IllegalTransition,
-  withWork,
-  after,
-  effect,
-  invoke,
-  match,
-  matches,
-  type StepRecord,
-} from "../../src/work.ts"
-
-const machine = withWork({ after, effect, invoke })
 
 afterEach(() => {
   vi.useRealTimers()
@@ -47,7 +35,7 @@ type PaymentDeps = {
   ) => Promise<{ readonly _tag: "paid" } | { readonly _tag: "redirect"; readonly url: string }>
 }
 
-const paymentMachine = machine<{
+const paymentMachine = f.machine<{
   state: Payment
   event: PaymentEvent
   output: PaymentOutput
@@ -70,39 +58,34 @@ const paymentMachine = machine<{
     },
     paying: {
       to: ["idle", "confirming"],
-      invoke: (task) =>
-        task({
-          run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
-          done: ({ invoice }, result) =>
-            result === "challenged" ? { _tag: "confirming", invoice } : "idle",
-          fail: (_, error, emit) => {
-            emit({ _tag: "payFailed", error })
-            return "idle"
-          },
-        }),
+      use: f.invoke({
+        run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+        done: ({ invoice }, result) =>
+          result === "challenged" ? { _tag: "confirming", invoice } : "idle",
+        fail: (_, error, emit) => {
+          emit({ _tag: "payFailed", error })
+          return "idle"
+        },
+      }),
     },
     confirming: {
       to: ["idle", "redirecting"],
-      invoke: (task) =>
-        task({
-          run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
-          done: ({ invoice }, result, emit) => {
-            if (result._tag === "paid") return "idle"
-            emit({ _tag: "redirect", url: result.url })
-            return { _tag: "redirecting", invoice }
-          },
-          fail: (_, error, emit) => {
-            emit({ _tag: "confirmFailed", error })
-            return "idle"
-          },
-        }),
+      use: f.invoke({
+        run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
+        done: ({ invoice }, result, emit) => {
+          if (result._tag === "paid") return "idle"
+          emit({ _tag: "redirect", url: result.url })
+          return { _tag: "redirecting", invoice }
+        },
+        fail: (_, error, emit) => {
+          emit({ _tag: "confirmFailed", error })
+          return "idle"
+        },
+      }),
     },
     redirecting: {
       to: "idle",
-      after: {
-        ms: 5_000,
-        to: "idle",
-      },
+      use: f.after(5_000, "idle"),
     },
   },
 })
@@ -114,9 +97,9 @@ test("chains invokes, dispatches exhaustive `onOutput` map, and fires `after` ti
     { readonly _tag: "paid" } | { readonly _tag: "redirect"; readonly url: string }
   >()
   const log: Array<string> = []
-  const records: Array<StepRecord<Payment, PaymentEvent, PaymentOutput>> = []
+  const records: Array<f.StepRecord<Payment, PaymentEvent, PaymentOutput>> = []
 
-  const running = actor(paymentMachine, {
+  const running = f.actor(paymentMachine, {
     deps: {
       pay: () => pay.promise,
       confirm: () => confirm.promise,
@@ -132,7 +115,7 @@ test("chains invokes, dispatches exhaustive `onOutput` map, and fires `after` ti
 
   running.send({ _tag: "pay", invoice: "inv-42" })
   expect(running.get()).toEqual({ _tag: "paying", invoice: "inv-42" })
-  expect(matches(running.get(), "paying", "confirming")).toBe(true)
+  expect(f.matches(running.get(), "paying", "confirming")).toBe(true)
 
   pay.resolve("challenged")
   await Promise.resolve()
@@ -160,7 +143,7 @@ test("chains invokes, dispatches exhaustive `onOutput` map, and fires `after` ti
 test("routes invoke rejections and synchronous throws to `fail` and drops stale settlements", async () => {
   const pay = Promise.withResolvers<"paid" | "challenged">()
   const errors: Array<unknown> = []
-  const running = actor(paymentMachine, {
+  const running = f.actor(paymentMachine, {
     deps: {
       pay: () => pay.promise,
       confirm: () => {
@@ -205,7 +188,7 @@ test("debounced auto-save queue: `after.resetOn` debounces identical edits witho
   const calls: Array<{ readonly draft: string; readonly signal: AbortSignal }> = []
   const resolvers: Array<PromiseWithResolvers<void>> = []
 
-  const autoSave = machine<{
+  const autoSave = f.machine<{
     state: AutoSave
     event: AutoSaveEvent
     deps: { readonly save: (draft: string, signal: AbortSignal) => Promise<void> }
@@ -219,22 +202,21 @@ test("debounced auto-save queue: `after.resetOn` debounces identical edits witho
       editing: {
         to: "saving",
         on: { edit: (_, { draft }) => ({ _tag: "editing", draft }) },
-        after: {
+        use: f.after({
           ms: 1_500,
           resetOn: "edit",
           to: (s) => ({ _tag: "saving", current: s.draft }),
-        },
+        }),
       },
       saving: {
         to: ["idle", "failed"],
         on: { edit: (s, { draft }) => ({ ...s, queued: draft }) },
-        invoke: (task) =>
-          task({
-            run: ({ current }, { deps, signal }) => deps.save(current, signal),
-            key: (s) => s.current,
-            done: (s) => (s.queued !== undefined ? { _tag: "saving", current: s.queued } : "idle"),
-            fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
-          }),
+        use: f.invoke({
+          run: ({ current }, { deps, signal }) => deps.save(current, signal),
+          key: (s) => s.current,
+          done: (s) => (s.queued !== undefined ? { _tag: "saving", current: s.queued } : "idle"),
+          fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
+        }),
       },
       failed: {
         to: ["saving", "editing"],
@@ -246,7 +228,7 @@ test("debounced auto-save queue: `after.resetOn` debounces identical edits witho
     },
   })
 
-  const running = actor(autoSave, {
+  const running = f.actor(autoSave, {
     deps: {
       save: (draft, signal) => {
         calls.push({ draft, signal })
@@ -303,7 +285,7 @@ test("`detached: true` lets an active invoke settle and emit after unmount witho
   const outputs: Array<string> = []
   const saved: Array<Save> = []
 
-  const saveMachine = machine<{
+  const saveMachine = f.machine<{
     state: Save
     event: { readonly _tag: "save" }
     output: { readonly _tag: "saved" }
@@ -314,34 +296,32 @@ test("`detached: true` lets an active invoke settle and emit after unmount witho
       saving: {
         to: "chaining",
         detached: true,
-        invoke: (task) =>
-          task({
-            run: (_, { signal }) => {
-              signals.push(signal)
-              return first.promise
-            },
-            done: (_, __, emit) => {
-              emit("saved")
-              return "chaining"
-            },
-            fail: "chaining",
-          }),
+        use: f.invoke({
+          run: (_, { signal }) => {
+            signals.push(signal)
+            return first.promise
+          },
+          done: (_, __, emit) => {
+            emit("saved")
+            return "chaining"
+          },
+          fail: "chaining",
+        }),
       },
       chaining: {
-        invoke: (task) =>
-          task({
-            run: () => {
-              chainStarts += 1
-              return new Promise(() => {})
-            },
-            done: () => undefined,
-            fail: () => undefined,
-          }),
+        use: f.invoke({
+          run: () => {
+            chainStarts += 1
+            return new Promise(() => {})
+          },
+          done: () => undefined,
+          fail: () => undefined,
+        }),
       },
     },
   })
 
-  const running = actor(saveMachine, {
+  const running = f.actor(saveMachine, {
     slot: { load: () => undefined, save: (s) => void saved.push(s) },
     onOutput: { saved: () => outputs.push("saved") },
   })
@@ -371,7 +351,7 @@ test("`detached: true` lets an active invoke settle and emit after unmount witho
 test("`actor.stop()` aborts even `detached: true` invokes", async () => {
   const p = Promise.withResolvers<void>()
   let captured: AbortSignal | undefined
-  const m = machine<{
+  const m = f.machine<{
     state: { readonly _tag: "saving" } | { readonly _tag: "done" }
     event: { readonly _tag: "noop" }
   }>()({
@@ -380,21 +360,20 @@ test("`actor.stop()` aborts even `detached: true` invokes", async () => {
       saving: {
         to: "done",
         detached: true,
-        invoke: (task) =>
-          task({
-            run: (_, { signal }) => {
-              captured = signal
-              return p.promise
-            },
-            done: "done",
-            fail: "done",
-          }),
+        use: f.invoke({
+          run: (_, { signal }) => {
+            captured = signal
+            return p.promise
+          },
+          done: "done",
+          fail: "done",
+        }),
       },
       done: {},
     },
   })
 
-  const running = actor(m)
+  const running = f.actor(m)
   const unsub = running.subscribe(() => {})
   unsub()
   expect(captured?.aborted).toBe(false)
@@ -414,13 +393,13 @@ test("`after` coexists with `invoke` for request timeouts and supports dynamic `
     | { readonly _tag: "done" }
 
   let requestSignal: AbortSignal | undefined
-  const m = machine<{ state: Fetch; event: { readonly _tag: "retry" } }>()({
+  const m = f.machine<{ state: Fetch; event: { readonly _tag: "retry" } }>()({
     initial: { _tag: "loading", attempt: 1 },
     states: {
       loading: {
         to: ["timedOut", "done"],
-        invoke: (task) =>
-          task({
+        use: [
+          f.invoke({
             run: (_, { signal }) => {
               requestSignal = signal
               return new Promise(() => {})
@@ -428,10 +407,11 @@ test("`after` coexists with `invoke` for request timeouts and supports dynamic `
             done: "done",
             fail: (s) => ({ _tag: "timedOut", attempt: s.attempt }),
           }),
-        after: {
-          ms: (s) => s.attempt * 1_000,
-          to: (s) => ({ _tag: "timedOut", attempt: s.attempt }),
-        },
+          f.after(
+            (s) => s.attempt * 1_000,
+            (s) => ({ _tag: "timedOut", attempt: s.attempt }),
+          ),
+        ],
       },
       timedOut: {
         to: ["loading"],
@@ -441,7 +421,7 @@ test("`after` coexists with `invoke` for request timeouts and supports dynamic `
     },
   })
 
-  const running = actor(m)
+  const running = f.actor(m)
   const stop = running.subscribe(() => {})
   expect(requestSignal?.aborted).toBe(false)
 
@@ -461,30 +441,28 @@ test("`invoke.done` and `after` returning `undefined` refuse without infinite re
   vi.useFakeTimers()
   let runs = 0
   let ticks = 0
-  const m = machine<{ state: { readonly _tag: "loop" }; event: { readonly _tag: "noop" } }>()({
+  const m = f.machine<{ state: { readonly _tag: "loop" }; event: { readonly _tag: "noop" } }>()({
     initial: "loop",
     states: {
       loop: {
-        invoke: (task) =>
-          task({
+        use: [
+          f.invoke({
             run: async () => {
               runs += 1
             },
             done: () => undefined,
             fail: () => undefined,
           }),
-        after: {
-          ms: 10,
-          to: () => {
+          f.after(10, () => {
             ticks += 1
             return undefined
-          },
-        },
+          }),
+        ],
       },
     },
   })
 
-  const running = actor(m)
+  const running = f.actor(m)
   const stop = running.subscribe(() => {})
   await Promise.resolve()
   vi.advanceTimersByTime(100)
@@ -510,26 +488,26 @@ test("`verify` explores `invoke` samples and `after` timers automatically", () =
 
   // Pure `done`, `fail`, and `after` also enforce the `to` graph.
   type Bad = { readonly _tag: "a" } | { readonly _tag: "b" }
-  const bad = machine<{ state: Bad; event: { readonly _tag: "go" } }>()({
+  const bad = f.machine<{ state: Bad; event: { readonly _tag: "go" } }>()({
     initial: { _tag: "a" },
     states: {
       a: {
         to: [],
-        after: { ms: 10, to: (() => ({ _tag: "b" })) as never },
+        use: f.after(10, (() => ({ _tag: "b" })) as never),
       },
       b: { to: [] },
     },
   })
-  expect(() => bad.after({ _tag: "a" })).toThrow(IllegalTransition)
+  expect(() => bad.after({ _tag: "a" })).toThrow(f.IllegalTransition)
 })
 
 test("`match`, bare event strings, and lazy `initial` work end to end", () => {
   const pay = Promise.withResolvers<"paid" | "challenged">()
-  const records: Array<StepRecord<Payment, PaymentEvent, PaymentOutput>> = []
+  const records: Array<f.StepRecord<Payment, PaymentEvent, PaymentOutput>> = []
   const init = vi.fn<() => Payment>(() => ({ _tag: "idle" }))
 
   // When `slot.load()` hits, lazy `initial()` is not called unless `actor.initial` is read.
-  const restored = actor(paymentMachine, {
+  const restored = f.actor(paymentMachine, {
     initial: init,
     slot: { load: () => ({ _tag: "paying", invoice: "saved" }), save: () => {} },
     deps: { pay: () => pay.promise, confirm: async () => ({ _tag: "paid" }) },
@@ -542,7 +520,7 @@ test("`match`, bare event strings, and lazy `initial` work end to end", () => {
   expect(init).toHaveBeenCalledTimes(1)
 
   // Bare event string normalizes to `{ _tag: "cancel" }` in `StepRecord`.
-  const running = actor(paymentMachine, {
+  const running = f.actor(paymentMachine, {
     deps: { pay: () => pay.promise, confirm: async () => ({ _tag: "paid" }) },
     onStep: (record) => records.push(record),
     onOutput: () => {},
@@ -550,7 +528,7 @@ test("`match`, bare event strings, and lazy `initial` work end to end", () => {
   running.send({ _tag: "pay", invoice: "inv-9" })
   expect(running.can("cancel")).toBe(true)
   expect(
-    match(running.get(), {
+    f.match(running.get(), {
       idle: () => "idle",
       paying: ({ invoice }) => `paying:${invoice}`,
       confirming: ({ invoice }) => `confirming:${invoice}`,
@@ -571,7 +549,7 @@ test("conditional `after.ms` pauses when returning `undefined` and resumes when 
     | { readonly _tag: "pin" }
     | { readonly _tag: "unpin" }
 
-  const banner = machine<{ state: Banner; event: BannerEvent }>()({
+  const banner = f.machine<{ state: Banner; event: BannerEvent }>()({
     initial: { _tag: "idle" },
     states: {
       idle: { to: ["open"], on: { show: () => ({ _tag: "open", pinned: false }) } },
@@ -581,15 +559,15 @@ test("conditional `after.ms` pauses when returning `undefined` and resumes when 
           pin: () => ({ _tag: "open", pinned: true }),
           unpin: () => ({ _tag: "open", pinned: false }),
         },
-        after: {
-          ms: (s) => (s.pinned ? undefined : 1_000),
-          to: () => ({ _tag: "idle" }),
-        },
+        use: f.after(
+          (s) => (s.pinned ? undefined : 1_000),
+          () => ({ _tag: "idle" }),
+        ),
       },
     },
   })
 
-  const running = actor(banner)
+  const running = f.actor(banner)
   const stop = running.subscribe(() => {})
 
   running.send("show")
@@ -627,7 +605,7 @@ test("`invoke.key` change on a same-tag event returns `entered`, aborts in-fligh
   const calls: Array<{ readonly q: string; readonly signal: AbortSignal }> = []
   const resolvers: Array<PromiseWithResolvers<ReadonlyArray<string>>> = []
 
-  const search = machine<{
+  const search = f.machine<{
     state: Query
     event: { readonly _tag: "search"; readonly q: string }
     deps: { readonly fetch: (q: string, signal: AbortSignal) => Promise<ReadonlyArray<string>> }
@@ -637,13 +615,12 @@ test("`invoke.key` change on a same-tag event returns `entered`, aborts in-fligh
       loading: {
         to: "done",
         on: { search: (_, { q }) => ({ _tag: "loading", q }) },
-        invoke: (task) =>
-          task({
-            key: (s) => s.q,
-            run: ({ q }, { deps, signal }) => deps.fetch(q, signal),
-            done: ({ q }, items) => ({ _tag: "done", q, items }),
-            fail: ({ q }) => ({ _tag: "done", q, items: [] }),
-          }),
+        use: f.invoke({
+          key: (s) => s.q,
+          run: ({ q }, { deps, signal }) => deps.fetch(q, signal),
+          done: ({ q }, items) => ({ _tag: "done", q, items }),
+          fail: ({ q }) => ({ _tag: "done", q, items: [] }),
+        }),
       },
       done: {},
     },
@@ -656,7 +633,7 @@ test("`invoke.key` change on a same-tag event returns `entered`, aborts in-fligh
     "entered",
   )
 
-  const running = actor(search, {
+  const running = f.actor(search, {
     deps: {
       fetch: (q, signal) => {
         calls.push({ q, signal })
@@ -689,31 +666,29 @@ test("refused `done`, `fail`, and `after` stay parked across later `subscribe` a
   let runs = 0
   let ticks = 0
   type Park = { readonly _tag: "park"; readonly n: number }
-  const m = machine<{ state: Park; event: { readonly _tag: "touch" } }>()({
+  const m = f.machine<{ state: Park; event: { readonly _tag: "touch" } }>()({
     initial: { _tag: "park", n: 0 },
     states: {
       park: {
         on: { touch: (s) => ({ _tag: "park", n: s.n + 1 }) },
-        invoke: (task) =>
-          task({
+        use: [
+          f.invoke({
             run: async () => {
               runs += 1
             },
             done: () => undefined,
             fail: () => undefined,
           }),
-        after: {
-          ms: 20,
-          to: () => {
+          f.after(20, () => {
             ticks += 1
             return undefined
-          },
-        },
+          }),
+        ],
       },
     },
   })
 
-  const running = actor(m)
+  const running = f.actor(m)
   const stop1 = running.subscribe(() => {})
   await Promise.resolve()
   vi.advanceTimersByTime(20)
@@ -739,7 +714,7 @@ test("`ensureStarted` does not arm `after` timer if synchronous `run` unsubscrib
     | { readonly _tag: "a" }
     | { readonly _tag: "b" }
     | { readonly _tag: "c" }
-  const flow = machine<{
+  const flow = f.machine<{
     state: Flow
     event: { readonly _tag: "start" } | { readonly _tag: "go" }
   }>()({
@@ -749,17 +724,17 @@ test("`ensureStarted` does not arm `after` timer if synchronous `run` unsubscrib
       a: {
         to: "b",
         on: { go: "b" },
-        effect: (_, { send }) => send("go"),
+        use: f.effect((_, { send }) => send("go")),
       },
       b: {
         to: ["c"],
-        after: { ms: 50, to: () => ({ _tag: "c" }) },
+        use: f.after(50, () => ({ _tag: "c" })),
       },
       c: { to: [] },
     },
   })
 
-  const running = actor(flow)
+  const running = f.actor(flow)
   const unsub = running.subscribe((s) => {
     if (s._tag === "b") unsub()
   })
@@ -770,20 +745,22 @@ test("`ensureStarted` does not arm `after` timer if synchronous `run` unsubscrib
 
   // Also when `run` calls `actor.stop()` synchronously during `subscribe()`.
   type StopFlow = { readonly _tag: "a" } | { readonly _tag: "b" }
-  const stopFlow = machine<{ state: StopFlow; event: { readonly _tag: "noop" } }>()({
+  const stopFlow = f.machine<{ state: StopFlow; event: { readonly _tag: "noop" } }>()({
     initial: { _tag: "a" },
     states: {
       a: {
         to: "b",
-        effect: () => {
-          stoppedActor.stop()
-        },
-        after: { ms: 50, to: "b" },
+        use: [
+          f.effect(() => {
+            stoppedActor.stop()
+          }),
+          f.after(50, "b"),
+        ],
       },
       b: { to: [] },
     },
   })
-  const stoppedActor = actor(stopFlow)
+  const stoppedActor = f.actor(stopFlow)
   stoppedActor.subscribe(() => {})
   vi.advanceTimersByTime(200)
   expect(stoppedActor.get()).toEqual({ _tag: "a" })
@@ -793,7 +770,7 @@ test("unified re-entry: `after.resetOn` resets `after`, `after` same-tag restart
   vi.useFakeTimers()
   // 1. `after.resetOn` on a state with `after` resets the timer (even when handler returns `s` unchanged).
   type Poke = { readonly _tag: "wait"; readonly count: number } | { readonly _tag: "done" }
-  const pokeMachine = machine<{
+  const pokeMachine = f.machine<{
     state: Poke
     event: { readonly _tag: "poke" } | { readonly _tag: "refuse" }
   }>()({
@@ -805,12 +782,12 @@ test("unified re-entry: `after.resetOn` resets `after`, `after` same-tag restart
           poke: (s) => ({ _tag: "wait", count: s.count + 1 }),
           refuse: () => undefined,
         },
-        after: { ms: 50, resetOn: "*", to: "done" },
+        use: f.after({ ms: 50, resetOn: "*", to: "done" }),
       },
       done: {},
     },
   })
-  const p = actor(pokeMachine)
+  const p = f.actor(pokeMachine)
   const stopP = p.subscribe(() => {})
   vi.advanceTimersByTime(40)
   // Refused event does NOT reset the timer.
@@ -828,13 +805,13 @@ test("unified re-entry: `after.resetOn` resets `after`, `after` same-tag restart
     | { readonly _tag: "done" }
   const signals: Array<AbortSignal> = []
   const resolvers: Array<PromiseWithResolvers<void>> = []
-  const retryMachine = machine<{ state: Retry; event: { readonly _tag: "noop" } }>()({
+  const retryMachine = f.machine<{ state: Retry; event: { readonly _tag: "noop" } }>()({
     initial: { _tag: "trying", attempt: 1, more: true },
     states: {
       trying: {
         to: "done",
-        invoke: (task) =>
-          task({
+        use: [
+          f.invoke({
             run: (_, { signal }) => {
               signals.push(signal)
               const r = Promise.withResolvers<void>()
@@ -845,16 +822,14 @@ test("unified re-entry: `after.resetOn` resets `after`, `after` same-tag restart
               s.more ? { _tag: "trying", attempt: s.attempt + 1, more: false } : "done",
             fail: "done",
           }),
-        after: {
-          ms: 100,
-          to: (s) => ({ _tag: "trying", attempt: s.attempt + 1, more: s.more }),
-        },
+          f.after(100, (s) => ({ _tag: "trying", attempt: s.attempt + 1, more: s.more })),
+        ],
       },
       done: {},
     },
   })
 
-  const r = actor(retryMachine)
+  const r = f.actor(retryMachine)
   const stopR = r.subscribe(() => {})
   expect(signals).toHaveLength(1)
 
@@ -884,7 +859,7 @@ test("`deps` getter in `actor` and `deps` inside `run` stay fresh, and scoped `o
   let version = 1
   type Stream = { readonly _tag: "idle" } | { readonly _tag: "live" }
   type StreamEvent = { readonly _tag: "go" } | { readonly _tag: "stop" }
-  const stream = machine<{
+  const stream = f.machine<{
     state: Stream
     event: StreamEvent
     output: { readonly _tag: "blocked" }
@@ -907,15 +882,15 @@ test("`deps` getter in `actor` and `deps` inside `run` stay fresh, and scoped `o
       idle: { to: "live", on: { go: "live" } },
       live: {
         to: "idle",
-        effect: (_, { deps }) => {
+        use: f.effect((_, { deps }) => {
           seen.push(deps.tag())
-        },
+        }),
       },
     },
   })
 
   const outputs: Array<string> = []
-  const running = actor(stream, {
+  const running = f.actor(stream, {
     deps: () => ({ tag: () => `v${version}` }),
     onOutput: { blocked: () => outputs.push("blocked") },
   })
@@ -938,7 +913,7 @@ test("`deps` getter in `actor` and `deps` inside `run` stay fresh, and scoped `o
 
 test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and non-`machine()` objects throw loudly", async () => {
   type Bad = { readonly _tag: "a" } | { readonly _tag: "b" }
-  const bad = machine<{
+  const bad = f.machine<{
     state: Bad
     event: { readonly _tag: "go" }
     output: { readonly _tag: "note" }
@@ -946,15 +921,14 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
     initial: { _tag: "a" },
     states: {
       a: {
-        invoke: (task) =>
-          task({
-            run: async () => "ok",
-            done: ((_: unknown, __: unknown, emit: (o: { readonly _tag: "note" }) => void) => {
-              emit({ _tag: "note" })
-              return { _tag: "b" }
-            }) as never,
-            fail: (() => ({ _tag: "b" })) as never,
-          }),
+        use: f.invoke({
+          run: async () => "ok",
+          done: ((_: unknown, __: unknown, emit: (o: { readonly _tag: "note" }) => void) => {
+            emit({ _tag: "note" })
+            return { _tag: "b" }
+          }) as never,
+          fail: (() => ({ _tag: "b" })) as never,
+        }),
       },
       b: {},
     },
@@ -973,25 +947,24 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
   const boom = new Error("listener boom")
   const reported: Array<() => void> = []
   vi.stubGlobal("queueMicrotask", (fn: () => void) => reported.push(fn))
-  const okMachine = machine<{ state: Bad; event: { readonly _tag: "go" } }>()({
+  const okMachine = f.machine<{ state: Bad; event: { readonly _tag: "go" } }>()({
     initial: { _tag: "a" },
     states: {
       a: {
         to: "b",
-        invoke: (task) =>
-          task({
-            run: async () => "ok",
-            done: "b",
-            fail: () => {
-              failCalls += 1
-              return "a"
-            },
-          }),
+        use: f.invoke({
+          run: async () => "ok",
+          done: "b",
+          fail: () => {
+            failCalls += 1
+            return "a"
+          },
+        }),
       },
       b: {},
     },
   })
-  const running = actor(okMachine)
+  const running = f.actor(okMachine)
   running.subscribe((s) => {
     if (s._tag === "b") throw boom
   })
@@ -1002,14 +975,14 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
   expect(reported[0]).toThrow(boom)
 
   // Shallow spread copy of a real machine still works; hand-rolled objects throw loudly.
-  const copied = actor({ ...okMachine })
+  const copied = f.actor({ ...okMachine })
   const stopCopied = copied.subscribe(() => {})
   await Promise.resolve()
   expect(copied.get()).toEqual({ _tag: "b" })
   stopCopied()
 
   expect(() =>
-    actor({
+    f.actor({
       initial: { _tag: "a" },
       graph: { a: [], b: [] },
       transition: () => ({ _tag: "ignored" }),
@@ -1022,7 +995,7 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
   ).toThrow("Expected a Machine created by `machine()`")
 
   // `verify` works with `Promise<unknown>` invoking states.
-  const raw = machine<{
+  const raw = f.machine<{
     state: { readonly _tag: "loading" } | { readonly _tag: "done" } | { readonly _tag: "err" }
     event: { readonly _tag: "noop" }
   }>()({
@@ -1030,12 +1003,11 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
     states: {
       loading: {
         to: ["done", "err"],
-        invoke: (task) =>
-          task({
-            run: async (): Promise<unknown> => "raw",
-            done: "done",
-            fail: "err",
-          }),
+        use: f.invoke({
+          run: async (): Promise<unknown> => "raw",
+          done: "done",
+          fail: "err",
+        }),
       },
       done: {},
       err: {},
@@ -1050,7 +1022,7 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
 test("detached `detached: true` invoke settles `waitFor` and passes `{ subscribed: false }` to `onOutput`", async () => {
   const deferred = Promise.withResolvers<string>()
   const metas: Array<boolean> = []
-  const m = machine<{
+  const m = f.machine<{
     state: { readonly _tag: "idle" } | { readonly _tag: "saving" } | { readonly _tag: "saved" }
     event: { readonly _tag: "save" }
     output: { readonly _tag: "done"; readonly id: string }
@@ -1061,21 +1033,20 @@ test("detached `detached: true` invoke settles `waitFor` and passes `{ subscribe
       saving: {
         to: "saved",
         detached: true,
-        invoke: (task) =>
-          task({
-            run: () => deferred.promise,
-            done: (_, id, emit) => {
-              emit({ _tag: "done", id })
-              return "saved"
-            },
-            fail: "saved",
-          }),
+        use: f.invoke({
+          run: () => deferred.promise,
+          done: (_, id, emit) => {
+            emit({ _tag: "done", id })
+            return "saved"
+          },
+          fail: "saved",
+        }),
       },
       saved: {},
     },
   })
 
-  const running = actor(m, {
+  const running = f.actor(m, {
     onOutput: {
       done: (_, meta) => metas.push(meta.subscribed),
     },
@@ -1099,7 +1070,7 @@ test("detached `detached: true` invoke settles `waitFor` and passes `{ subscribe
   expect(metas).toEqual([false])
 })
 
-test("top-level scoped `effect` spans `from` states, restarts on `key` change, coexists with `invoke`, and aborts on exit/unsubscribe/stop", async () => {
+test("a shared effect spans `from` states, restarts on `key` change, coexists with `invoke`, and aborts on exit/unsubscribe/stop", async () => {
   type S =
     | { readonly _tag: "idle" }
     | { readonly _tag: "working"; readonly rev: number; readonly doc: string }
@@ -1120,9 +1091,9 @@ test("top-level scoped `effect` spans `from` states, restarts on `key` change, c
   let saveDeferred = Promise.withResolvers<void>()
   let finiteStarts = 0
 
-  const m = machine<{ state: S; event: E }>()({
+  const m = f.machine<{ state: S; event: E }>()({
     initial: "idle",
-    effect: {
+    use: f.effects({
       session: {
         from: ["working", "saving"],
         start: (s, { signal }) => {
@@ -1150,7 +1121,7 @@ test("top-level scoped `effect` spans `from` states, restarts on `key` change, c
           allSignals.push(signal)
         },
       },
-    },
+    }),
     states: {
       idle: { to: "working", on: { start: () => ({ _tag: "working", rev: 1, doc: "d1" }) } },
       working: {
@@ -1161,26 +1132,25 @@ test("top-level scoped `effect` spans `from` states, restarts on `key` change, c
           save: (s) => ({ _tag: "saving", rev: s.rev, doc: s.doc }),
           finish: "done",
         },
-        effect: {
+        use: f.effect({
           resetOn: "bump",
           start: () => {},
-        },
+        }),
       },
       saving: {
         to: ["working", "done"],
-        invoke: (task) =>
-          task({
-            run: () => saveDeferred.promise,
-            done: (s) => ({ _tag: "working", rev: s.rev, doc: s.doc }),
-            fail: "done",
-          }),
+        use: f.invoke({
+          run: () => saveDeferred.promise,
+          done: (s) => ({ _tag: "working", rev: s.rev, doc: s.doc }),
+          fail: "done",
+        }),
       },
       done: {},
     },
   })
 
   // Restored from `slot` directly into `working` starts scoped effects on subscribe.
-  const running = actor(m, {
+  const running = f.actor(m, {
     slot: { load: () => ({ _tag: "working", rev: 1, doc: "d1" }), save: () => {} },
   })
   expect(scopedSignals).toHaveLength(0)
@@ -1240,7 +1210,7 @@ test("top-level scoped `effect` spans `from` states, restarts on `key` change, c
   void saveDeferred
 })
 
-test("scoped `effect` handles synchronous `send`/`stop` in `start` and shares `catch` / listener error routing", async () => {
+test("a shared effect handles synchronous `send`/`stop` in `start` and shares `catch` / listener error routing", async () => {
   type S =
     | { readonly _tag: "a" }
     | { readonly _tag: "b" }
@@ -1248,9 +1218,9 @@ test("scoped `effect` handles synchronous `send`/`stop` in `start` and shares `c
   type E = { readonly _tag: "go" } | { readonly _tag: "fail"; readonly msg: string }
 
   const started: Array<string> = []
-  const m = machine<{ state: S; event: E }>()({
+  const m = f.machine<{ state: S; event: E }>()({
     initial: "a",
-    effect: {
+    use: f.effects({
       first: {
         from: ["a"],
         start: (_, { send }) => {
@@ -1272,7 +1242,7 @@ test("scoped `effect` handles synchronous `send`/`stop` in `start` and shares `c
         },
         catch: (error) => ({ _tag: "fail", msg: (error as Error).message }),
       },
-    },
+    }),
     states: {
       a: { to: "b", on: { go: "b" } },
       b: { to: "failed", on: { fail: (_, { msg }) => ({ _tag: "failed", msg }) } },
@@ -1280,7 +1250,7 @@ test("scoped `effect` handles synchronous `send`/`stop` in `start` and shares `c
     },
   })
 
-  const running = actor(m)
+  const running = f.actor(m)
   const failedP = running.waitFor("failed")
   const unsub = running.subscribe(() => {})
   const failedState = await failedP
@@ -1302,18 +1272,21 @@ test("`after.ms` handles static `undefined`, `Infinity`, same-tag finite/Infinit
   type E =
     | { readonly _tag: "toDyn"; readonly delay: number | undefined }
     | { readonly _tag: "set"; readonly delay: number | undefined }
-  const m = machine<{ state: S; event: E }>()({
+  const m = f.machine<{ state: S; event: E }>()({
     initial: { _tag: "staticUndef" },
     states: {
       staticUndef: {
         to: ["dyn", "done"],
         on: { toDyn: (_, { delay }) => ({ _tag: "dyn", delay }) },
-        after: { ms: undefined, to: () => ({ _tag: "done" }) },
+        use: f.after(undefined, () => ({ _tag: "done" })),
       },
       dyn: {
         to: ["done"],
         on: { set: (_, { delay }) => ({ _tag: "dyn", delay }) },
-        after: { ms: (s) => s.delay, to: () => ({ _tag: "done" }) },
+        use: f.after(
+          (s) => s.delay,
+          () => ({ _tag: "done" }),
+        ),
       },
       done: { to: [] },
     },
@@ -1327,7 +1300,7 @@ test("`after.ms` handles static `undefined`, `Infinity`, same-tag finite/Infinit
     outputs: [],
   })
 
-  const running = actor(m)
+  const running = f.actor(m)
   const unsub = running.subscribe(() => {})
   vi.advanceTimersByTime(10_000)
   expect(running.get()).toEqual({ _tag: "staticUndef" })
@@ -1348,7 +1321,7 @@ test("`after.ms` handles static `undefined`, `Infinity`, same-tag finite/Infinit
 
   // 2. Negative and `NaN` delays throw `RangeError` without leaking listener or starting activities on `subscribe`.
   let activityStarted = 0
-  const badDelayMachine = machine<{
+  const badDelayMachine = f.machine<{
     state: { readonly _tag: "a"; readonly delay: number } | { readonly _tag: "b" }
     event: { readonly _tag: "go" }
   }>()({
@@ -1357,10 +1330,12 @@ test("`after.ms` handles static `undefined`, `Infinity`, same-tag finite/Infinit
       a: {
         to: "b",
         on: { go: "b" },
-        effect: () => {
-          activityStarted += 1
-        },
-        after: { ms: (s) => s.delay, to: "b" },
+        use: [
+          f.effect(() => {
+            activityStarted += 1
+          }),
+          f.after((s) => s.delay, "b"),
+        ],
       },
       b: { to: [] },
     },
@@ -1368,7 +1343,7 @@ test("`after.ms` handles static `undefined`, `Infinity`, same-tag finite/Infinit
   expect(() => badDelayMachine.after({ _tag: "a", delay: -1 })).toThrow(RangeError)
   expect(() => badDelayMachine.after({ _tag: "a", delay: Number.NaN })).toThrow(RangeError)
 
-  const badActor = actor(badDelayMachine)
+  const badActor = f.actor(badDelayMachine)
   const listenerCalls: Array<unknown> = []
   expect(() => badActor.subscribe((s) => listenerCalls.push(s))).toThrow(RangeError)
   expect(activityStarted).toBe(0)
@@ -1381,17 +1356,17 @@ test("`after.ms` handles static `undefined`, `Infinity`, same-tag finite/Infinit
 
   // 3. Delays > 2_147_483_647 ms chunk cleanly instead of overflowing 32-bit setTimeout.
   const longDelay = 2_147_483_647 + 5_000
-  const longMachine = machine<{
+  const longMachine = f.machine<{
     state: { readonly _tag: "wait" } | { readonly _tag: "done" }
     event: { readonly _tag: "cancel" }
   }>()({
     initial: { _tag: "wait" },
     states: {
-      wait: { to: ["done"], after: { ms: longDelay, to: () => ({ _tag: "done" }) } },
+      wait: { to: ["done"], use: f.after(longDelay, () => ({ _tag: "done" })) },
       done: { to: [] },
     },
   })
-  const longActor = actor(longMachine)
+  const longActor = f.actor(longMachine)
   const unsubLong = longActor.subscribe(() => {})
   vi.advanceTimersByTime(2_147_483_647)
   expect(longActor.get()).toEqual({ _tag: "wait" })

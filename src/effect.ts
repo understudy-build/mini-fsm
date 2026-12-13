@@ -29,7 +29,7 @@ const scopes = <S extends Tagged, E extends Tagged, R>(
     for (const [name, entry] of Object.entries(rawScopedEffects)) {
       if (!entry) continue
       if (entry.from !== "*") {
-        for (const tag of entry.from) requireState(tag, `effect.${name}.from`)
+        for (const tag of entry.from) requireState(tag, `effects.${name}.from`)
       }
       scopedEffects.push({ ...entry })
     }

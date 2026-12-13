@@ -1,9 +1,7 @@
 import { expect, test } from "vitest"
 
+import * as f from "../../src/index.ts"
 import { manualClock } from "../../src/verify.ts"
-import { actor, ActorStopped, withWork, after as stateTimer, effect, work } from "../../src/work.ts"
-
-const machine = withWork({ after: stateTimer, effect, work })
 
 const fail = (where: string) => {
   throw new Error(where)
@@ -13,39 +11,43 @@ test("Idle teardown detaches the old timer, scoped effect and activity before cl
   const clock = manualClock()
   const signals: AbortSignal[] = []
   let closed = 0
-  const m = machine<{ state: { _tag: "waiting" } | { _tag: "done" }; event: never }>()({
+  const m = f.machine<{ state: { _tag: "waiting" } | { _tag: "done" }; event: never }>()({
     initial: { _tag: "waiting" },
     states: {
       waiting: {
         to: ["done"],
-        effect: (_, { signal }) => {
-          signals.push(signal)
-        },
-        after: { ms: 5, to: () => ({ _tag: "done" }) },
+        use: [
+          f.effect((_, { signal }) => {
+            signals.push(signal)
+          }),
+          f.after(5, () => ({ _tag: "done" })),
+        ],
       },
       done: { to: [] },
     },
-    effect: {
-      watch: {
-        from: ["waiting"],
-        start: (_, { signal }) => {
-          signals.push(signal)
+    use: [
+      f.effects({
+        watch: {
+          from: ["waiting"],
+          start: (_, { signal }) => {
+            signals.push(signal)
+          },
         },
-      },
-    },
-    work: (s, { run }) => {
-      if (s._tag === "waiting")
-        run("watch", ({ signal }) => {
-          signals.push(signal)
-          return () => {
-            if (++closed !== 1) return
-            clock.advance(5)
-            running.start()
-          }
-        })
-    },
+      }),
+      f.work((s, { run }) => {
+        if (s._tag === "waiting")
+          run("watch", ({ signal }) => {
+            signals.push(signal)
+            return () => {
+              if (++closed !== 1) return
+              clock.advance(5)
+              running.start()
+            }
+          })
+      }),
+    ],
   })
-  const running = actor(m, { clock })
+  const running = f.actor(m, { clock })
   running.subscribe(() => {})()
   expect(running.get()._tag).toBe("waiting")
   expect(signals.map((s) => s.aborted)).toEqual([true, true, true, false, false, false])
@@ -57,30 +59,30 @@ test("Idle teardown detaches the old timer, scoped effect and activity before cl
 })
 
 test("An abort listener can stop a transition before commit or save", async () => {
-  const m = machine<{ state: { _tag: "open" } | { _tag: "done" }; event: { _tag: "close" } }>()({
+  const m = f.machine<{ state: { _tag: "open" } | { _tag: "done" }; event: { _tag: "close" } }>()({
     initial: { _tag: "open" },
     states: {
       open: {
         to: ["done"],
         on: { close: () => ({ _tag: "done" }) },
-        effect: (_, { signal }) => signal.addEventListener("abort", () => running.stop()),
+        use: f.effect((_, { signal }) => signal.addEventListener("abort", () => running.stop())),
       },
       done: { to: [] },
     },
   })
   const saved: string[] = []
-  const running = actor(m, { slot: { load: () => undefined, save: (s) => saved.push(s._tag) } })
+  const running = f.actor(m, { slot: { load: () => undefined, save: (s) => saved.push(s._tag) } })
   running.start()
   const done = running.waitFor("done")
   running.send("close")
   expect(running.get()).toEqual(m.initial)
   expect(saved).toEqual([])
-  await expect(done).rejects.toBeInstanceOf(ActorStopped)
+  await expect(done).rejects.toBeInstanceOf(f.ActorStopped)
 })
 
 test("Synchronous faults preserve commit order, sibling delivery and the next activity", () => {
   const seen: string[] = []
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "open" } | { _tag: "done" }
     event: { _tag: "finish" }
     output: { _tag: "log" } | { _tag: "notify" }
@@ -99,19 +101,19 @@ test("Synchronous faults preserve commit order, sibling delivery and the next ac
       },
       done: {
         to: [],
-        effect: () => {
+        use: f.effect(() => {
           seen.push("run")
-        },
+        }),
       },
     },
-    work: (s, { run }) => {
+    use: f.work((s, { run }) => {
       if (s._tag === "open") {
         run("a", () => () => fail("close a"))
         run("b", () => () => fail("close b"))
       }
-    },
+    }),
   })
-  const running = actor(m, {
+  const running = f.actor(m, {
     slot: { load: () => undefined, save: () => fail("save") },
     onStep: () => fail("step"),
     onOutput: (o) => {
@@ -135,7 +137,7 @@ test("Synchronous faults preserve commit order, sibling delivery and the next ac
 })
 
 test("Stopping from a listener cuts off subsequent listeners and outputs", () => {
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "open" }
     event: { _tag: "tick" }
     output: { _tag: "ping" }
@@ -154,7 +156,7 @@ test("Stopping from a listener cuts off subsequent listeners and outputs", () =>
     },
   })
   const seen: string[] = []
-  const running = actor(m, { onOutput: () => seen.push("ping") })
+  const running = f.actor(m, { onOutput: () => seen.push("ping") })
   running.subscribe(() => {
     if (seen.length) running.stop()
   })
@@ -167,7 +169,7 @@ test("Stopping from a listener cuts off subsequent listeners and outputs", () =>
 test("A detached chain retains work across unmount, then goes idle until the next activation", () => {
   const clock = manualClock()
   const log: string[] = []
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "idle" } | { _tag: "one" } | { _tag: "two" }
     event: { _tag: "go" } | { _tag: "finish" }
   }>()({
@@ -176,14 +178,14 @@ test("A detached chain retains work across unmount, then goes idle until the nex
       idle: {
         to: ["one"],
         on: { go: () => ({ _tag: "one" }) },
-        effect: () => {
+        use: f.effect(() => {
           log.push("idle")
-        },
+        }),
       },
-      one: { to: ["two"], detached: true, after: { ms: 5, to: () => ({ _tag: "two" }) } },
+      one: { to: ["two"], detached: true, use: f.after(5, () => ({ _tag: "two" })) },
       two: { to: ["idle"], detached: true, on: { finish: () => ({ _tag: "idle" }) } },
     },
-    work: (s, { run, after }) => {
+    use: f.work((s, { run, after }) => {
       if (s._tag === "idle") return
       run("session", () => {
         log.push("open")
@@ -192,9 +194,9 @@ test("A detached chain retains work across unmount, then goes idle until the nex
         }
       })
       if (s._tag === "two") after("finish", { ms: 5, event: "finish" })
-    },
+    }),
   })
-  const running = actor(m, { clock })
+  const running = f.actor(m, { clock })
   running.send("go")
   expect(clock.pending).toBe(0)
   running.subscribe(() => {})()
@@ -211,18 +213,21 @@ test("A detached chain retains work across unmount, then goes idle until the nex
 
 test("A failed activation rolls back detached ownership", () => {
   const clock = manualClock()
-  const m = machine<{ state: { _tag: "wait"; ms: number }; event: { _tag: "retry" } }>()({
+  const m = f.machine<{ state: { _tag: "wait"; ms: number }; event: { _tag: "retry" } }>()({
     initial: { _tag: "wait", ms: -1 },
     states: {
       wait: {
         to: [],
         detached: true,
         on: { retry: (s) => ({ ...s, ms: 1 }) },
-        after: { ms: (s) => s.ms, to: (s) => s },
+        use: f.after(
+          (s) => s.ms,
+          (s) => s,
+        ),
       },
     },
   })
-  const running = actor(m, { clock })
+  const running = f.actor(m, { clock })
   expect(() => running.subscribe(() => {})).toThrow(RangeError)
   expect(() => running.start()).toThrow(RangeError)
   running.send("retry")
@@ -234,22 +239,24 @@ test("A failed activation rolls back detached ownership", () => {
 test("A scheduler failure after startup tears down the detached activity and permits retry", () => {
   const clock = manualClock()
   const signals: AbortSignal[] = []
-  const m = machine<{ state: { _tag: "polling" }; event: { _tag: "refresh" } }>()({
+  const m = f.machine<{ state: { _tag: "polling" }; event: { _tag: "refresh" } }>()({
     initial: { _tag: "polling" },
     states: {
       polling: {
         to: [],
         detached: true,
-        effect: (_, { signal }) => {
-          signals.push(signal)
-        },
+        use: [
+          f.effect((_, { signal }) => {
+            signals.push(signal)
+          }),
+          f.after(5, (s) => s),
+        ],
         on: { refresh: (s) => ({ ...s }) },
-        after: { ms: 5, to: (s) => s },
       },
     },
   })
   let unavailable = true
-  const running = actor(m, {
+  const running = f.actor(m, {
     clock: {
       now: clock.now,
       schedule: (ms, fire) => {
@@ -270,17 +277,17 @@ test("A scheduler failure after startup tears down the detached activity and per
 })
 
 test("Terminal cleanup reports every synchronous failure and still rejects pending waits", async () => {
-  const m = machine<{ state: { _tag: "open" }; event: never }>()({
+  const m = f.machine<{ state: { _tag: "open" }; event: never }>()({
     initial: { _tag: "open" },
     states: { open: { to: [] } },
-    work: (_, { run }) => {
+    use: f.work((_, { run }) => {
       for (const name of ["first", "second"])
         run(name, () => () => {
           throw new Error(name)
         })
-    },
+    }),
   })
-  const running = actor(m).start()
+  const running = f.actor(m).start()
   const pending = running.waitForStep(() => true)
   expect(running.stop).toThrow(
     expect.objectContaining({
@@ -288,39 +295,41 @@ test("Terminal cleanup reports every synchronous failure and still rejects pendi
       errors: [new Error("first"), new Error("second")],
     }),
   )
-  await expect(pending).rejects.toBeInstanceOf(ActorStopped)
+  await expect(pending).rejects.toBeInstanceOf(f.ActorStopped)
   expect(running.stop).not.toThrow()
 })
 
 test("Leaving detached work rechecks ownership if cleanup removes the last subscriber", () => {
   const clock = manualClock()
   const signals: AbortSignal[] = []
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "saving" } | { _tag: "waiting" } | { _tag: "done" }
     event: { _tag: "saved" }
   }>()({
     initial: { _tag: "saving" },
     states: {
       saving: { to: ["waiting"], detached: true, on: { saved: () => ({ _tag: "waiting" }) } },
-      waiting: { to: ["done"], after: { ms: 5, to: () => ({ _tag: "done" }) } },
+      waiting: { to: ["done"], use: f.after(5, () => ({ _tag: "done" })) },
       done: { to: [] },
     },
-    effect: {
-      connection: {
-        from: "*",
-        start: (_, { signal }) => {
-          signals.push(signal)
+    use: [
+      f.effects({
+        connection: {
+          from: "*",
+          start: (_, { signal }) => {
+            signals.push(signal)
+          },
         },
-      },
-    },
-    work: (s, { run }) => {
-      run("stream", ({ signal }) => {
-        signals.push(signal)
-      })
-      if (s._tag === "saving") run("editor", () => () => unsubscribe())
-    },
+      }),
+      f.work((s, { run }) => {
+        run("stream", ({ signal }) => {
+          signals.push(signal)
+        })
+        if (s._tag === "saving") run("editor", () => () => unsubscribe())
+      }),
+    ],
   })
-  const running = actor(m, { clock })
+  const running = f.actor(m, { clock })
   const unsubscribe = running.subscribe(() => {})
   running.send("saved")
   expect(signals.map((signal) => signal.aborted)).toEqual([true, true])
@@ -335,7 +344,7 @@ test("Leaving detached work rechecks ownership if cleanup removes the last subsc
 test("A replacement subscriber during startup reactivates the committed state", () => {
   const clock = manualClock()
   const signals: AbortSignal[] = []
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "idle" } | { _tag: "waiting" } | { _tag: "done" }
     event: { _tag: "begin" }
   }>()({
@@ -344,19 +353,21 @@ test("A replacement subscriber during startup reactivates the committed state", 
       idle: { to: ["waiting"], on: { begin: () => ({ _tag: "waiting" }) } },
       waiting: {
         to: ["done"],
-        effect: (_, { signal }) => {
-          signals.push(signal)
-          if (signals.length === 1) {
-            unsubscribe()
-            running.subscribe(() => {})
-          }
-        },
-        after: { ms: 1, to: () => ({ _tag: "done" }) },
+        use: [
+          f.effect((_, { signal }) => {
+            signals.push(signal)
+            if (signals.length === 1) {
+              unsubscribe()
+              running.subscribe(() => {})
+            }
+          }),
+          f.after(1, () => ({ _tag: "done" })),
+        ],
       },
       done: { to: [] },
     },
   })
-  const running = actor(m, { clock })
+  const running = f.actor(m, { clock })
   const unsubscribe = running.subscribe(() => {})
   running.send("begin")
   expect(signals.map((s) => s.aborted)).toEqual([true, false])
@@ -366,19 +377,19 @@ test("A replacement subscriber during startup reactivates the committed state", 
 
 test("Repeated subscriber replacement during keyed startup consumes the same synchronous budget as sends", () => {
   let starts = 0
-  const m = machine<{ state: { _tag: "idle" } | { _tag: "busy" }; event: { _tag: "begin" } }>()({
+  const m = f.machine<{ state: { _tag: "idle" } | { _tag: "busy" }; event: { _tag: "begin" } }>()({
     initial: { _tag: "idle" },
     states: { idle: { to: ["busy"], on: { begin: () => ({ _tag: "busy" }) } }, busy: { to: [] } },
-    work: (s, { run }) => {
+    use: f.work((s, { run }) => {
       if (s._tag === "busy")
         run("connection", () => {
           starts++
           unsubscribe()
           unsubscribe = running.subscribe(() => {})
         })
-    },
+    }),
   })
-  const running = actor(m, { maxSteps: 3 })
+  const running = f.actor(m, { maxSteps: 3 })
   let unsubscribe = running.subscribe(() => {})
   expect(() => running.send("begin")).toThrow(
     expect.objectContaining({ _tag: "StepLimit", limit: 3, state: "busy", trigger: "start" }),
@@ -390,7 +401,7 @@ test("Repeated subscriber replacement during keyed startup consumes the same syn
 test("A failed keyed deadline rolls back detached startup and can be scheduled again", () => {
   const clock = manualClock()
   let unavailable = true
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "waiting" } | { _tag: "done" }
     event: { _tag: "finish" } | { _tag: "update" }
   }>()({
@@ -403,12 +414,12 @@ test("A failed keyed deadline rolls back detached startup and can be scheduled a
       },
       done: { to: [] },
     },
-    work: (s, { after }) => {
+    use: f.work((s, { after }) => {
       if (s._tag === "waiting") after("finish", { at: 5, event: "finish" })
-    },
+    }),
   })
   const reported: unknown[] = []
-  const running = actor(m, {
+  const running = f.actor(m, {
     clock: {
       now: clock.now,
       schedule: (ms, fire) => {
@@ -430,11 +441,11 @@ test("A failed keyed deadline rolls back detached startup and can be scheduled a
 
 test("Activation rollback preserves an AggregateError thrown by a single observer", () => {
   const failure = new AggregateError([new Error("offline")], "Cannot connect")
-  const m = machine<{ state: { _tag: "ready" }; event: { _tag: "begin" } }>()({
+  const m = f.machine<{ state: { _tag: "ready" }; event: { _tag: "begin" } }>()({
     initial: "ready",
-    states: { ready: { on: { begin: (s) => s }, effect: (_, { send }) => send("begin") } },
+    states: { ready: { on: { begin: (s) => s }, use: f.effect((_, { send }) => send("begin")) } },
   })
-  const running = actor(m, {
+  const running = f.actor(m, {
     onStep: () => {
       throw failure
     },
@@ -449,16 +460,17 @@ test("Activation rollback preserves an AggregateError thrown by a single observe
 })
 
 test("Activation rollback preserves sibling and cleanup errors in a single aggregate", () => {
-  const m = machine<{ state: { _tag: "ready"; started: boolean }; event: { _tag: "begin" } }>()({
+  const m = f.machine<{ state: { _tag: "ready"; started: boolean }; event: { _tag: "begin" } }>()({
     initial: { _tag: "ready", started: false },
     states: { ready: { to: [], on: { begin: (s) => ({ ...s, started: true }) } } },
-    work: (_, { run }) =>
+    use: f.work((_, { run }) =>
       run("request", ({ send }) => {
         send("begin")
         return () => fail("cleanup")
       }),
+    ),
   })
-  const running = actor(m, {
+  const running = f.actor(m, {
     onStep: () => fail("step"),
     slot: { load: () => undefined, save: () => fail("save") },
   })
@@ -472,7 +484,7 @@ test("Activation rollback preserves sibling and cleanup errors in a single aggre
 
 test("The initial subscriber can leave a state before its effects start", () => {
   const started: string[] = []
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "loading" } | { _tag: "ready" }
     event: { _tag: "cached" }
   }>()({
@@ -481,19 +493,19 @@ test("The initial subscriber can leave a state before its effects start", () => 
       loading: {
         to: ["ready"],
         on: { cached: () => ({ _tag: "ready" }) },
-        effect: () => {
+        use: f.effect(() => {
           started.push("loading")
-        },
+        }),
       },
       ready: {
         to: [],
-        effect: () => {
+        use: f.effect(() => {
           started.push("ready")
-        },
+        }),
       },
     },
   })
-  const running = actor(m)
+  const running = f.actor(m)
   running.subscribe((s) => {
     if (s._tag === "loading") running.send("cached")
   })

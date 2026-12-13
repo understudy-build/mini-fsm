@@ -1,9 +1,7 @@
 import { expect, test } from "vitest"
 
+import * as f from "../../src/index.ts"
 import { manualClock, replay, verify } from "../../src/verify.ts"
-import { actor, ActorStopped, withWork, work, type StateOf } from "../../src/work.ts"
-
-const machine = withWork({ work })
 
 // original/hierarchy/exam.md. Instructions overlay the section. They never own its time.
 const minute = 60_000
@@ -12,7 +10,7 @@ type Section =
   | { _tag: "listening"; screen: "audio" | "questions" }
   | { _tag: "next" }
 
-const exam = machine<{
+const exam = f.machine<{
   state: { _tag: "exam"; section: Section; help: boolean } | { _tag: "submitted" }
   event: { _tag: "listen" } | { _tag: "finishAudio" } | { _tag: "help" }
   internal: { _tag: "finishSection" } | { _tag: "submit" }
@@ -37,17 +35,17 @@ const exam = machine<{
     },
     submitted: { to: [] },
   },
-  work: (s, { after }) => {
+  use: f.work((s, { after }) => {
     if (s._tag !== "exam") return
     after("exam", { ms: 30 * minute, event: "submit" })
     if (s.section._tag === "listening")
       after("listening", { ms: 5 * minute, event: "finishSection" })
-  },
+  }),
 })
 
 test("Normal. Changing screens retains both original deadlines", () => {
   const clock = manualClock()
-  const session = actor(exam, { clock }).start()
+  const session = f.actor(exam, { clock }).start()
   clock.advance(4 * minute)
   session.send("listen")
   clock.advance(3 * minute)
@@ -64,7 +62,7 @@ test("Normal. Changing screens retains both original deadlines", () => {
 
 test("Help. Closing instructions cannot grant five extra minutes", () => {
   const clock = manualClock()
-  const session = actor(exam, { clock }).start()
+  const session = f.actor(exam, { clock }).start()
   clock.advance(4 * minute)
   session.send("listen")
   clock.advance(4 * minute)
@@ -77,7 +75,7 @@ test("Help. Closing instructions cannot grant five extra minutes", () => {
 
 test("Exam. Submission wins under the overlay and expires the section", async () => {
   const clock = manualClock()
-  const session = actor(exam, { clock }).start()
+  const session = f.actor(exam, { clock }).start()
   const submitted = session.waitFor("submitted")
   clock.advance(27 * minute)
   session.send("listen")
@@ -90,7 +88,7 @@ test("Exam. Submission wins under the overlay and expires the section", async ()
   expect(session.can("help")).toBe(false)
   const pending = session.waitFor("exam")
   session.stop()
-  await expect(pending).rejects.toBeInstanceOf(ActorStopped)
+  await expect(pending).rejects.toBeInstanceOf(f.ActorStopped)
 })
 
 test("The verifier explores both keyed alarms without starting an actor", () => {
@@ -114,7 +112,7 @@ test("The verifier explores both keyed alarms without starting an actor", () => 
 
 // original/time/auction.md. Keep the deadline in the snapshot across reconnects.
 type Lot = { highest: number; leader?: string; closes: number }
-const auction = machine<{
+const auction = f.machine<{
   state: ({ _tag: "open" } | { _tag: "closed" }) & Lot
   event: { _tag: "bid"; amount: number; bidder: string; time: number }
   internal: { _tag: "close" }
@@ -133,9 +131,9 @@ const auction = machine<{
     },
     closed: { to: [] },
   },
-  work: (s, { after }) => {
+  use: f.work((s, { after }) => {
     if (s._tag === "open") after("close", { at: s.closes * 1_000, event: "close" })
-  },
+  }),
 })
 
 const bid = (time: number, { amount = 110, bidder = "A" } = {}) => ({
@@ -147,19 +145,19 @@ const bid = (time: number, { amount = 110, bidder = "A" } = {}) => ({
 
 test("Extend. Moving an absolute deadline replaces it, restoring keeps the remaining time", () => {
   const clock = manualClock(56_000)
-  let saved: StateOf<typeof auction> | undefined
+  let saved: f.StateOf<typeof auction> | undefined
   const slot = {
     load: () => saved,
-    save: (state: StateOf<typeof auction>) => {
+    save: (state: f.StateOf<typeof auction>) => {
       saved = state
     },
   }
-  const first = actor(auction, { clock, slot }).start()
+  const first = f.actor(auction, { clock, slot }).start()
   first.send(bid(56))
   clock.advance(5_000)
   expect(first.get()).toMatchObject({ _tag: "open", closes: 66 })
   first.stop()
-  const second = actor(auction, { clock, slot }).start()
+  const second = f.actor(auction, { clock, slot }).start()
   clock.advance(3_000)
   second.send(bid(64, { amount: 120, bidder: "B" }))
   clock.advance(9_999)
@@ -178,7 +176,7 @@ test("Tie. Equal bids leave the first bidder in the lead", () => {
 
 test("Edge. An overdue actor rejects a bid before the queued clock callback", () => {
   const clock = manualClock(60_000)
-  const running = actor(auction, { clock }).start()
+  const running = f.actor(auction, { clock }).start()
   expect(running.can(bid(60))).toBe(false)
   running.send(bid(60))
   clock.advance(0)

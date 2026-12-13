@@ -1,22 +1,19 @@
-import type { DistinctEvents, Inferred, Returns } from "./inference.ts"
+import type { Activities, Uses } from "./activities.ts"
+import type { DistinctEvents, Transition, Returns } from "./inference.ts"
 import {
   compiledSymbol,
   ignoredStep,
   inFrom,
   toTagged,
-  type Change,
   type CompiledNode,
   type LooseHandler,
   type LooseNode,
   type LooseScoped,
-  type LooseScopedEffect,
   type LooseStateResult,
 } from "./internal.ts"
-import type { Bind } from "./lifetime.ts"
 import type { Tagged } from "./match.ts"
 import {
   IllegalTransition,
-  type Work,
   type SpecEvents,
   type Definition,
   type Emit,
@@ -27,7 +24,6 @@ import {
   type Machine,
   type MachineSpec,
   type NormalizeGraph,
-  type ScopedEffectMap,
   type ScopedMap,
   type SpecDeps,
   type SpecOutput,
@@ -35,16 +31,6 @@ import {
 } from "./types.ts"
 
 const ignore = () => ignoredStep
-
-const normalizeTo = (to: string | ReadonlyArray<string> | undefined): ReadonlyArray<string> => {
-  if (to === undefined) return []
-  return typeof to === "string" ? [to] : to
-}
-
-const normalizeHandler = <S extends Tagged, E extends Tagged, O extends Tagged>(
-  handler: LooseHandler<S, E, O>,
-): ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) =>
-  typeof handler === "string" ? () => handler : handler
 
 export const runCollected = <S extends Tagged, O extends Tagged>(
   node: { readonly to: ReadonlyArray<string> },
@@ -93,104 +79,40 @@ export const runCollected = <S extends Tagged, O extends Tagged>(
  * are explicit while the `graph`, scoped `on` lists, and `invoke` result types are inferred:
  * `machine<{ state: S; event: E; output?: O; deps?: R }>()({ ... })`.
  */
-export type Builder<Spec extends MachineSpec, Features = unknown> = <
+type Builder<Spec extends MachineSpec> = <
   const H,
   const Shared,
   const Overrides,
   const G extends GraphInput<Spec["state"]>,
+  const Inv extends GraphInput<Spec["state"]>,
   const F extends ScopedMap<Spec["state"], SpecEvents<Spec>> = EmptyRecord,
-  const Inv extends { readonly [K in Spec["state"]["_tag"]]?: unknown } = EmptyRecord,
-  const A extends ScopedEffectMap<Spec["state"]> = EmptyRecord,
 >(
-  definition: Features &
-    DistinctEvents<Spec> &
+  definition: DistinctEvents<Spec> &
     Returns<Spec["state"], SpecEvents<Spec>, H, Shared, Overrides> &
-    Definition<Spec["state"], SpecEvents<Spec>, SpecOutput<Spec>, SpecDeps<Spec>, G, F, Inv, A>,
-) => Inferred<
-  Spec["state"],
-  SpecEvents<Spec>,
-  SpecOutput<Spec>,
-  NormalizeGraph<Spec["state"], G>,
-  H,
-  Shared,
-  Overrides
-> &
-  Machine<
+    Definition<Spec["state"], SpecEvents<Spec>, SpecOutput<Spec>, SpecDeps<Spec>, G, F, Inv, Spec>,
+) => {
+  readonly transition: Transition<
     Spec["state"],
     SpecEvents<Spec>,
     SpecOutput<Spec>,
-    SpecDeps<Spec>,
     NormalizeGraph<Spec["state"], G>,
-    ExtractInvokes<Spec["state"], Inv>,
-    Spec["event"]
+    H,
+    Shared,
+    Overrides
   >
+} & Machine<
+  Spec["state"],
+  SpecEvents<Spec>,
+  SpecOutput<Spec>,
+  SpecDeps<Spec>,
+  NormalizeGraph<Spec["state"], G>,
+  ExtractInvokes<Spec["state"], Inv>,
+  Spec["event"]
+>
 
-type EventsOnly<S extends Tagged> = {
-  readonly work?: never
-  readonly effect?: never
-  readonly states: {
-    readonly [K in S["_tag"]]: {
-      readonly invoke?: never
-      readonly effect?: never
-      readonly after?: never
-      readonly detached?: never
-    }
-  }
-}
-
-export type Compilation<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
-  states: Readonly<Record<string, CompiledNode<S, E, O, R>>>
-  rawScopedEffects: Readonly<Record<string, LooseScopedEffect<S, E, R> | undefined>> | undefined
-  requireState: (tag: string, context: string) => void
-  describe: ((state: S, work: Work<E, R>) => void) | undefined
-}
-
-export type Activities<S extends Tagged, E extends Tagged, O extends Tagged, R> = Pick<
-  Machine<S, E, O, R>,
-  "effect" | "alarms"
-> & {
-  done: (state: S, result: unknown) => Step<S, O>
-  fail: (state: S, error: unknown) => Step<S, O>
-  after: (state: S) => Step<S, O>
-  node: (
-    raw: LooseNode<S, E, O, R>,
-    state: { tag: string } & Pick<CompiledNode<S, E, O, R>, "on" | "to">,
-  ) => CompiledNode<S, E, O, R>
-  bind: Bind<S, E, O, R> | null
-  restart: (node: CompiledNode<S, E, O, R>, change: Change<S>) => boolean
-}
-
-/** Define an event-driven machine. Use withWork from /work for activities and timers. */
-export const machine = <Spec extends MachineSpec>(): Builder<Spec, EventsOnly<Spec["state"]>> =>
-  build<Spec>(({ rawScopedEffects, describe }) => ({
-    node: (node, { to, on }) => {
-      if (
-        describe ||
-        rawScopedEffects ||
-        node.invoke ||
-        node.effect ||
-        node.after ||
-        node.detached !== undefined
-      ) {
-        throw new TypeError("Use withWork from @understudy-build/mini-fsm/work")
-      }
-      return { to, on }
-    },
-    bind: null,
-    restart: () => false,
-    done: ignore,
-    fail: ignore,
-    after: ignore,
-    alarms: () => new Map(),
-    effect: () => Promise.resolve(),
-  }))
-
-type Compile = <S extends Tagged, E extends Tagged, O extends Tagged, R>(
-  input: Compilation<S, E, O, R>,
-) => Activities<S, E, O, R>
-
-export const build =
-  <Spec extends MachineSpec>(compile: Compile): Builder<Spec> =>
+/** Define a machine. Each `use` declaration brings its own runtime. */
+export const machine =
+  <Spec extends MachineSpec>(): Builder<Spec> =>
   (definition) => {
     type S = Spec["state"]
     type E = SpecEvents<Spec>
@@ -199,18 +121,11 @@ export const build =
 
     // Lookup by `_tag` guarantees each handler only sees the variants it was typed for.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    const rawStates = definition.states as unknown as Readonly<
-      Record<string, LooseNode<S, E, O, R>>
-    >
+    const rawStates = definition.states as unknown as Readonly<Record<string, LooseNode<S, E, O>>>
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     const scopedOn = definition.on as unknown as
       | Readonly<Record<string, LooseScoped<S, E, O> | undefined>>
       | undefined
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    const rawScopedEffects = definition.effect as unknown as
-      | Readonly<Record<string, LooseScopedEffect<S, E, R> | undefined>>
-      | undefined
-
     const initial = toTagged(definition.initial)
     const requireState = (tag: string, context: string) => {
       if (!Object.hasOwn(rawStates, tag)) {
@@ -218,34 +133,49 @@ export const build =
       }
     }
     requireState(initial._tag, "initial")
-    for (const [event, entry] of Object.entries(scopedOn ?? {})) {
+    const shared = Object.entries(scopedOn ?? {})
+    for (const [event, entry] of shared) {
       if (entry && entry.from !== "*") {
         for (const tag of entry.from) requireState(tag, `on.${event}.from`)
       }
     }
 
     const states: Record<string, CompiledNode<S, E, O, R>> = Object.create(null)
-    const work = compile({ states, rawScopedEffects, requireState, describe: definition.work })
+    let work: Activities<S, E, O, R> | undefined
+    const add = (owner: { readonly use?: unknown }, tag?: string) => {
+      // Reject misplaced activity fields in JavaScript before any work can be lost.
+      if ("invoke" in owner || "after" in owner || "effect" in owner) {
+        throw new TypeError("Declare activities in use")
+      }
+      // The public declaration hides each activity's implementation and config.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      const use = owner.use as Uses<S, E, O, R> | undefined
+      if (use === undefined) return
+      const items = Array.isArray(use) ? use : [use]
+      if (!items.length || items.some((item) => typeof item?.configure !== "function"))
+        throw new TypeError("Invalid use")
+      for (const item of items) {
+        work ??= item.configure({ states, requireState })
+        work.add(item, tag)
+      }
+    }
+    add(definition)
     for (const [tag, node] of Object.entries(rawStates)) {
-      const to = Object.freeze([...normalizeTo(node.to)])
+      const to = Object.freeze(typeof node.to === "string" ? [node.to] : [...(node.to ?? [])])
       for (const target of to) requireState(target, `states.${tag}.to`)
-      const mergedOn: Record<
-        string,
-        ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined
-      > = Object.create(null)
-      if (scopedOn) {
-        for (const [eventTag, scoped] of Object.entries(scopedOn)) {
-          if (scoped && inFrom(scoped.from, tag)) {
-            mergedOn[eventTag] = normalizeHandler(scoped.handle)
-          }
+      const mergedOn: Record<string, LooseHandler<S, E, O> | undefined> = Object.create(null)
+      for (const [eventTag, scoped] of shared) {
+        if (scoped && inFrom(scoped.from, tag)) {
+          mergedOn[eventTag] = scoped.handle
         }
       }
       if (node.on) {
         for (const [eventTag, handler] of Object.entries(node.on)) {
-          if (handler !== undefined) mergedOn[eventTag] = normalizeHandler(handler)
+          if (handler !== undefined) mergedOn[eventTag] = handler
         }
       }
-      states[tag] = work.node(node, { tag, to, on: mergedOn })
+      states[tag] = { to, on: mergedOn, detached: node.detached }
+      add(node, tag)
     }
 
     const graph = Object.freeze(
@@ -257,18 +187,18 @@ export const build =
       if (!node) return ignoredStep
       const event = toTagged<E>(input)
       const handler = node.on[event._tag]
-      if (!handler) return ignoredStep
+      if (handler === undefined) return ignoredStep
       return runCollected(node, {
         prev: state,
         trigger: event._tag,
-        compute: (emit) => handler(state, event, emit),
-        restart: (next) => work.restart(node, { prev: state, next, event: event._tag }),
+        compute: (emit) => (typeof handler === "string" ? handler : handler(state, event, emit)),
+        restart: (next) => work?.restart(node, { prev: state, next, event: event._tag }) ?? false,
       })
     }
 
     return {
       initial,
-      alarms: work.alarms,
+      alarms: work?.alarms ?? (() => new Map()),
       // `fromEntries` drops the keys, which are exactly the tags `G` maps.
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       graph: graph as never,
@@ -279,12 +209,12 @@ export const build =
       // `stayed` or `entered`.
       can: (state, event) => "state" in transition(state, event),
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      done: work.done as never,
+      done: (work?.done ?? ignore) as never,
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      fail: work.fail as never,
+      fail: (work?.fail ?? ignore) as never,
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      after: work.after as never,
-      effect: work.effect,
-      [compiledSymbol]: work.bind,
+      after: (work?.after ?? ignore) as never,
+      effect: work?.effect ?? (() => Promise.resolve()),
+      [compiledSymbol]: work?.bind ?? null,
     }
   }

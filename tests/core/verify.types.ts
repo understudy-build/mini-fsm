@@ -1,12 +1,10 @@
+import * as f from "../../src/index.ts"
 import { replay, verify } from "../../src/verify.ts"
-import { withWork, invoke, type StepRecord } from "../../src/work.ts"
-
-const machine = withWork({ invoke })
 
 type Balance = { _tag: "ready"; amount: number } | { _tag: "loading" }
 type Request = { _tag: "load" } | { _tag: "debit"; amount: number }
 
-const balance = machine<{ state: Balance; event: Request }>()({
+const balance = f.machine<{ state: Balance; event: Request }>()({
   initial: { _tag: "ready", amount: 0 },
   states: {
     ready: {
@@ -18,12 +16,11 @@ const balance = machine<{ state: Balance; event: Request }>()({
     },
     loading: {
       to: ["ready"],
-      invoke: (task) =>
-        task({
-          run: async () => 10,
-          done: (_, amount) => ({ _tag: "ready", amount }),
-          fail: () => ({ _tag: "ready", amount: 0 }),
-        }),
+      use: f.invoke({
+        run: async () => 10,
+        done: (_, amount) => ({ _tag: "ready", amount }),
+        fail: () => ({ _tag: "ready", amount: 0 }),
+      }),
     },
   },
 })
@@ -40,7 +37,7 @@ replay(balance, ["credit"])
 // @ts-expect-error a checkpoint needs the full state
 replay(balance, { initial: { _tag: "ready" }, trace: [] })
 
-declare const log: ReadonlyArray<StepRecord<Balance, Request>>
+declare const log: ReadonlyArray<f.StepRecord<Balance, Request>>
 replay(balance, log)
 const report = verify(balance, { events: ["load"], invokes: { loading: { done: [10] } } })
 if (report._tag === "broken") replay(balance, report)

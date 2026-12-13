@@ -1,14 +1,12 @@
 import { expect, test } from "vitest"
 
+import * as f from "../../src/index.ts"
 import { manualClock } from "../../src/verify.ts"
-import { actor, withWork, after as stateTimer, work, type Work } from "../../src/work.ts"
-
-const machine = withWork({ after: stateTimer, work })
 
 type Event = { _tag: "tick" } | { _tag: "replace" } | { _tag: "add"; value: number }
 type Counter = { _tag: "count"; n: number; generation: number }
-const counter = (describe: (s: Counter, plan: Work<Event>) => undefined) =>
-  machine<{ state: Counter; event: Event }>()({
+const counter = (describe: (s: Counter, plan: f.Work<Event>) => undefined) =>
+  f.machine<{ state: Counter; event: Event }>()({
     initial: { _tag: "count", n: 0, generation: 1 },
     states: {
       count: {
@@ -20,7 +18,7 @@ const counter = (describe: (s: Counter, plan: Work<Event>) => undefined) =>
         },
       },
     },
-    work: describe,
+    use: f.work(describe),
   })
 
 test("A pinned actor shares a single lifetime with later subscribers and stops permanently", () => {
@@ -33,7 +31,7 @@ test("A pinned actor shares a single lifetime with later subscribers and stops p
       }
     }),
   )
-  const running = actor(m)
+  const running = f.actor(m)
   expect(observed).toEqual([])
   running.start().start()
   running.subscribe(() => {})()
@@ -52,7 +50,7 @@ test("Removing a key drops the event already queued behind its replacement", () 
         send("tick")
       })
   })
-  const running = actor(m).start()
+  const running = f.actor(m).start()
   running.send("replace")
   expect(running.get()).toEqual({ _tag: "count", n: 0, generation: 3 })
 })
@@ -67,7 +65,7 @@ test("One key's abort callback cannot publish through another retiring key", () 
       publish = () => send("tick")
     })
   })
-  const running = actor(m).start()
+  const running = f.actor(m).start()
   running.stop()
   expect(running.get().n).toBe(0)
 })
@@ -78,7 +76,7 @@ test("An invalid plan never starts partial work and leaves the previous timer in
     after("increment", { ms: 10, event: "tick" })
     if (s.generation > 1) after("bad", { ms: -1, event: "tick" })
   })
-  const running = actor(m, { clock }).start()
+  const running = f.actor(m, { clock }).start()
   expect(() => running.send("replace")).toThrow(/bad/)
   expect(running.get().generation).toBe(1)
   clock.advance(10)
@@ -91,7 +89,7 @@ test("An unchanged deadline gets the latest payload once and remains parked", ()
   const m = counter((s, { after }) =>
     after("one", { ms: 10, event: { _tag: "add", value: s.generation } }),
   )
-  const running = actor(m, { clock }).start()
+  const running = f.actor(m, { clock }).start()
   clock.advance(8)
   running.send("replace")
   clock.advance(2)
@@ -112,7 +110,7 @@ test("Tasks report defects in completion mappers separately from request failure
       fail: () => "tick",
     }),
   )
-  const running = actor(m, { onError: reported.resolve }).start()
+  const running = f.actor(m, { onError: reported.resolve }).start()
   expect(await reported.promise).toBe(error)
   expect(running.get().n).toBe(0)
   running.stop()
@@ -145,7 +143,7 @@ test("A timer already dispatched by a clock cannot touch a replacement", () => {
     },
   }
   const m = counter((s, { after }) => after(s.generation, { ms: 0, event: "tick" }))
-  const running = actor(m, { clock }).start()
+  const running = f.actor(m, { clock }).start()
   running.send("replace")
   callbacks[0]!()
   expect(running.get().n).toBe(0)
@@ -155,7 +153,7 @@ test("A timer already dispatched by a clock cannot touch a replacement", () => {
 
 test("A cleared state timer drops even if it fired inside a listener behind a queued restart", () => {
   const clock = manualClock()
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "open"; ticks: number }
     event: { _tag: "reset" } | { _tag: "check" }
   }>()({
@@ -164,19 +162,21 @@ test("A cleared state timer drops even if it fired inside a listener behind a qu
       open: {
         to: [],
         on: { reset: (s) => ({ ...s }), check: (s) => ({ ...s }) },
-        after: { resetOn: "reset", ms: 1, to: (s) => ({ ...s, ticks: s.ticks + 1 }) },
+        use: f.after({ resetOn: "reset", ms: 1, to: (s) => ({ ...s, ticks: s.ticks + 1 }) }),
       },
     },
   })
-  const running = actor(m, {
-    clock,
-    onStep: ({ trigger }) => {
-      if (trigger._tag === "event" && trigger.event._tag === "check") {
-        running.send("reset")
-        clock.advance(1)
-      }
-    },
-  }).start()
+  const running = f
+    .actor(m, {
+      clock,
+      onStep: ({ trigger }) => {
+        if (trigger._tag === "event" && trigger.event._tag === "check") {
+          running.send("reset")
+          clock.advance(1)
+        }
+      },
+    })
+    .start()
   running.send("check")
   expect(running.get().ticks).toBe(0)
   clock.advance(1)
@@ -201,7 +201,7 @@ test("A key that changes from a stream to a task retires the stream first", asyn
         fail: () => "tick",
       })
   })
-  const running = actor(m).start()
+  const running = f.actor(m).start()
   running.send("replace")
   expect(calls).toEqual(["closed", "download"])
   await running.waitForStep(({ step }) => "state" in step && step.state.n === 42)
@@ -211,16 +211,22 @@ test("A key that changes from a stream to a task retires the stream first", asyn
 
 test("An invalid state delay leaves the previous snapshot, its resources and its waiters intact", async () => {
   const starts: string[] = []
-  const m = machine<{
+  const m = f.machine<{
     state: { _tag: "waiting" } | { _tag: "retry"; delay: number }
     event: { _tag: "retry"; delay: number }
   }>()({
     initial: { _tag: "waiting" },
     states: {
       waiting: { to: ["retry"], on: { retry: (_, { delay }) => ({ _tag: "retry", delay }) } },
-      retry: { to: ["waiting"], after: { ms: (s) => s.delay, to: () => ({ _tag: "waiting" }) } },
+      retry: {
+        to: ["waiting"],
+        use: f.after(
+          (s) => s.delay,
+          () => ({ _tag: "waiting" }),
+        ),
+      },
     },
-    work: (state, { run }) => {
+    use: f.work((state, { run }) => {
       if (state._tag === "waiting")
         run("wait", () => {
           starts.push("start")
@@ -228,9 +234,9 @@ test("An invalid state delay leaves the previous snapshot, its resources and its
             starts.push("stop")
           }
         })
-    },
+    }),
   })
-  const running = actor(m, { clock: manualClock() }).start()
+  const running = f.actor(m, { clock: manualClock() }).start()
   const next = running.waitFor("retry")
   expect(() => running.send({ _tag: "retry", delay: -1 })).toThrow(RangeError)
   expect(running.get()).toEqual(m.initial)
@@ -244,7 +250,7 @@ test("An invalid state delay leaves the previous snapshot, its resources and its
 test("Synchronous startup can leave and return to the same snapshot with one stream per visit", () => {
   const home = { _tag: "home" } as const
   const calls: string[] = []
-  const m = machine<{
+  const m = f.machine<{
     state: typeof home | { _tag: "away" }
     event: { _tag: "leave" } | { _tag: "back" }
   }>()({
@@ -253,7 +259,7 @@ test("Synchronous startup can leave and return to the same snapshot with one str
       home: { to: ["away"], on: { leave: () => ({ _tag: "away" }) } },
       away: { to: ["home"], on: { back: () => home } },
     },
-    work: (s, { run }) => {
+    use: f.work((s, { run }) => {
       if (s._tag === "away") {
         run("return", ({ send }) => send("back"))
         return
@@ -268,15 +274,15 @@ test("Synchronous startup can leave and return to the same snapshot with one str
           calls.push("stop")
         }
       })
-    },
+    }),
   })
-  const running = actor(m).start()
+  const running = f.actor(m).start()
   running.stop()
   expect(calls).toEqual(["enter", "start", "stop", "enter", "start", "stop"])
 })
 
 test("An already aborted wait rejects even if the actor already has the requested state", async () => {
-  const running = actor(counter(() => {}))
+  const running = f.actor(counter(() => {}))
   const error = new Error("cancelled")
   await expect(running.waitFor("count", { signal: AbortSignal.abort(error) })).rejects.toBe(error)
 })
@@ -284,7 +290,7 @@ test("An already aborted wait rejects even if the actor already has the requeste
 test("Timing and drain budgets reject non-progressing numeric inputs", () => {
   for (const maxSteps of [0, -1, 0.1, NaN]) {
     expect(() =>
-      actor(
+      f.actor(
         counter(() => {}),
         { maxSteps },
       ),
@@ -292,16 +298,16 @@ test("Timing and drain budgets reject non-progressing numeric inputs", () => {
   }
   expect(() => manualClock().advance(Number.MAX_VALUE)).toThrow(RangeError)
   const m = counter((_, { after }) => after("bad", { ms: Number.MAX_VALUE, event: "tick" }))
-  expect(() => actor(m).start()).toThrow(RangeError)
+  expect(() => f.actor(m).start()).toThrow(RangeError)
 })
 
 test("Only a live synchronous work projection can declare jobs with finite keys", () => {
-  let late: Work<Event>["run"] | undefined
+  let late: f.Work<Event>["run"] | undefined
   const m = counter((state, { run }) => {
     late = run
     if (state.n) run(Infinity, () => {})
   })
-  const running = actor(m).start()
+  const running = f.actor(m).start()
   expect(() => late?.("late", () => {})).toThrow(/synchronously/)
   expect(() => running.send("tick")).toThrow(/finite number/)
   expect(running.get().n).toBe(0)
@@ -316,7 +322,7 @@ test("Tasks receive only the invoke scope, even when the actor owns a clock", as
       fail: () => "replace",
     }),
   )
-  const running = actor(m, { clock: manualClock() }).start()
+  const running = f.actor(m, { clock: manualClock() }).start()
   expect(await shape.promise).toEqual(["signal"])
   running.stop()
 })
@@ -339,7 +345,7 @@ test("A synchronous send during startup cannot mask a thrown error or outrun cle
         calls.push("replaced")
       })
   })
-  const running = actor(m, { onError: (e) => errors.push(e) })
+  const running = f.actor(m, { onError: (e) => errors.push(e) })
   const off = running.subscribe(() => {})
   expect(errors).toEqual([error])
   expect(calls).toEqual(["released", "replaced"])
@@ -369,15 +375,17 @@ test("A failed clock read during an update leaves the same deadline eligible for
   const m = counter(({ n }, { after }) => {
     if (n) after("alarm", { at: 5, event: "replace" })
   })
-  const running = actor(m, {
-    clock: {
-      schedule: clock.schedule,
-      now: () => {
-        if (!available) throw new Error("clock offline")
-        return clock.now()
+  const running = f
+    .actor(m, {
+      clock: {
+        schedule: clock.schedule,
+        now: () => {
+          if (!available) throw new Error("clock offline")
+          return clock.now()
+        },
       },
-    },
-  }).start()
+    })
+    .start()
   expect(() => running.send("tick")).toThrow("clock offline")
   available = true
   running.send("tick")
@@ -393,7 +401,7 @@ test.each(["state", "keyed"])(
     let offline = true
     const starts: string[] = []
     const steps: string[] = []
-    const m = machine<{
+    const m = f.machine<{
       state: { _tag: "idle" } | { _tag: "waiting" } | { _tag: "done" }
       event: { _tag: "begin" } | { _tag: "ready" } | { _tag: "retry" } | { _tag: "finish" }
     }>()({
@@ -403,31 +411,33 @@ test.each(["state", "keyed"])(
         waiting: {
           to: "done",
           on: { retry: (s) => s, finish: "done" },
-          after: { ms: kind === "state" ? 5 : undefined, to: "done" },
+          use: f.after(kind === "state" ? 5 : undefined, "done"),
         },
         done: {},
       },
-      work: (s, { run, after }) => {
+      use: f.work((s, { run, after }) => {
         if (s._tag !== "waiting") return
         run("source", ({ send }) => send("ready"))
         if (kind === "keyed") after("timeout", { ms: 5, event: "finish" })
         run("stream", () => {
           starts.push("stream")
         })
-      },
+      }),
     })
-    const running = actor(m, {
-      clock: {
-        now: clock.now,
-        schedule: (ms, fire) => {
-          if (offline) throw new Error("offline")
-          return clock.schedule(ms, fire)
+    const running = f
+      .actor(m, {
+        clock: {
+          now: clock.now,
+          schedule: (ms, fire) => {
+            if (offline) throw new Error("offline")
+            return clock.schedule(ms, fire)
+          },
         },
-      },
-      onStep: ({ trigger }) => {
-        if (trigger._tag === "event") steps.push(trigger.event._tag)
-      },
-    }).start()
+        onStep: ({ trigger }) => {
+          if (trigger._tag === "event") steps.push(trigger.event._tag)
+        },
+      })
+      .start()
 
     expect(() => running.send("begin")).toThrow("offline")
     expect(running.get()._tag).toBe("waiting")

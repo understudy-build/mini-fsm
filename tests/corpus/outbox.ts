@@ -1,6 +1,4 @@
-import { withWork, work, type Emit } from "../../src/work.ts"
-
-const machine = withWork({ work })
+import * as f from "../../src/index.ts"
 
 // communications/outbox.md. IDs identify local attempts, never remote delivery.
 export type Draft = {
@@ -26,7 +24,7 @@ type Outbox = {
 }
 
 // Both undo and post failures restore in order, once that conversation drains.
-const release = (state: Outbox, emit: Emit<Restore>): Outbox => {
+const release = (state: Outbox, emit: f.Emit<Restore>): Outbox => {
   const busy = new Set(state.posts.map(({ draft }) => draft.conversation))
   const waiting: Array<Restore> = []
   for (const restore of state.waiting) {
@@ -36,7 +34,7 @@ const release = (state: Outbox, emit: Emit<Restore>): Outbox => {
   return { ...state, waiting }
 }
 
-export const outbox = machine<{
+export const outbox = f.machine<{
   state: Outbox
   event:
     | { readonly _tag: "hold"; readonly draft: Draft }
@@ -123,7 +121,7 @@ export const outbox = machine<{
       },
     },
   },
-  work: ({ held, posts }, { run, after, task }) => {
+  use: f.work(({ held, posts }, { run, after, task }) => {
     if (held.length > 0) {
       run("undo", ({ signal, send }) => {
         window.addEventListener("beforeunload", (event) => event.preventDefault(), { signal })
@@ -155,5 +153,5 @@ export const outbox = machine<{
         fail: (error) => ({ _tag: "settle", id, result: { _tag: "failed", error } }),
       })
     }
-  },
+  }),
 })

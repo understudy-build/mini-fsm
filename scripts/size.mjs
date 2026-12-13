@@ -7,8 +7,7 @@ import { rolldown } from "rolldown"
 import manifest from "../package.json" with { type: "json" }
 
 // Re-exporting the selected names keeps the API live without counting application code.
-const bundle = async (file, features) => {
-  const names = features ? `{ actor, withWork, ${features.join(", ")} }` : "*"
+const bundle = async (file, names) => {
   const build = await rolldown({
     input: "consumer",
     platform: "neutral",
@@ -40,31 +39,50 @@ const bundle = async (file, features) => {
 
 // Measure the built package, including shared chunks. Also inspect the source graph
 // because tsdown can put several independent implementations in one output file.
-const modules = { after: "after", invoke: "invoke", work: "reconcile", effect: "effect" }
-const measure = async (entry, features) => {
-  const file = manifest.exports[entry].default
-  const chunk = await bundle(file, features)
-  if (features) {
-    const kept = chunk.modules[resolve(file)].renderedExports.filter((name) =>
-      Object.hasOwn(modules, name),
-    )
-    deepStrictEqual(new Set(kept), new Set(features))
-    const source = await bundle("src/work.ts", features)
-    const included = Object.keys(modules).filter(
-      (name) => source.modules[resolve(`src/${modules[name]}.ts`)]?.renderedLength,
-    )
-    deepStrictEqual(new Set(included), new Set(features))
-  }
+const modules = {
+  after: "after",
+  invoke: "invoke",
+  work: "reconcile",
+  effect: "effect",
+  effects: "effect",
+}
+const coreNames = [
+  "actor",
+  "machine",
+  "match",
+  "matches",
+  "ActorStopped",
+  "IllegalTransition",
+  "StepLimit",
+]
+const measure = async (label, names) => {
+  const selection = names ? `{ ${names.join(", ")} }` : "*"
+  const chunk = await bundle(manifest.exports["."].default, selection)
+  // Account for every runtime export, including new ones added in future releases.
+  deepStrictEqual(
+    new Set(chunk.exports),
+    new Set(names ?? [...coreNames, ...Object.keys(modules)]),
+    label,
+  )
+  const source = await bundle("src/index.ts", selection)
+  const expected = new Set(
+    (names ?? Object.keys(modules))
+      .filter((name) => Object.hasOwn(modules, name))
+      .map((name) => modules[name]),
+  )
+  const included = Object.values(modules).filter(
+    (name) => source.modules[resolve(`src/${name}.ts`)]?.renderedLength,
+  )
+  deepStrictEqual(new Set(included), expected, label)
   const gzip = gzipSync(chunk.code).length
-  const label = features ? features.join(" + ") : entry
   return { label, gzip, bytes: Buffer.byteLength(chunk.code) }
 }
 
 const [core, ...entries] = await Promise.all([
-  measure("."),
-  ...Object.keys(modules).map((name) => measure("./work", [name])),
-  measure("./work", ["after", "invoke"]),
-  measure("./work"),
+  measure("core", coreNames),
+  ...Object.keys(modules).map((name) => measure(name, ["actor", "machine", name])),
+  measure("after + invoke", ["actor", "machine", "after", "invoke"]),
+  measure("all exports"),
 ])
 for (const { label, gzip, bytes } of [core, ...entries]) {
   console.log(`${label}  ${bytes} B minified  ${gzip} B gzipped`)

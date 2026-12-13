@@ -58,15 +58,11 @@ export type LooseEffect<S extends Tagged, E extends Tagged, R> =
   | LooseEffectFn<S, E, R>
   | LooseEffectConfig<S, E, R>
 
-export type LooseNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
-  readonly detached?: boolean
+export type LooseNode<S extends Tagged, E extends Tagged, O extends Tagged> = {
+  readonly detached?: boolean | undefined
   readonly to?: string | ReadonlyArray<string>
   readonly on?: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
-  readonly invoke?: (
-    task: (cfg: LooseInvoke<S, O, R>) => LooseInvoke<S, O, R>,
-  ) => LooseInvoke<S, O, R>
-  readonly after?: LooseAfter<S, O>
-  readonly effect?: LooseEffect<S, E, R>
+  readonly use?: unknown
 }
 
 export type LooseScoped<S extends Tagged, E extends Tagged, O extends Tagged> = {
@@ -82,11 +78,9 @@ export type LooseScopedEffect<S extends Tagged, E extends Tagged, R> = {
 }
 
 export type CompiledNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
-  readonly detached?: boolean
+  readonly detached?: boolean | undefined
   readonly to: ReadonlyArray<string>
-  readonly on: Readonly<
-    Record<string, ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined>
-  >
+  readonly on: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
   readonly invoke?: LooseInvoke<S, O, R> | undefined
   readonly after?: LooseAfter<S, O> | undefined
   readonly effect?: LooseEffectConfig<S, E, R> | undefined

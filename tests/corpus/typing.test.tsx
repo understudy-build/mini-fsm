@@ -4,15 +4,13 @@ import { StrictMode } from "react"
 import { afterEach, expect, test } from "vitest"
 
 import { useMachine } from "../../src/adapters/react.ts"
+import * as f from "../../src/index.ts"
 import { manualClock } from "../../src/verify.ts"
-import { actor, withWork, after, work, type DepsOf } from "../../src/work.ts"
-
-const machine = withWork({ after, work })
 
 afterEach(cleanup)
 
 // communications/typing.md. The signal spans a burst. Only the inactivity timer restarts.
-const sender = machine<{
+const sender = f.machine<{
   state: { _tag: "idle" } | { _tag: "typing" }
   event: { _tag: "input" }
   deps: { announce: (signal: "start" | "stop") => Promise<void> }
@@ -23,19 +21,19 @@ const sender = machine<{
     typing: {
       to: ["idle"],
       on: { input: () => ({ _tag: "typing" }) },
-      after: { resetOn: "input", ms: 3_000, to: () => ({ _tag: "idle" }) },
+      use: f.after({ resetOn: "input", ms: 3_000, to: () => ({ _tag: "idle" }) }),
     },
   },
-  work: (s, { run }) => {
+  use: f.work((s, { run }) => {
     if (s._tag === "typing")
       run("presence", ({ deps }) => {
         void deps.announce("start").catch(() => {})
         return () => deps.announce("stop").catch(() => {})
       })
-  },
+  }),
 })
 
-const compose = (service?: DepsOf<typeof sender>["announce"]) => {
+const compose = (service?: f.DepsOf<typeof sender>["announce"]) => {
   const clock = manualClock()
   const signals: string[] = []
   const Editor = () => {
@@ -121,7 +119,7 @@ test("Restore. Programmatic changes produce no keyboard announcements", () => {
 })
 
 // widget/typing.md. Human and automated activity can overlap.
-const receiver = machine<{
+const receiver = f.machine<{
   state: {
     _tag: "chat"
     bottom: boolean
@@ -152,11 +150,11 @@ const receiver = machine<{
         automatedReply: (s) => ({ ...s, last: "agent", automated: false }),
         read: (s) => ({ ...s, bottom: false }),
       },
-      after: {
+      use: f.after({
         resetOn: "typing",
         ms: (s) => (s.human ? 4_000 : undefined),
         to: (s) => ({ ...s, human: false }),
-      },
+      }),
     },
   },
 })
@@ -164,10 +162,12 @@ const receiver = machine<{
 const read = () => {
   const clock = manualClock()
   const scrolls: string[] = []
-  const running = actor(receiver, {
-    clock,
-    onOutput: (output) => scrolls.push(output.behavior),
-  }).start()
+  const running = f
+    .actor(receiver, {
+      clock,
+      onOutput: (output) => scrolls.push(output.behavior),
+    })
+    .start()
   return { clock, scrolls, ...running }
 }
 

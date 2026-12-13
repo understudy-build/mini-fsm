@@ -5,13 +5,11 @@ import { createRenderEffect, createRoot, flush } from "solid-js"
 import { afterEach, expect, test, vi } from "vitest"
 
 import { createActor, createMachine } from "../../src/adapters/solid.ts"
+import * as f from "../../src/index.ts"
 import { createPersister } from "../../src/persist.ts"
-import { actor, withWork, after, invoke } from "../../src/work.ts"
 import { searchMachine } from "../search.ts"
 import { CartZod, cartMachine } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
-
-const machine = withWork({ after, invoke })
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -46,7 +44,7 @@ test("tracks state and aborts the request in flight on dispose", async () => {
 })
 
 test("`createActor` binds an existing shared actor", () => {
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
   const root = createRoot((dispose) => {
     const { state, send, can } = createActor(shared)
     return { state, send, can, dispose }
@@ -139,7 +137,7 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
   vi.useFakeTimers()
   const deferred = Promise.withResolvers<string>()
   const outputs: Array<string> = []
-  const m = machine<{
+  const m = f.machine<{
     state:
       | { readonly _tag: "idle" }
       | { readonly _tag: "loading" }
@@ -153,17 +151,16 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
       idle: { to: "loading", on: { go: "loading" } },
       loading: {
         to: "done",
-        invoke: (task) =>
-          task({
-            run: (_, { deps }) => deps.load(),
-            done: (_, text, emit) => {
-              emit({ _tag: "loaded", text })
-              return { _tag: "done", text }
-            },
-            fail: () => ({ _tag: "done", text: "err" }),
-          }),
+        use: f.invoke({
+          run: (_, { deps }) => deps.load(),
+          done: (_, text, emit) => {
+            emit({ _tag: "loaded", text })
+            return { _tag: "done", text }
+          },
+          fail: () => ({ _tag: "done", text: "err" }),
+        }),
       },
-      done: { to: "idle", after: { ms: 500, to: "idle" } },
+      done: { to: "idle", use: f.after(500, "idle") },
     },
   })
 
@@ -212,7 +209,7 @@ test("`createMachine` exposes `actor` for `waitFor` and `stop`, and `createActor
   root.dispose()
 
   // `createActor` with `select` skips unrelated downstream computations.
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
   const seen: Array<string> = []
   const selRoot = createRoot((dispose) => {
     const { state: tag } = createActor(shared, (s) => s._tag)

@@ -1,4 +1,5 @@
 import type { Tagged, Variant } from "./match.ts"
+import type { MachineUse, StateUse } from "./use.ts"
 
 /** Tags whose union member requires no properties other than `_tag`. */
 export type BareTag<U extends Tagged> = {
@@ -232,7 +233,7 @@ export type OutputHandler<O extends Tagged> =
   | ((output: O, meta: OutputMeta) => void)
   | { readonly [K in O["_tag"]]: (output: Variant<O, K>, meta: OutputMeta) => void }
 
-type AllowedReturn<S extends Tagged, Allowed extends S["_tag"]> =
+export type AllowedReturn<S extends Tagged, Allowed extends S["_tag"]> =
   | Variant<S, Allowed>
   | (BareTag<S> & Allowed)
   | undefined
@@ -250,16 +251,16 @@ type StateHandler<
       ? (state: Variant<S, K>, event: Variant<E, T>) => AllowedReturn<S, Allowed>
       : (state: Variant<S, K>, event: Variant<E, T>, emit: Emit<O>) => AllowedReturn<S, Allowed>)
 
-type AfterHandler<
+// Keep the handler's actual destination for checking against the owning state's graph.
+type ActivityHandler<
   S extends Tagged,
-  O extends Tagged,
   K extends S["_tag"],
-  Allowed extends S["_tag"],
+  O extends Tagged,
+  Args extends unknown[],
+  T,
 > =
-  | (BareTag<S> & Allowed)
-  | ([O] extends [never]
-      ? (state: Variant<S, K>) => AllowedReturn<S, Allowed>
-      : (state: Variant<S, K>, emit: Emit<O>) => AllowedReturn<S, Allowed>)
+  | (T & BareTag<S>)
+  | ((state: Variant<S, K>, ...args: [O] extends [never] ? Args : [...Args, emit: Emit<O>]) => T)
 
 export type AfterConfig<
   S extends Tagged,
@@ -267,39 +268,17 @@ export type AfterConfig<
   O extends Tagged,
   K extends S["_tag"],
   Allowed extends S["_tag"],
+  To extends AllowedReturn<S, Allowed> = AllowedReturn<S, Allowed>,
 > = {
   /** Delay in milliseconds, static (`undefined` / `Infinity` skips) or derived from the entered state. */
   readonly ms: number | undefined | ((state: Variant<S, K>) => number | undefined)
   /** Transition (or bare target tag) to run when the timer fires. */
-  readonly to: AfterHandler<S, O, K, Allowed>
+  readonly to: ActivityHandler<S, K, O, [], To>
   /** When `key` changes on a same-tag update, the timer resets. */
   readonly key?: (state: Variant<S, K>) => unknown
   /** Events whose accepted same-tag step resets the timer (`"*"` for any same-tag event). */
   readonly resetOn?: ResetOn<E>
 }
-
-type InvokeDone<
-  S extends Tagged,
-  K extends S["_tag"],
-  Allowed extends S["_tag"],
-  O extends Tagged,
-  A,
-> =
-  | (BareTag<S> & Allowed)
-  | ([O] extends [never]
-      ? (state: Variant<S, K>, result: NoInfer<A>) => AllowedReturn<S, Allowed>
-      : (state: Variant<S, K>, result: NoInfer<A>, emit: Emit<O>) => AllowedReturn<S, Allowed>)
-
-type InvokeFail<
-  S extends Tagged,
-  K extends S["_tag"],
-  Allowed extends S["_tag"],
-  O extends Tagged,
-> =
-  | (BareTag<S> & Allowed)
-  | ([O] extends [never]
-      ? (state: Variant<S, K>, error: unknown) => AllowedReturn<S, Allowed>
-      : (state: Variant<S, K>, error: unknown, emit: Emit<O>) => AllowedReturn<S, Allowed>)
 
 export type InvokeConfig<
   S extends Tagged,
@@ -309,10 +288,12 @@ export type InvokeConfig<
   O extends Tagged,
   R,
   A,
+  Done extends AllowedReturn<S, Allowed> = AllowedReturn<S, Allowed>,
+  Fail extends AllowedReturn<S, Allowed> = AllowedReturn<S, Allowed>,
 > = {
   readonly run: (state: Variant<S, K>, scope: InvokeScope<R>) => Promise<A>
-  readonly done: InvokeDone<S, K, Allowed, O, A>
-  readonly fail: InvokeFail<S, K, Allowed, O>
+  readonly done: ActivityHandler<S, K, O, [result: NoInfer<A>], Done>
+  readonly fail: ActivityHandler<S, K, O, [error: unknown], Fail>
   /** When `key` changes on a same-tag `on` update, the in-flight invoke aborts and restarts. */
   readonly key?: (state: Variant<S, K>) => unknown
   /** Events whose accepted same-tag step aborts and restarts the in-flight invoke (`"*"` for any). */
@@ -322,15 +303,6 @@ export type InvokeConfig<
 export type InvokeDef<A> = {
   readonly [invokeResultBrand]: () => A
 }
-
-export type InvokeBuilder<
-  S extends Tagged,
-  K extends S["_tag"],
-  Allowed extends S["_tag"],
-  E extends Tagged,
-  O extends Tagged,
-  R,
-> = <A>(config: InvokeConfig<S, K, Allowed, E, O, R, A>) => InvokeDef<A>
 
 export type EffectFn<S extends Tagged, E extends Tagged, R = never> = (
   state: S,
@@ -389,15 +361,7 @@ export type ScopedMap<S extends Tagged, E extends Tagged> = {
 
 export type ScopedEffectMap<S extends Tagged> = Readonly<Record<string, ScopedFrom<S>>>
 
-type Node<
-  S extends Tagged,
-  E extends Tagged,
-  O extends Tagged,
-  R,
-  K extends S["_tag"],
-  To,
-  InvBox,
-> = {
+type Node<S extends Tagged, E extends Tagged, O extends Tagged, K extends S["_tag"], To> = {
   /** The other states this one may move to. Omit or pass `[]` for a final state. */
   readonly to?: To & ToInput<S, K>
   /** Keep active work alive without subscribers until the machine leaves detached states. */
@@ -411,32 +375,7 @@ type Node<
   readonly on?: {
     readonly [T in E["_tag"]]?: StateHandler<S, E, O, K, K | ToTags<NoInfer<To>>, T>
   }
-  /** Optional declarative timer scoped to being in this state. Can coexist with `invoke` or `effect`. */
-  readonly after?: AfterConfig<S, E, O, K, K | ToTags<NoInfer<To>>>
-} & (
-  | {
-      readonly invoke?: never
-      readonly effect?: never
-    }
-  | {
-      /**
-       * Single-shot async work scoped to this state. Settling runs `done` or `fail` through the
-       * state that started it, dropping late settlements once the state is exited. Mutually
-       * exclusive with per-state `effect`.
-       */
-      readonly invoke: (task: InvokeBuilder<S, K, K | ToTags<NoInfer<To>>, E, O, R>) => InvBox
-      readonly effect?: never
-    }
-  | {
-      readonly invoke?: never
-      /**
-       * Multi-event ongoing activity (such as a stream, upload progress, WebSocket, or observer).
-       * Runs on enter/restore once subscribed, aborts `signal` on exit or idle teardown, and
-       * reports events via `send`. Mutually exclusive with per-state `invoke`.
-       */
-      readonly effect: EffectDef<Variant<S, K>, E, R>
-    }
-)
+}
 
 // Presence-based extraction: only keys whose inferred value is an `InvokeDef<A>` are kept,
 // so `Promise<any>`, `Promise<unknown>`, `Promise<void>`, and `Promise<never>` are all preserved accurately.
@@ -444,13 +383,15 @@ export type ExtractInvokes<S extends Tagged, Inv> = {
   readonly [
     K in keyof Inv & S["_tag"] as 0 extends 1 & Inv[K]
       ? never
-      : [Inv[K]] extends [InvokeDef<infer _>]
-        ? K
-        : never
+      : [Inv[K]] extends [never]
+        ? never
+        : [Inv[K]] extends [InvokeDef<infer _>]
+          ? K
+          : never
   ]: Inv[K] extends InvokeDef<infer A> ? A : never
 }
 
-type FromTags<S extends Tagged, Entry> = Entry extends "*"
+export type FromTags<S extends Tagged, Entry> = Entry extends "*"
   ? S["_tag"]
   : Entry extends ReadonlyArray<S["_tag"]>
     ? Entry[number]
@@ -464,11 +405,11 @@ export type Definition<
   G extends GraphInput<S>,
   F extends ScopedMap<S, E>,
   Inv extends { readonly [K in S["_tag"]]?: unknown },
-  A extends ScopedEffectMap<S> = EmptyRecord,
+  Spec = { state: S; event: E; output: O; deps: R },
 > = {
   readonly initial: StateInput<S>
-  /** Pure projection of the work this snapshot owns, across any number of states. */
-  readonly work?: (state: S, work: Work<E, R>) => undefined
+  /** Keyed work or shared effects, or a pair containing one of each. */
+  readonly use?: MachineUse<Spec>
   /**
    * Shared handlers scoped to an explicit `from` list of state tags (or `"*"` for all states).
    * A state's own `on` overrides a scoped handler for the same event. Return `undefined` to refuse.
@@ -479,40 +420,13 @@ export type Definition<
       readonly handle: ScopedHandle<S, E, O, NormalizeGraph<S, G>, FromTags<S, F[T]>, T>
     }
   }
-  /**
-   * Ongoing effects scoped to a subset of states (or `"*"` for all states). Start when entering
-   * `from` while subscribed, stay alive across transitions within `from` (unless `key` changes),
-   * and abort when leaving `from`, on idle teardown, or on `actor.stop()`. Coexists with
-   * per-state `invoke` and `effect`.
-   */
-  readonly effect?: {
-    readonly [Name in keyof A]: {
-      readonly from: A[Name]
-      readonly start: EffectFn<Variant<S, FromTags<S, NoInfer<A[Name]>>>, E, R>
-      readonly catch?: (error: unknown) => EventInput<E>
-      /** When `key` changes across transitions inside `from`, the scoped effect aborts and restarts. */
-      readonly key?: (state: Variant<S, FromTags<S, NoInfer<A[Name]>>>) => unknown
-    }
-  }
   /** Every state tag must appear, so adding a state to the union fails the build until it is handled. */
   readonly states: {
-    readonly [K in keyof G & S["_tag"]]: Node<
-      S,
-      E,
-      O,
-      R,
-      K,
-      G[K],
-      // oxlint-disable-next-line typescript/no-explicit-any
-      K extends keyof Inv
-        ? Inv[K] extends InvokeDef<any>
-          ? Inv[K]
-          : InvokeDef<any>
-        : InvokeDef<any>
-    >
+    readonly [K in keyof G & S["_tag"]]: Node<S, E, O, K, G[K]>
   } & {
-    readonly [K in keyof Inv & S["_tag"]]?: {
-      readonly invoke?: (...args: ReadonlyArray<never>) => Inv[K]
+    readonly [K in keyof Inv & S["_tag"]]: {
+      /** A timer, a request or a stream. Pair a timer with either of the other two. */
+      readonly use?: StateUse<Spec, K, K | ToTags<NoInfer<G[K]>>, Inv[K]>
     }
   }
 }

@@ -6,13 +6,11 @@ import { renderToString } from "react-dom/server"
 import { afterEach, expect, test, vi } from "vitest"
 
 import { useActor, useMachine } from "../../src/adapters/react.ts"
+import * as f from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
-import { actor, withWork, effect, invoke, work, type Actor } from "../../src/work.ts"
 import { searchMachine, type State } from "../search.ts"
 import { CartZod, cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
-
-const machine = withWork({ effect, invoke, work })
 
 afterEach(() => {
   cleanup()
@@ -73,7 +71,7 @@ test("StrictMode remount aborts the first request and keeps the second", async (
   expect(screen.queryByRole("alert")).toBeNull()
 })
 
-const checkoutMachine = machine<{
+const checkoutMachine = f.machine<{
   state: Cart
   event: CartEvent
   output: CartOutput
@@ -101,12 +99,11 @@ const checkoutMachine = machine<{
     },
     paying: {
       to: "paid",
-      invoke: (task) =>
-        task({
-          run: (_, { deps }) => deps.charge(),
-          done: "paid",
-          fail: "paid",
-        }),
+      use: f.invoke({
+        run: (_, { deps }) => deps.charge(),
+        done: "paid",
+        fail: "paid",
+      }),
     },
     paid: {},
   },
@@ -170,7 +167,7 @@ test("inline `deps` and `onOutput` map stay fresh across re-renders without `use
   expect(second).toEqual(["toast: Paying", "track: pay", "charge"])
 })
 
-const AddButton = ({ target }: { target: Actor<Cart, CartEvent> }) => {
+const AddButton = ({ target }: { target: f.Actor<Cart, CartEvent> }) => {
   const { send } = useActor(target)
   return (
     <button type="button" onClick={() => send({ _tag: "add" })}>
@@ -179,7 +176,7 @@ const AddButton = ({ target }: { target: Actor<Cart, CartEvent> }) => {
   )
 }
 
-const Summary = ({ target }: { target: Actor<Cart, CartEvent> }) => {
+const Summary = ({ target }: { target: f.Actor<Cart, CartEvent> }) => {
   const { state, can } = useActor(target)
   return (
     <div>
@@ -192,7 +189,7 @@ const Summary = ({ target }: { target: Actor<Cart, CartEvent> }) => {
 }
 
 test("`useActor` shares one actor across components without a Provider", () => {
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
 
   render(
     <StrictMode>
@@ -294,27 +291,27 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
   const metas: Array<{ readonly tag: string; readonly subscribed: boolean }> = []
   const scopedSignals: Array<AbortSignal> = []
   let capturedActor:
-    | Actor<
+    | f.Actor<
         { readonly _tag: "idle" } | { readonly _tag: "saving" } | { readonly _tag: "done" },
         { readonly _tag: "save" },
         { readonly _tag: "notice"; readonly kind: string }
       >
     | undefined
 
-  const saveMachine = machine<{
+  const saveMachine = f.machine<{
     state: { readonly _tag: "idle" } | { readonly _tag: "saving" } | { readonly _tag: "done" }
     event: { readonly _tag: "save" }
     output: { readonly _tag: "notice"; readonly kind: string }
   }>()({
     initial: "idle",
-    effect: {
+    use: f.effects({
       session: {
         from: ["idle", "saving"],
         start: (_, { signal }) => {
           scopedSignals.push(signal)
         },
       },
-    },
+    }),
     states: {
       idle: {
         to: "saving",
@@ -328,15 +325,14 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
       saving: {
         to: "done",
         detached: true,
-        invoke: (task) =>
-          task({
-            run: () => deferred.promise,
-            done: (_, __, emit) => {
-              emit({ _tag: "notice", kind: "finished" })
-              return "done"
-            },
-            fail: "done",
-          }),
+        use: f.invoke({
+          run: () => deferred.promise,
+          done: (_, __, emit) => {
+            emit({ _tag: "notice", kind: "finished" })
+            return "done"
+          },
+          fail: "done",
+        }),
       },
       done: {},
     },
@@ -391,26 +387,26 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
 })
 
 test("`useActor` with `select` skips unrelated updates, tracks captured props and actor swaps, and keeps `can` stable across unrelated renders", () => {
-  const actorA = actor(cartMachine, { onOutput: () => {} })
-  const actorB = actor(cartMachine, { initial: { _tag: "paying", items: 3 }, onOutput: () => {} })
+  const actorA = f.actor(cartMachine, { onOutput: () => {} })
+  const actorB = f.actor(cartMachine, { initial: { _tag: "paying", items: 3 }, onOutput: () => {} })
   let tagRenders = 0
   let derivedRenders = 0
   const seenCans: Array<unknown> = []
 
-  const TagBadge = ({ target, prefix }: { target: Actor<Cart, CartEvent>; prefix: string }) => {
+  const TagBadge = ({ target, prefix }: { target: f.Actor<Cart, CartEvent>; prefix: string }) => {
     tagRenders += 1
     const { state: label } = useActor(target, (s) => `${prefix}:${s._tag}`)
     return <p>tag:{label}</p>
   }
 
-  const DerivedView = ({ target }: { target: Actor<Cart, CartEvent> }) => {
+  const DerivedView = ({ target }: { target: f.Actor<Cart, CartEvent> }) => {
     derivedRenders += 1
     // Inline selector returning a new object must NOT trigger a `useSyncExternalStore` render loop.
     const { state } = useActor(target, (s) => ({ tag: s._tag }))
     return <p>derived:{state.tag}</p>
   }
 
-  const CanTracker = ({ target, tick }: { target: Actor<Cart, CartEvent>; tick: number }) => {
+  const CanTracker = ({ target, tick }: { target: f.Actor<Cart, CartEvent>; tick: number }) => {
     const { can } = useActor(target)
     seenCans.push(can)
     return <p>tick:{tick}</p>
@@ -487,14 +483,14 @@ test("A layout effect can wait for the saved tag before React subscribes", async
   await expect(waiting).resolves.toEqual({ _tag: "paid" })
 })
 
-const updates = machine<{
+const updates = f.machine<{
   state: { _tag: "online" }
   event: never
   deps: { stream: Promise<void> }
 }>()({
   initial: { _tag: "online" },
   states: { online: { to: [] } },
-  work: (_, { run }) => run("updates", ({ deps }) => deps.stream),
+  use: f.work((_, { run }) => run("updates", ({ deps }) => deps.stream)),
 })
 
 test("An existing subscription reports its failure to the latest committed error handler", async () => {

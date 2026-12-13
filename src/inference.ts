@@ -105,7 +105,9 @@ type ForEvent<
       ? SharedOutcome<S, O, K, Shared["on"][T]>
       : Step<S, O>
 
-export type Inferred<
+// Keep this signature named and exported. Otherwise declaration emit must inline
+// every handler branch when a consumer exports a machine or its transition.
+export type Transition<
   S extends Tagged,
   E extends Tagged,
   O,
@@ -113,19 +115,17 @@ export type Inferred<
   Local,
   Shared,
   Overrides,
-> = {
-  readonly transition: <Current extends S, const T extends E["_tag"]>(
-    state: Current,
-    event: EventInput<E> & (T | { readonly _tag: T }),
-  ) => Current extends S
-    ? ForEvent<
-        Variant<S, Current["_tag"] | G[Current["_tag"]][number]>,
-        O,
-        Current["_tag"],
-        T,
-        Local[Current["_tag"] & keyof Local],
-        Shared,
-        Overrides[Current["_tag"] & keyof Overrides]
-      >
-    : never
-}
+> = <Current extends S, const T extends E["_tag"]>(
+  state: Current,
+  event: EventInput<E> & (T | { readonly _tag: T }),
+) => Current extends S
+  ? ForEvent<
+      Variant<S, Current["_tag"] | G[Current["_tag"]][number]>,
+      O,
+      Current["_tag"],
+      T,
+      Local[Current["_tag"] & keyof Local],
+      Shared,
+      Overrides[Current["_tag"] & keyof Overrides]
+    >
+  : never

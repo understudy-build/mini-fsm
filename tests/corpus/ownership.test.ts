@@ -1,17 +1,15 @@
 import { expect, test } from "vitest"
 
+import * as f from "../../src/index.ts"
 import { manualClock } from "../../src/verify.ts"
-import { actor, withWork, after, work, type Cleanup, type DepsOf } from "../../src/work.ts"
-
-const machine = withWork({ after, work })
 
 // original/supervision/watchers.md
 type Board = { readonly game: string; readonly score: number }
-const dashboard = machine<{
+const dashboard = f.machine<{
   state: { _tag: "live"; boards: readonly Board[] }
   event: { _tag: "show"; games: readonly string[] }
   internal: { _tag: "score"; game: string; score: number }
-  deps: { watch: (game: string, update: (score: number) => void) => Cleanup | Promise<Cleanup> }
+  deps: { watch: (game: string, update: (score: number) => void) => f.Cleanup | Promise<f.Cleanup> }
 }>()({
   initial: {
     _tag: "live",
@@ -35,13 +33,13 @@ const dashboard = machine<{
       },
     },
   },
-  work: ({ boards }, { run }) => {
+  use: f.work(({ boards }, { run }) => {
     for (const { game } of boards) {
       run(game, ({ deps, send }) =>
         deps.watch(game, (score) => send({ _tag: "score", game, score })),
       )
     }
-  },
+  }),
 })
 
 const games = (...ids: string[]) => ({ _tag: "show" as const, games: ids })
@@ -52,18 +50,20 @@ const start = () => {
     closing: boolean
     closed: PromiseWithResolvers<void>
   }> = []
-  const running = actor(dashboard, {
-    deps: {
-      watch: (game, update) => {
-        const stream = { game, update, closing: false, closed: Promise.withResolvers<void>() }
-        streams.push(stream)
-        return () => {
-          stream.closing = true
-          return stream.closed.promise
-        }
+  const running = f
+    .actor(dashboard, {
+      deps: {
+        watch: (game, update) => {
+          const stream = { game, update, closing: false, closed: Promise.withResolvers<void>() }
+          streams.push(stream)
+          return () => {
+            stream.closing = true
+            return stream.closed.promise
+          }
+        },
       },
-    },
-  }).start()
+    })
+    .start()
   return { streams, running }
 }
 
@@ -120,19 +120,21 @@ test("Duplicate keys fail before the previous streams, subscribers or storage ch
 test("Late startup still releases its resource and one failed teardown does not skip the next", async () => {
   const closed: string[] = []
   const errors: unknown[] = []
-  const startup = Promise.withResolvers<Cleanup>()
+  const startup = Promise.withResolvers<f.Cleanup>()
   const failure = new Error("release failed")
-  const watch: DepsOf<typeof dashboard>["watch"] = (game) =>
+  const watch: f.DepsOf<typeof dashboard>["watch"] = (game) =>
     game === "C"
       ? startup.promise
       : () => {
           closed.push(game)
           if (game === "A") throw failure
         }
-  const running = actor(dashboard, {
-    deps: { watch },
-    onError: (error) => errors.push(error),
-  }).start()
+  const running = f
+    .actor(dashboard, {
+      deps: { watch },
+      onError: (error) => errors.push(error),
+    })
+    .start()
   running.send(games("A", "B", "C"))
   expect(() => running.stop()).toThrow(failure)
   running.stop()
@@ -145,7 +147,7 @@ test("Late startup still releases its resource and one failed teardown does not 
 })
 
 // original/events/readers.md. Subscriber lifetime supplies the reference count.
-const image = machine<{
+const image = f.machine<{
   state: { _tag: "pending" } | { _tag: "ready"; url: string } | { _tag: "failed"; error: unknown }
   event: never
   internal: { _tag: "loaded"; url: string } | { _tag: "error"; error: unknown }
@@ -163,19 +165,19 @@ const image = machine<{
     ready: { to: [] },
     failed: { to: [] },
   },
-  work: (state, { task }) => {
+  use: f.work((state, { task }) => {
     if (state._tag === "pending")
       task("image", {
         run: ({ deps, signal }) => deps.load(signal),
         done: (url) => ({ _tag: "loaded", url }),
         fail: (error) => ({ _tag: "error", error }),
       })
-  },
+  }),
 })
 
 const download = () => {
   const requests: Array<{ signal: AbortSignal; result: PromiseWithResolvers<string> }> = []
-  const running = actor(image, {
+  const running = f.actor(image, {
     deps: {
       load: (signal) => {
         const result = Promise.withResolvers<string>()
@@ -226,12 +228,12 @@ type Process =
   | { _tag: "running"; crashes: number }
   | { _tag: "waiting"; crashes: number }
   | { _tag: "disabled" }
-const extension = machine<{
+const extension = f.machine<{
   state: Process
   event: never
   internal: { _tag: "crash" }
   output: { _tag: "disabled" }
-  deps: { launch: (onCrash: () => void) => Cleanup }
+  deps: { launch: (onCrash: () => void) => f.Cleanup }
 }>()({
   initial: { _tag: "running", crashes: 0 },
   states: {
@@ -244,28 +246,31 @@ const extension = machine<{
           return { _tag: "disabled" }
         },
       },
-      after: {
-        ms: (s) => (s.crashes ? 60_000 : undefined),
-        to: () => ({ _tag: "running", crashes: 0 }),
-      },
+      use: f.after(
+        (s) => (s.crashes ? 60_000 : undefined),
+        () => ({ _tag: "running", crashes: 0 }),
+      ),
     },
     waiting: {
       to: ["running"],
-      after: { ms: (s) => s.crashes * 1_000, to: (s) => ({ ...s, _tag: "running" }) },
+      use: f.after(
+        (s) => s.crashes * 1_000,
+        (s) => ({ ...s, _tag: "running" }),
+      ),
     },
     disabled: { to: [] },
   },
-  work: (s, { run }) => {
+  use: f.work((s, { run }) => {
     if (s._tag === "running") run("process", ({ deps, send }) => deps.launch(() => send("crash")))
-  },
+  }),
 })
 
-const host = machine<{
+const host = f.machine<{
   state: { _tag: "open"; enabled: readonly string[] }
   event: { _tag: "disable"; name: string }
   internal: { _tag: "exhausted"; name: string }
   output: { _tag: "warn"; name: string }
-  deps: { launch: (name: string, onCrash: () => void) => Cleanup }
+  deps: { launch: (name: string, onCrash: () => void) => f.Cleanup }
 }>()({
   initial: { _tag: "open", enabled: ["A", "B"] },
   states: {
@@ -280,38 +285,42 @@ const host = machine<{
       },
     },
   },
-  work: ({ enabled }, { run }) => {
+  use: f.work(({ enabled }, { run }) => {
     for (const name of enabled) {
       run(
         name,
         ({ deps, send, clock }) =>
-          actor(extension, {
-            clock,
-            deps: { launch: (onCrash) => deps.launch(name, onCrash) },
-            onOutput: () => send({ _tag: "exhausted", name }),
-          }).start().stop,
+          f
+            .actor(extension, {
+              clock,
+              deps: { launch: (onCrash) => deps.launch(name, onCrash) },
+              onOutput: () => send({ _tag: "exhausted", name }),
+            })
+            .start().stop,
       )
     }
-  },
+  }),
 })
 
 const editor = () => {
   const clock = manualClock()
   const warnings: string[] = []
   const processes: Array<{ name: string; crash: () => void; stopped: boolean }> = []
-  const running = actor(host, {
-    clock,
-    deps: {
-      launch: (name, crash) => {
-        const process = { name, crash, stopped: false }
-        processes.push(process)
-        return () => {
-          process.stopped = true
-        }
+  const running = f
+    .actor(host, {
+      clock,
+      deps: {
+        launch: (name, crash) => {
+          const process = { name, crash, stopped: false }
+          processes.push(process)
+          return () => {
+            process.stopped = true
+          }
+        },
       },
-    },
-    onOutput: ({ name }) => warnings.push(name),
-  }).start()
+      onOutput: ({ name }) => warnings.push(name),
+    })
+    .start()
   return { running, clock, processes, warnings }
 }
 

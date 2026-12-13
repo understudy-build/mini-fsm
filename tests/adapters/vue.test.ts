@@ -6,13 +6,11 @@ import { createSSRApp, defineComponent, effectScope, h } from "vue"
 import { renderToString } from "vue/server-renderer"
 
 import { useActor, useMachine } from "../../src/adapters/vue.ts"
+import * as f from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
-import { actor, withWork, after, invoke } from "../../src/work.ts"
 import { searchMachine } from "../search.ts"
 import { CartZod, cartMachine } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
-
-const machine = withWork({ after, invoke })
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -77,7 +75,7 @@ test("works inside an `effectScope` outside a component and aborts on scope stop
 })
 
 test("`useActor` binds an existing shared actor", async () => {
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
   const View = defineComponent(() => {
     const { state, send, can } = useActor(shared)
     return () =>
@@ -173,7 +171,7 @@ test("`useMachine` supports `deps` getter, `invoke`, `after`, and exhaustive `on
   vi.useFakeTimers()
   const deferred = Promise.withResolvers<string>()
   const outputs: Array<string> = []
-  const m = machine<{
+  const m = f.machine<{
     state:
       | { readonly _tag: "idle" }
       | { readonly _tag: "loading" }
@@ -187,17 +185,16 @@ test("`useMachine` supports `deps` getter, `invoke`, `after`, and exhaustive `on
       idle: { to: "loading", on: { go: "loading" } },
       loading: {
         to: "done",
-        invoke: (task) =>
-          task({
-            run: (_, { deps }) => deps.load(),
-            done: (_, text, emit) => {
-              emit({ _tag: "loaded", text })
-              return { _tag: "done", text }
-            },
-            fail: () => ({ _tag: "done", text: "err" }),
-          }),
+        use: f.invoke({
+          run: (_, { deps }) => deps.load(),
+          done: (_, text, emit) => {
+            emit({ _tag: "loaded", text })
+            return { _tag: "done", text }
+          },
+          fail: () => ({ _tag: "done", text: "err" }),
+        }),
       },
-      done: { to: "idle", after: { ms: 500, to: "idle" } },
+      done: { to: "idle", use: f.after(500, "idle") },
     },
   })
 
@@ -243,7 +240,7 @@ test("`useMachine` exposes `actor` for `waitFor` and `stop`, and `useActor` supp
   scope.stop()
 
   // `useActor` with `select` skips unrelated component re-renders.
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
   let renders = 0
   const Badge = defineComponent(() => {
     const { state: tag } = useActor(shared, (s) => s._tag)

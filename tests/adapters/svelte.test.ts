@@ -9,16 +9,14 @@ import { get } from "svelte/store"
 import { afterEach, expect, test, vi } from "vitest"
 
 import { createActor, createMachine } from "../../src/adapters/svelte.ts"
+import * as f from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
-import { actor, withWork, after, invoke } from "../../src/work.ts"
 import { cartMachine, shop } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 import Badge from "./Badge.svelte"
 import Cart from "./Cart.svelte"
 import Search from "./Search.svelte"
 import Shop from "./Shop.svelte"
-
-const machine = withWork({ after, invoke })
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -31,7 +29,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 test("A store read after stop returns the final payment without charging again", () => {
   const charge = vi.fn<() => void>()
-  const shared = actor(shop(charge), { onOutput: () => {} }).start()
+  const shared = f.actor(shop(charge), { onOutput: () => {} }).start()
   shared.send("add")
   shared.send("pay")
   shared.stop()
@@ -79,7 +77,7 @@ test("a control follows what the machine can take", () => {
 })
 
 test("`createActor` exposes reactive state, send, and can for a shared actor", () => {
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
   const view = createActor(shared)
 
   expect(view.state).toEqual({ _tag: "cart", items: 0 })
@@ -131,7 +129,7 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
   vi.useFakeTimers()
   const deferred = Promise.withResolvers<string>()
   const outputs: Array<string> = []
-  const m = machine<{
+  const m = f.machine<{
     state:
       | { readonly _tag: "idle" }
       | { readonly _tag: "loading" }
@@ -145,17 +143,16 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
       idle: { to: "loading", on: { go: "loading" } },
       loading: {
         to: "done",
-        invoke: (task) =>
-          task({
-            run: (_, { deps }) => deps.load(),
-            done: (_, text, emit) => {
-              emit({ _tag: "loaded", text })
-              return { _tag: "done", text }
-            },
-            fail: () => ({ _tag: "done", text: "err" }),
-          }),
+        use: f.invoke({
+          run: (_, { deps }) => deps.load(),
+          done: (_, text, emit) => {
+            emit({ _tag: "loaded", text })
+            return { _tag: "done", text }
+          },
+          fail: () => ({ _tag: "done", text: "err" }),
+        }),
       },
-      done: { to: "idle", after: { ms: 500, to: "idle" } },
+      done: { to: "idle", use: f.after(500, "idle") },
     },
   })
 
@@ -189,7 +186,7 @@ test("`createMachine` exposes `.actor` without breaking reactive `state` getter,
   expect(view.actor.get()).toEqual({ _tag: "paying", items: 1 })
 
   // `createActor` with `select` caches snapshots and skips unrelated subscriber notifications.
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
   const selectSpy = vi.fn<(s: { readonly _tag: string }) => string>((s) => s._tag)
   const selected = createActor(shared, selectSpy)
 
@@ -207,7 +204,7 @@ test("`createMachine` exposes `.actor` without breaking reactive `state` getter,
   expect(selectSpy).toHaveBeenCalledTimes(3)
 
   // Mounted Svelte 5 rune component skips `$effect` re-runs when selected slice is unchanged.
-  const reactiveShared = actor(cartMachine, { onOutput: () => {} })
+  const reactiveShared = f.actor(cartMachine, { onOutput: () => {} })
   const tracked: Array<string> = []
   const component = mount(Badge, {
     target: document.body,

@@ -1,10 +1,8 @@
 import { expect, test } from "vitest"
 
+import * as f from "../../src/index.ts"
 import { replay, verify } from "../../src/verify.ts"
-import { withWork, after as stateTimer, work } from "../../src/work.ts"
 import { searchMachine } from "../search.ts"
-
-const machine = withWork({ after: stateTimer, work })
 
 type Job =
   | { readonly _tag: "queued" }
@@ -14,7 +12,7 @@ type Job =
 type JobEvent = { readonly _tag: "start" } | { readonly _tag: "fail" } | { readonly _tag: "retry" }
 
 const job = (limit: (attempt: number) => boolean) =>
-  machine<{ state: Job; event: JobEvent }>()({
+  f.machine<{ state: Job; event: JobEvent }>()({
     initial: { _tag: "queued" },
     states: {
       queued: { to: ["running"], on: { start: () => ({ _tag: "running", attempt: 1 }) } },
@@ -89,7 +87,7 @@ test("a search cut off by depth is partial, not verified", () => {
 
 test("a search cut off by maxStates is partial with reason maxStates", () => {
   type Counter = { readonly _tag: "counting"; readonly n: number }
-  const counter = machine<{ state: Counter; event: { readonly _tag: "inc" } }>()({
+  const counter = f.machine<{ state: Counter; event: { readonly _tag: "inc" } }>()({
     initial: { _tag: "counting", n: 0 },
     states: {
       counting: { to: [], on: { inc: (state) => ({ ...state, n: state.n + 1 }) } },
@@ -115,7 +113,7 @@ test("reports incomplete when sample events leave states unreached or stuck", ()
 
 test("reports incomplete for a state that lists a way out but no sample event takes", () => {
   type Order = { _tag: "cart" } | { _tag: "pending" } | { _tag: "done" }
-  const order = machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
+  const order = f.machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
     initial: { _tag: "cart" },
     states: {
       cart: { to: ["pending"], on: { pay: () => ({ _tag: "pending" }) } },
@@ -138,7 +136,7 @@ test("supports `from` to verify starting from a non-initial state", () => {
     | { _tag: "cart"; items: number }
     | { _tag: "pending"; paid: boolean }
     | { _tag: "done" }
-  const order = machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
+  const order = f.machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
     initial: { _tag: "cart", items: 0 },
     states: {
       // The guard says no to `pay` while the cart is empty, and the sample adds nothing.
@@ -180,7 +178,7 @@ test("supports state-dependent `events` function", () => {
   type ConfirmEvent =
     | { readonly _tag: "start" }
     | { readonly _tag: "confirm"; readonly token: string }
-  const confirm = machine<{ state: Confirm; event: ConfirmEvent }>()({
+  const confirm = f.machine<{ state: Confirm; event: ConfirmEvent }>()({
     initial: { _tag: "idle" },
     states: {
       idle: { to: ["pending"], on: { start: () => ({ _tag: "pending", token: "tok-42" }) } },
@@ -209,7 +207,7 @@ test("supports state-dependent `events` function", () => {
 
 test("counts states equal up to key order once", () => {
   type Dial = { _tag: "off" } | { _tag: "on"; level: number }
-  const dial = machine<{ state: Dial; event: { _tag: "turn" } | { _tag: "twist" } }>()({
+  const dial = f.machine<{ state: Dial; event: { _tag: "turn" } | { _tag: "twist" } }>()({
     initial: { _tag: "off" },
     states: {
       off: {
@@ -232,7 +230,7 @@ test("`transitions` catches violations on ignored, refused, and back-edge steps,
     | { readonly _tag: "push" }
     | { readonly _tag: "lock" }
     | { readonly _tag: "close" }
-  const door = machine<{
+  const door = f.machine<{
     state: Door
     event: DoorEvent
     output: { readonly _tag: "warn" }
@@ -317,16 +315,16 @@ test("`transitions` catches violations on ignored, refused, and back-edge steps,
 test("`transitions` omits synthetic `after` triggers for states without an active timer", () => {
   type StepState = { readonly _tag: "a"; readonly timed: boolean } | { readonly _tag: "b" }
   const seenTriggers: Array<string> = []
-  const m = machine<{ state: StepState; event: { readonly _tag: "toggle" } }>()({
+  const m = f.machine<{ state: StepState; event: { readonly _tag: "toggle" } }>()({
     initial: { _tag: "a", timed: false },
     states: {
       a: {
         to: ["b"],
         on: { toggle: (s) => ({ ...s, timed: !s.timed }) },
-        after: {
-          ms: (s) => (s.timed ? 100 : Infinity),
-          to: () => ({ _tag: "b" }),
-        },
+        use: f.after(
+          (s) => (s.timed ? 100 : Infinity),
+          () => ({ _tag: "b" }),
+        ),
       },
       b: { to: [] },
     },
@@ -360,7 +358,7 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
     | { readonly _tag: "boom" }
 
   const makePair = (a: unknown, b: unknown) =>
-    machine<{ state: Rich; event: RichEvent }>()({
+    f.machine<{ state: Rich; event: RichEvent }>()({
       initial: { _tag: "start" },
       states: {
         start: {
@@ -443,7 +441,7 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
   const objA = { id: 1 }
   const objB = { id: 2 }
   type CollState = { readonly _tag: "idle" } | { readonly _tag: "held"; readonly data: unknown }
-  const setOrderMachine = machine<{
+  const setOrderMachine = f.machine<{
     state: CollState
     event: { readonly _tag: "a" } | { readonly _tag: "b" }
   }>()({
@@ -461,7 +459,7 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
   })
   expect(verify(setOrderMachine, { events: ["a", "b"] })).toEqual({ _tag: "verified", states: 2 })
 
-  const mapOrderMachine = machine<{
+  const mapOrderMachine = f.machine<{
     state: CollState
     event: { readonly _tag: "a" } | { readonly _tag: "b" }
   }>()({
@@ -494,7 +492,7 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
   // Circular references produce a broken report with guidance.
   const cyclic: { _tag: "loop"; self?: unknown } = { _tag: "loop" }
   cyclic.self = cyclic
-  const cyclicMachine = machine<{ state: typeof cyclic; event: { readonly _tag: "noop" } }>()({
+  const cyclicMachine = f.machine<{ state: typeof cyclic; event: { readonly _tag: "noop" } }>()({
     initial: cyclic,
     states: { loop: { to: [] } },
   })
@@ -514,7 +512,7 @@ test("`goal` verifies when every reachable state has a path to a goal state (inc
   type FlowEvent = { readonly _tag: "go" } | { readonly _tag: "alt" } | { readonly _tag: "back" }
 
   // a -> b -> c (goal); a -> d -> b (cross-edge to already-seen b, reaching c).
-  const m = machine<{ state: Flow; event: FlowEvent }>()({
+  const m = f.machine<{ state: Flow; event: FlowEvent }>()({
     initial: "a",
     states: {
       a: { to: ["b", "d"], on: { go: "b", alt: "d" } },
@@ -531,7 +529,7 @@ test("`goal` verifies when every reachable state has a path to a goal state (inc
 
   // Depth 2 reaches `d` at depth 1 and `c` at depth 2; check frontier back-edge at exact depth 1 from `d`:
   type Cycle = { readonly _tag: "start" } | { readonly _tag: "mid" } | { readonly _tag: "end" }
-  const backEdgeMachine = machine<{
+  const backEdgeMachine = f.machine<{
     state: Cycle
     event: { readonly _tag: "next" } | { readonly _tag: "finish" } | { readonly _tag: "return" }
   }>()({
@@ -570,7 +568,7 @@ test("`goal` reports `stranded` with shortest traces for trap states, livelock c
     | { readonly _tag: "tick" }
     | { readonly _tag: "abandon" }
 
-  const m = machine<{ state: Pay; event: PayEvent }>()({
+  const m = f.machine<{ state: Pay; event: PayEvent }>()({
     initial: "idle",
     states: {
       idle: {
@@ -644,7 +642,7 @@ test("`goal` reports `stranded` with shortest traces for trap states, livelock c
 
   // 3. When all tags are reached and none are stuck, an unreachable goal reports `initial` stranded.
   type LoopOnly = { readonly _tag: "a"; readonly ok: boolean } | { readonly _tag: "b" }
-  const noGoalMachine = machine<{ state: LoopOnly; event: { readonly _tag: "step" } }>()({
+  const noGoalMachine = f.machine<{ state: LoopOnly; event: { readonly _tag: "step" } }>()({
     initial: { _tag: "a", ok: false },
     states: {
       a: { to: "b", on: { step: "b" } },
@@ -721,7 +719,7 @@ test("`goal` reports `stranded` with shortest traces for trap states, livelock c
 })
 
 test("rejects opaque states unless the caller supplies a key", () => {
-  const m = machine<{ state: { _tag: "open"; owner: symbol }; event: { _tag: "close" } }>()({
+  const m = f.machine<{ state: { _tag: "open"; owner: symbol }; event: { _tag: "close" } }>()({
     initial: { _tag: "open", owner: Symbol("manager") },
     states: { open: { to: [] } },
   })
@@ -798,7 +796,7 @@ test("long counterexamples keep the first and last step", () => {
 
 type Reading = { _tag: "scanning"; page: number } | { _tag: "complete" }
 type ReadEvent = { _tag: "next" } | { _tag: "submit" } | { _tag: "reset" }
-const scanner = machine<{ state: Reading; event: ReadEvent }>()({
+const scanner = f.machine<{ state: Reading; event: ReadEvent }>()({
   initial: { _tag: "scanning", page: 0 },
   states: {
     scanning: {
@@ -888,15 +886,15 @@ test("A throwing transition reports the failed trigger separately from the repla
 })
 
 test("Work planning failures preserve the path to the invalid snapshot", () => {
-  const m = machine<{ state: Reading; event: ReadEvent }>()({
+  const m = f.machine<{ state: Reading; event: ReadEvent }>()({
     initial: { _tag: "scanning", page: 0 },
     states: {
       scanning: { to: ["complete"], on: { submit: () => ({ _tag: "complete" }) } },
       complete: { to: [] },
     },
-    work: (s, { after }) => {
+    use: f.work((s, { after }) => {
       if (s._tag === "complete") after("cleanup", { ms: -1, event: "reset" })
-    },
+    }),
   })
   const report = verify(m, { events: ["submit"] })
   expect(report).toMatchObject({

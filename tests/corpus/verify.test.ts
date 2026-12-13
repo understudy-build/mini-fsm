@@ -1,9 +1,7 @@
 import { expect, test } from "vitest"
 
+import * as f from "../../src/index.ts"
 import { replay, verify } from "../../src/verify.ts"
-import { actor, withWork, after, invoke, type Emit, type StepRecord } from "../../src/work.ts"
-
-const machine = withWork({ after, invoke })
 
 // original/coordination/barrier.md. First reproduce the count-based join, then
 // require one distinct page per slot. Failure still waits for the deadline.
@@ -24,7 +22,7 @@ type Packet = {
   readonly missing: ReadonlyArray<Page>
 }
 
-const assemble = (received: ReadonlyArray<Page>, emit: Emit<Packet>): Closed => {
+const assemble = (received: ReadonlyArray<Page>, emit: f.Emit<Packet>): Closed => {
   emit({
     _tag: "packet",
     pages: requested.filter((p) => received.includes(p)),
@@ -34,7 +32,7 @@ const assemble = (received: ReadonlyArray<Page>, emit: Emit<Packet>): Closed => 
 }
 
 const printer = (count: "deliveries" | "pages") =>
-  machine<{ state: Open | Closed; event: Delivery; output: Packet }>()({
+  f.machine<{ state: Open | Closed; event: Delivery; output: Packet }>()({
     initial: { _tag: "open", received: [], failed: new Set() },
     states: {
       open: {
@@ -57,7 +55,7 @@ const printer = (count: "deliveries" | "pages") =>
           },
           failed: (state, { page }) => ({ ...state, failed: new Set(state.failed).add(page) }),
         },
-        after: { ms: 20_000, to: (state, emit) => assemble(state.received, emit) },
+        use: f.after(20_000, (state, emit) => assemble(state.received, emit)),
       },
       closed: { to: [] },
     },
@@ -134,7 +132,7 @@ type Checkout = { readonly _tag: "checkout" }
 type Receipt = { readonly _tag: "receipt"; readonly amount: number }
 
 const desk = (print: (amount: number) => number) =>
-  machine<{
+  f.machine<{
     state: Order
     event: Checkout
     output: Receipt
@@ -144,13 +142,14 @@ const desk = (print: (amount: number) => number) =>
     states: {
       waiting: {
         to: ["priced"],
-        invoke: (task) =>
-          task({
+        use: [
+          f.invoke({
             run: (_, { deps }) => deps.quote(),
             done: (_, amount) => ({ _tag: "priced", amount }),
             fail: () => ({ _tag: "priced", amount: 12 }),
           }),
-        after: { ms: 2_000, to: () => ({ _tag: "priced", amount: 12 }) },
+          f.after(2_000, () => ({ _tag: "priced", amount: 12 })),
+        ],
       },
       priced: {
         to: ["paid"],
@@ -181,9 +180,9 @@ test("early, timer first, quote first and late schedules print the first accepte
 })
 
 test("replay an actor log without contacting the carrier or printing again and detect output-only drift", async () => {
-  const records: Array<StepRecord<Order, Checkout, Receipt>> = []
+  const records: Array<f.StepRecord<Order, Checkout, Receipt>> = []
   const receipts: Array<Receipt> = []
-  const running = actor(shop, {
+  const running = f.actor(shop, {
     deps: { quote: async () => 8 },
     onStep: (record) => records.push(record),
     onOutput: (receipt) => receipts.push(receipt),

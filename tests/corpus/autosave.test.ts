@@ -1,9 +1,7 @@
 import { expect, test } from "vitest"
 
+import * as f from "../../src/index.ts"
 import { manualClock } from "../../src/verify.ts"
-import { actor, withWork, invoke, work, type OutputOf, type StateOf } from "../../src/work.ts"
-
-const machine = withWork({ invoke, work })
 
 // autosave/new-document.md and autosave/queued-document.md, one writer per editor.
 // Capture the whole draft at debounce. Resolve create/update only on reaching the queue head.
@@ -22,7 +20,7 @@ const dirty = (state: Editor) => {
   return state.draft.text.length > 0 && last?.revision !== state.draft.revision
 }
 
-const editor = machine<{
+const editor = f.machine<{
   state: Editor
   event:
     | { _tag: "type"; text: string }
@@ -65,7 +63,7 @@ const editor = machine<{
       },
     },
   },
-  work: (s, { after, task }) => {
+  use: f.work((s, { after, task }) => {
     if (s._tag === "failed") return
     if (dirty(s)) after(`idle:${s.draft.revision}`, { ms: 2_000, event: "flush" })
     const [draft] = s.pending
@@ -79,22 +77,24 @@ const editor = machine<{
       done: (id) => ({ _tag: "saved", id }),
       fail: (error) => ({ _tag: "failed", error }),
     })
-  },
+  }),
 })
 
 const edit = () => {
   const clock = manualClock()
   const writes: Array<Write & { response: PromiseWithResolvers<string> }> = []
-  const running = actor(editor, {
-    clock,
-    deps: {
-      write: (request) => {
-        const response = Promise.withResolvers<string>()
-        writes.push({ ...request, response })
-        return response.promise
+  const running = f
+    .actor(editor, {
+      clock,
+      deps: {
+        write: (request) => {
+          const response = Promise.withResolvers<string>()
+          writes.push({ ...request, response })
+          return response.promise
+        },
       },
-    },
-  }).start()
+    })
+    .start()
   const accept = async (index: number) => {
     const saved = running.waitForStep(
       ({ trigger }) => trigger._tag === "event" && trigger.event._tag === "saved",
@@ -188,7 +188,7 @@ test("A failure pauses the queue until an explicit retry of the same revision", 
 
 // autosave/branding.md. A preview uses exclusion and keeps the accepted write through unmount.
 type Alignment = "left" | "center" | "right"
-const branding = machine<{
+const branding = f.machine<{
   state:
     | { _tag: "ready"; saved: Alignment }
     | { _tag: "saving"; saved: Alignment; preview: Alignment }
@@ -208,31 +208,30 @@ const branding = machine<{
     saving: {
       to: ["ready"],
       detached: true,
-      invoke: (task) =>
-        task({
-          run: async ({ preview }, { deps }) => {
-            await deps.write(preview)
-            return deps.refresh()
-          },
-          done: (_, saved, emit) => {
-            emit({ _tag: "success" })
-            return { _tag: "ready", saved }
-          },
-          fail: ({ saved }, error, emit) => {
-            emit({ _tag: "error", error })
-            return { _tag: "ready", saved }
-          },
-        }),
+      use: f.invoke({
+        run: async ({ preview }, { deps }) => {
+          await deps.write(preview)
+          return deps.refresh()
+        },
+        done: (_, saved, emit) => {
+          emit({ _tag: "success" })
+          return { _tag: "ready", saved }
+        },
+        fail: ({ saved }, error, emit) => {
+          emit({ _tag: "error", error })
+          return { _tag: "ready", saved }
+        },
+      }),
     },
   },
 })
 
 const align = () => {
   const writes: Alignment[] = []
-  const notices: OutputOf<typeof branding>[] = []
+  const notices: f.OutputOf<typeof branding>[] = []
   const write = Promise.withResolvers<void>()
   const refresh = Promise.withResolvers<Alignment>()
-  const running = actor(branding, {
+  const running = f.actor(branding, {
     deps: {
       write: (v) => {
         writes.push(v)
@@ -244,7 +243,7 @@ const align = () => {
       if (meta.subscribed) notices.push(notice)
     },
   })
-  let screen: StateOf<typeof branding> = running.initial
+  let screen: f.StateOf<typeof branding> = running.initial
   const unmount = running.subscribe((s) => {
     screen = s
   })

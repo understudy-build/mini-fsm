@@ -9,7 +9,7 @@
 
 mini-fsm runs finite state machines in TypeScript. Each state has a `_tag` and its own data. A **machine** describes how events change state and which outputs they produce. An **actor** holds the current state and delivers those outputs.
 
-The core is **2.8 kB gzipped** with no runtime dependencies. Use [`withWork`](#timed-notices) to add timers, requests or subscriptions. [Bundle sizes](#bundle-size) depend on which features you select.
+The event-driven core is **2.7 kB gzipped** with no runtime dependencies. Add a timer, a request or a subscription where it runs. Bundlers can [drop the helpers you don’t use](#bundle-size).
 
 [Payment](#payment) · [Parallel work](#parallel-work) · [Frameworks](#frameworks) · [Persistence](#persisting-state-persist) · [Verification](#verifying-verify) · [Corpus replays](docs/corpus.md) · [Upgrading](#upgrading-from-09)
 
@@ -22,9 +22,9 @@ pnpm add @understudy-build/mini-fsm
 A reader can open a notice and then dismiss it. The machine lists the events each state accepts. The actor starts in `hidden` and processes events immediately.
 
 ```ts
-import { actor, machine } from "@understudy-build/mini-fsm"
+import * as f from "@understudy-build/mini-fsm"
 
-const notice = machine<{
+const notice = f.machine<{
   state: { _tag: "hidden" } | { _tag: "visible"; message: string }
   event: { _tag: "show"; message: string } | { _tag: "dismiss" }
 }>()({
@@ -38,7 +38,7 @@ const notice = machine<{
   },
 })
 
-const banner = actor(notice)
+const banner = f.actor(notice)
 banner.send({ _tag: "show", message: "Saved" })
 console.log(banner.get()) // { _tag: "visible", message: "Saved" }
 banner.send("dismiss")
@@ -46,11 +46,25 @@ console.log(banner.get()) // { _tag: "hidden" }
 banner.stop()
 ```
 
-The core includes guards, shared handlers, outputs, subscriptions, state waits and storage slots. Use the same [framework adapters](#frameworks) with either entry point.
+The core includes guards, shared handlers, outputs, subscriptions, state waits and storage slots. The [framework adapters](#frameworks) use the same machine and actor.
 
 ### Timed notices
 
-Use `withWork({ work })` for a changing set of notices. It returns a machine builder that supports keyed jobs. The `after` inside the `work` callback schedules one timer per key. A single timer tied to a state uses [`withWork({ after })`](#which-kind-of-work-fits) instead.
+To dismiss the notice automatically, add one timer to `visible` and start the actor. Leaving `visible` cancels the timer.
+
+```diff
+-    visible: { to: "hidden", on: { dismiss: "hidden" } },
++    visible: {
++      to: "hidden",
++      on: { dismiss: "hidden" },
++      use: f.after(5_000, "hidden"),
++    },
+
+-const banner = f.actor(notice)
++const banner = f.actor(notice).start()
+```
+
+For several notices, put `use: f.work(...)` on the machine. The `after` inside its callback schedules one timer per key.
 
 Each notice gets five seconds on screen. Showing B two seconds after A leaves A’s deadline unchanged.
 
@@ -65,11 +79,10 @@ Time   Event        Visible   Deadlines
 At two seconds, `work` lists both timers. The actor recognizes A by its **key**, the notice’s `id`, and keeps its original deadline. Only B gets a new timer. Use `manualClock` to run the whole example without waiting seven seconds.
 
 ```ts
+import * as f from "@understudy-build/mini-fsm"
 import { manualClock } from "@understudy-build/mini-fsm/verify"
-import { actor, withWork, work } from "@understudy-build/mini-fsm/work"
 
-const machine = withWork({ work })
-const notices = machine<{
+const notices = f.machine<{
   state: { _tag: "open"; ids: readonly string[] }
   event: { _tag: "show"; id: string } | { _tag: "dismiss"; id: string }
 }>()({
@@ -84,13 +97,13 @@ const notices = machine<{
       },
     },
   },
-  work: ({ ids }, { after }) => {
+  use: f.work(({ ids }, { after }) => {
     for (const id of ids) after(id, { ms: 5_000, event: { _tag: "dismiss", id } })
-  },
+  }),
 })
 
 const clock = manualClock()
-const feed = actor(notices, { clock }).start()
+const feed = f.actor(notices, { clock }).start()
 feed.send({ _tag: "show", id: "A" })
 clock.advance(2_000)
 feed.send({ _tag: "show", id: "B" })
@@ -105,31 +118,41 @@ Omit `clock` for real time. Here `start()` keeps the actor running until `stop()
 
 ### Which kind of work fits?
 
-Import only the features you need from `@understudy-build/mini-fsm/work`. Pass them to `withWork` once and reuse the returned builder. Bundlers can drop unused implementations. A builder rejects an unselected feature at definition time in both TypeScript and JavaScript.
+Choose the owner of the work. Put `use` on a state for work that ends on exit. Put it on the machine for work that spans states. Import each helper from `@understudy-build/mini-fsm`.
 
-| What needs to run?                                  | Use                    | Example                                                                               |
-| --------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------- |
-| One request in a state                              | `withWork({ invoke })` | [Confirm a payment](#payment)                                                         |
-| One timer in a state                                | `withWork({ after })`  | [Save after the user stops typing](#debounced-auto-save-queue)                        |
-| One subscription across a fixed group of states     | `withWork({ effect })` | [Keep a session open while editing and saving](tests/core/invoke.test.ts#L1123-L1140) |
-| A changing set of timers, requests or subscriptions | `withWork({ work })`   | [Watch one stream per visible game](#parallel-work)                                   |
-| A one-time consequence of a transition              | `emit`                 | [Redirect to the bank](#payment)                                                      |
+| What needs to run?                                  | Declaration                                    | Example                                                                               |
+| --------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------- |
+| One request in a state                              | `use: f.invoke({ run, done, fail })`           | [Confirm a payment](#payment)                                                         |
+| One timer in a state                                | `use: f.after(ms, to)`                         | [Save after the user stops typing](#debounced-auto-save-queue)                        |
+| One subscription in a state                         | `use: f.effect(start)`                         | [Listen for search results](tests/search.ts)                                          |
+| Subscriptions across a fixed group of states        | `use: f.effects({ session: { from, start } })` | [Keep a session open while working and saving](tests/core/invoke.test.ts#L1094-L1117) |
+| A changing set of timers, requests or subscriptions | `use: f.work(describe)`                        | [Watch one stream per visible game](#parallel-work)                                   |
+| A one-time consequence of a transition              | `emit(output)`                                 | [Redirect to the bank](#payment)                                                      |
+
+A state can pair a timer with a request or a subscription. In this example, the first outcome wins. A timeout aborts the request, and leaving `paying` cancels the timer. TypeScript infers `result` from `deps.pay` and checks both destinations against `to`.
+
+```ts
+paying: {
+  to: ["paid", "failed"],
+  use: [
+    f.invoke({
+      run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+      done: (_, result) => ({ _tag: "paid", receipt: result.id }),
+      fail: "failed",
+    }),
+    f.after(10_000, "failed"),
+  ],
+}
+```
+
+Either order works. At the machine level, pair `f.work` with `f.effects` the same way. TypeScript and the runtime reject duplicates and incompatible pairs.
 
 ## Payment
 
-The payment machine uses `invoke` for requests and `after` for the redirect timeout. It shares cancellation across two states. Each request owns its success and failure handlers. A redirect is a one-shot output.
+This example handles a bank challenge. It uses `f.invoke` for each request and `f.after` for the redirect timeout. It shares cancellation across two states. Each request owns its success and failure handlers. A redirect is a one-shot output.
 
 ```ts
-import {
-  actor,
-  withWork,
-  after,
-  invoke,
-  matches,
-  type OutputHandler,
-} from "@understudy-build/mini-fsm/work"
-
-const machine = withWork({ after, invoke })
+import * as f from "@understudy-build/mini-fsm"
 
 type Payment =
   | { readonly _tag: "idle" }
@@ -154,9 +177,9 @@ type PaymentDeps = {
   ) => Promise<{ readonly _tag: "paid" } | { readonly _tag: "redirect"; readonly url: string }>
 }
 
-export const isPaymentBusy = (state: Payment) => matches(state, "paying", "confirming")
+export const isPaymentBusy = (state: Payment) => f.matches(state, "paying", "confirming")
 
-export const paymentMachine = machine<{
+export const paymentMachine = f.machine<{
   state: Payment
   event: PaymentEvent
   output: PaymentOutput
@@ -176,45 +199,40 @@ export const paymentMachine = machine<{
     },
     paying: {
       to: ["idle", "confirming"],
-      invoke: (task) =>
-        task({
-          run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
-          done: ({ invoice }, result) =>
-            result === "challenged" ? { _tag: "confirming", invoice } : { _tag: "idle" },
-          fail: (_, error, emit) => {
-            emit({ _tag: "payFailed", error })
-            return { _tag: "idle" }
-          },
-        }),
+      use: f.invoke({
+        run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+        done: ({ invoice }, result) =>
+          result === "challenged" ? { _tag: "confirming", invoice } : { _tag: "idle" },
+        fail: (_, error, emit) => {
+          emit({ _tag: "payFailed", error })
+          return { _tag: "idle" }
+        },
+      }),
     },
     confirming: {
       to: ["idle", "redirecting"],
-      invoke: (task) =>
-        task({
-          run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
-          done: ({ invoice }, result, emit) => {
-            if (result._tag === "paid") return { _tag: "idle" }
-            emit({ _tag: "redirect", url: result.url })
-            return { _tag: "redirecting", invoice }
-          },
-          fail: (_, error, emit) => {
-            emit({ _tag: "payFailed", error })
-            return { _tag: "idle" }
-          },
-        }),
+      use: f.invoke({
+        run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
+        done: ({ invoice }, result, emit) => {
+          if (result._tag === "paid") return { _tag: "idle" }
+          emit({ _tag: "redirect", url: result.url })
+          return { _tag: "redirecting", invoice }
+        },
+        fail: (_, error, emit) => {
+          emit({ _tag: "payFailed", error })
+          return { _tag: "idle" }
+        },
+      }),
     },
     redirecting: {
       to: ["idle"],
-      after: {
-        ms: 10_000,
-        to: () => ({ _tag: "idle" }),
-      },
+      use: f.after(10_000, "idle"),
     },
   },
 })
 
-export const startPayment = (deps: PaymentDeps, onOutput: OutputHandler<PaymentOutput>) =>
-  actor(paymentMachine, { deps, onOutput }).start()
+export const startPayment = (deps: PaymentDeps, onOutput: f.OutputHandler<PaymentOutput>) =>
+  f.actor(paymentMachine, { deps, onOutput }).start()
 ```
 
 Supply your services and a handler for every output. Calling `payment.send("cancel")` aborts the current request. A late reply cannot confirm another invoice, even if the actor has already returned to `paying`. A server may still have processed the payment. Use an idempotency key for retried writes.
@@ -274,7 +292,7 @@ Compile-time checks fail the build when:
 - `states` misses a tag from `state` or adds an unknown one
 - `to` names an unknown tag or the state itself
 - a state handler, `invoke.done`/`fail`, or `after.to` returns or targets a tag outside `to`
-- a scoped `on` handler targets a tag forbidden by any state in `from`, or a top-level scoped `effect` names an unknown state tag
+- a scoped `on` handler targets a tag forbidden by any state in `from`, or a top-level `f.effects` entry names an unknown state tag
 - `on` or `resetOn` names an unknown event
 - per-state `invoke` is combined with per-state `effect`, or `invoke.run` does not return a `Promise`
 - `machine.done(state, result)` passes a wrong result type for a narrowed invoking state
@@ -312,14 +330,14 @@ match(payment, {
 
 In the [scoreboard example](tests/corpus/ownership.test.ts#L98-L106), the dashboard shows A and B. Hide B, then show it again before the first stream finishes closing. The new stream reports 12. The old one reports 8. Checking whether B is visible would accept both scores.
 
-Declare one stream per visible game in `work`. The actor keeps A running, aborts the first B stream when its key disappears and gives the replacement a fresh `send` function. Only the replacement can update B, so the score stays at 12. This also covers [events already in the queue](tests/core/work.test.ts#L47-L58).
+Declare one stream per visible game in `f.work`. The actor keeps A running, aborts the first B stream when its key disappears and gives the replacement a fresh `send` function. Only the replacement can update B, so the score stays at 12. This also covers [events already in the queue](tests/core/work.test.ts#L45-L56).
 
 The actor compares the complete set of keys each time the active state changes. That costs a pass over the declared work. The [corpus guide](docs/corpus.md#who-owns-the-callback) compares this with managing subscriptions by hand.
 
 The [outbox](tests/corpus/outbox.ts) assigns an undo timer to each held reply. It starts only the first outstanding request in each conversation. When a request settles, a handler removes that message from the queue, which makes the next one eligible. Other conversations proceed independently.
 
 ```ts
-work: ({ held, posts }, { after, task }) => {
+use: f.work(({ held, posts }, { after, task }) => {
   for (const { id } of held) {
     after(`hold:${id}`, { ms: 5_000, event: { _tag: "expire", id } })
   }
@@ -334,7 +352,7 @@ work: ({ held, posts }, { after, task }) => {
       fail: (error) => ({ _tag: "settle", id, result: { _tag: "failed", error } }),
     })
   }
-}
+})
 ```
 
 | Declaration inside `work`                          | Lifetime                                                                                                                                                                                 |
@@ -354,9 +372,9 @@ Declare worker messages such as `expire` and `settle` under `internal` in `machi
 
 For a single request tied to one state, `invoke` usually needs fewer types than `task` because its outcomes go straight to handlers. State activities can coexist with keyed work.
 
-- `invoke` runs one request. Supply `run(state, { deps?, signal })`, `done` and `fail`. A successful or failed settlement uses the latest state. Returning the same tag starts another request. Returning `undefined` refuses the step.
-- `after` schedules a transition with `{ ms, to }`. A delay can depend on the snapshot. `undefined` or `Infinity` disables the timer. A negative or invalid delay throws `RangeError`. The clock splits long delays into chunks.
-- `effect` starts a stream or observer. Supply a function `(state, { deps?, send, signal }) => void | Promise<void>` or `{ start, catch?, key?, resetOn? }`. A state can declare at most one of `effect` and `invoke`. A top-level `effect: { [name]: { from, start, catch?, key? } }` can span states. It stays active within `from` until its key changes.
+- `f.invoke({ run, done, fail })` runs one request. Supply `run(state, { deps?, signal })`, `done` and `fail`. A successful or failed settlement uses the latest state. Returning the same tag starts another request. Returning `undefined` refuses the step.
+- `f.after(ms, to)` schedules a transition. Use `f.after({ ms, to, resetOn, key })` to control restarts. A delay can depend on the snapshot. `undefined` or `Infinity` disables the timer. A negative or invalid delay throws `RangeError`. The clock splits long delays into chunks.
+- `f.effect` starts a stream or observer. Supply a function `(state, { deps?, send, signal }) => void | Promise<void>` or `{ start, catch?, key?, resetOn? }`. A state can declare at most one of `effect` and `invoke`. A machine-level `use: f.effects({ [name]: { from, start, catch?, key? } })` can span states. It stays active within `from` until its key changes.
 - Each state timer, effect or invoke can set its own `key` or `resetOn`. A changed key (compared with `Object.is`) or an accepted same-tag event matching `resetOn` restarts just that resource. Use one tag, a tag array, or `"*"` for all events.
 - `emit` queues one-shot outputs. The actor dispatches them through `onOutput` in order. Check `meta.subscribed` to suppress UI notifications after unmount. Outputs never replay on restore, subscribe, `can`, or `verify`.
 - `detached: true` belongs on the state. Once active, the actor keeps its timers, invokes, effects and keyed work alive after the last unsubscribe. It can start more work in that state and continue through other detached states. Entering an ordinary state with no subscribers or pin tears down the effects. Sending an event to an idle actor changes state without activating work. A later subscription or `start()` activates it again.
@@ -380,9 +398,7 @@ Neither method subscribes or starts work. `waitFor` restores a deferred slot bef
 Each edit resets the debounce timer. While a save runs, later edits replace the queued draft. A detached `saving` state lets the active and queued saves finish after the editor unmounts.
 
 ```ts
-import { after, invoke, withWork } from "@understudy-build/mini-fsm/work"
-
-const machine = withWork({ after, invoke })
+import * as f from "@understudy-build/mini-fsm"
 
 type AutoSave =
   | { readonly _tag: "idle" }
@@ -390,7 +406,7 @@ type AutoSave =
   | { readonly _tag: "saving"; readonly current: string; readonly queued?: string }
   | { readonly _tag: "failed"; readonly draft: string }
 
-export const autoSaveMachine = machine<{
+export const autoSaveMachine = f.machine<{
   state: AutoSave
   event: { readonly _tag: "edit"; readonly draft: string } | { readonly _tag: "retry" }
   deps: { readonly save: (draft: string, signal: AbortSignal) => Promise<void> }
@@ -404,23 +420,22 @@ export const autoSaveMachine = machine<{
     editing: {
       to: ["saving"],
       on: { edit: (_, { draft }) => ({ _tag: "editing", draft }) },
-      after: {
+      use: f.after({
         ms: 1_500,
         resetOn: "edit",
         to: (s) => ({ _tag: "saving", current: s.draft }),
-      },
+      }),
     },
     saving: {
       to: ["idle", "failed"],
       detached: true,
       on: { edit: (s, { draft }) => ({ ...s, queued: draft }) },
-      invoke: (task) =>
-        task({
-          run: ({ current }, { deps, signal }) => deps.save(current, signal),
-          done: (s) =>
-            s.queued !== undefined ? { _tag: "saving", current: s.queued } : { _tag: "idle" },
-          fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
-        }),
+      use: f.invoke({
+        run: ({ current }, { deps, signal }) => deps.save(current, signal),
+        done: (s) =>
+          s.queued !== undefined ? { _tag: "saving", current: s.queued } : { _tag: "idle" },
+        fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
+      }),
     },
     failed: {
       to: ["saving", "editing"],
@@ -634,7 +649,7 @@ Use `invariants` to check snapshots and `transitions` to inspect every attempted
 
 Each `eventually` predicate asks whether **every reachable state has at least one path to the goal**. From `confirming`, cancellation leads to `idle`, so cancellation counts as leaving checkout. This check says nothing about whether payment succeeds. Even an endless retry loop passes if an exit remains possible.
 
-A non-final tag appears in `stuck` if any reachable snapshot with that tag has no path to a different tag. In the [scanner example](tests/core/verify.test.ts#L799-L840), only page 0 accepts `submit`. After `next`, the scanner cycles between pages 1 and 2. Adding `reset` to the sample events gives both pages a path back to page 0. A tag with `to: []` counts as final for this check.
+A non-final tag appears in `stuck` if any reachable snapshot with that tag has no path to a different tag. In the [scanner example](tests/core/verify.test.ts#L797-L838), only page 0 accepts `submit`. After `next`, the scanner cycles between pages 1 and 2. Adding `reset` to the sample events gives both pages a path back to page 0. A tag with `to: []` counts as final for this check.
 
 After a complete search, the verifier follows incoming edges backwards from each goal and from tag exits. Each pass costs O(states + edges). A search cut short by either limit returns `partial` before drawing conclusions about reachability.
 
@@ -688,24 +703,27 @@ If a timer fails to start during activation, the actor rolls back that activatio
 
 ## Upgrading from 0.9
 
-Keep the original import for event-only machines. For machines that own work, select the [features](#which-kind-of-work-fits) you use. For example, a request with a timeout needs `invoke` and `after`. The same actor and framework adapters work with both builders.
+Keep the root import and the same `machine` and `actor` calls. Move each activity to `use`. Call `invoke` directly with the request configuration. A timer can take just a delay and a target.
 
 ```diff
 -import { actor, machine } from "@understudy-build/mini-fsm"
-+import { actor, after, invoke, withWork } from "@understudy-build/mini-fsm/work"
-+const machine = withWork({ after, invoke })
++import { actor, after, invoke, machine } from "@understudy-build/mini-fsm"
+
+-  invoke: (task) => task({ run, done, fail }),
+-  after: { ms: 10_000, to: "expired" },
++  use: [invoke({ run, done, fail }), after(10_000, "expired")],
 ```
 
-| In 0.9                                             | Now                                                                                                                        |
-| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Return the current state object to refuse an event | Return `undefined`. Returning the current object accepts the event.                                                        |
-| State or scoped `run`                              | Use `effect` and move `catch` inside it. Keep `invoke.run` for requests.                                                   |
-| State-level `restart`                              | Set `resetOn` on each timer, invoke or effect that should restart.                                                         |
-| `waitFor(predicate)` inspects step records         | Use `waitForStep(predicate)` for records. `waitFor` checks the current state, then waits for a match.                      |
-| React, Vue and Solid return tuples                 | Destructure `{ state, send, can, actor }` by name from the local machine binding.                                          |
-| `stop()` followed by a new subscription            | Unsubscribe to pause a view. `stop()` ends the actor permanently and rejects pending and future waits with `ActorStopped`. |
-| `abortOnUnsubscribe: false` on an invoke           | Set `detached: true` on its state. All work in that state survives unmount, including work in subsequent detached states.  |
-| `persist(key, schema, { version })`                | Use `persist(key, { schema, version })`. The plain `persist(key, schema)` form still works.                                |
+| In 0.9                                             | Now                                                                                                                                         |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Return the current state object to refuse an event | Return `undefined`. Returning the current object accepts the event.                                                                         |
+| State or scoped `run`                              | Set `use: f.effect({ start, catch: onError })` on a state or `use: f.effects({ session: { from, start, catch: onError } })` on the machine. |
+| State-level `restart`                              | Set `resetOn` on each timer, invoke or effect that should restart.                                                                          |
+| `waitFor(predicate)` inspects step records         | Use `waitForStep(predicate)` for records. `waitFor` checks the current state, then waits for a match.                                       |
+| React, Vue and Solid return tuples                 | Destructure `{ state, send, can, actor }` by name from the local machine binding.                                                           |
+| `stop()` followed by a new subscription            | Unsubscribe to pause a view. `stop()` ends the actor permanently and rejects pending and future waits with `ActorStopped`.                  |
+| `abortOnUnsubscribe: false` on an invoke           | Set `detached: true` on its state. All work in that state survives unmount, including work in subsequent detached states.                   |
+| `persist(key, schema, { version })`                | Use `persist(key, { schema, version })`. The plain `persist(key, schema)` form still works.                                                 |
 
 Keep the inferred machine type. A handler that always changes tags now yields only `entered`, so remove branches TypeScript proves unreachable. Widening to `Machine<State, AllEvents>` also loses the distinction between public and internal events.
 
@@ -718,8 +736,8 @@ Use one [storage slot](#upgrading-snapshots) per writer and handle `Incompatible
 | API                                                                | Contract                                                                                                                                             |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `machine<{ state, event, internal?, output?, deps? }>()(def)`      | `{ initial, graph, transition, can, done, fail, after, alarms, effect }`                                                                             |
-| `/work` `withWork({ after?, invoke?, effect?, work? })`            | Returns a machine builder for the selected features. All selections support `detached`.                                                              |
-| `work(state, { run, task, after })`                                | Declare the current set of [keyed subscriptions, requests and timers](#parallel-work).                                                               |
+| `states[tag].use`                                                  | `after(ms, to)` or `after({ ms, to, key?, resetOn? })`, optionally paired with `invoke(config)` or `effect(startOrConfig)`. Each also works alone.   |
+| Machine-level `use`                                                | `effects({ name: { from, start, key?, catch? } })`, `work((state, { run, task, after }) => …)`, or both. See [parallel work](#parallel-work).        |
 | `machine.alarms(state)`                                            | Collect keyed timers without starting them or reading the clock.                                                                                     |
 | `actor(machine, options?)`                                         | `{ initial, stopped, start(), get(), send(event), can(event, at?), subscribe(listener), waitFor(matcher, opts?), waitForStep(pred, opts?), stop() }` |
 | `matches(state, ...tags)`                                          | narrowing type guard `state is Variant<S, K>`                                                                                                        |
@@ -745,19 +763,20 @@ Use one [storage slot](#upgrading-snapshots) per writer and handle `Incompatible
 
 ## Bundle size
 
-The default import includes the event-driven machine and actor. Each feature row includes `actor`, `withWork`, and the selected imports. Each total counts shared code once.
+The core row includes `machine`, `actor`, `match`, `matches`, `ActorStopped`, `IllegalTransition` and `StepLimit`. Each activity row includes `machine`, `actor` and the named helpers. Totals count shared code once.
 
-| Imports                                                | Minified | Gzipped |
+| Library imports                                        | Minified | Gzipped |
 | ------------------------------------------------------ | -------: | ------: |
-| All core exports                                       |  6,029 B | 2,769 B |
-| `invoke`                                               |  8,789 B | 3,806 B |
-| `after`                                                |  9,036 B | 3,956 B |
-| `effect`                                               |  9,666 B | 4,112 B |
-| `after` and `invoke`                                   |  9,764 B | 4,202 B |
-| Keyed `work` (includes `run`, `task` and keyed timers) | 10,916 B | 4,630 B |
-| All `/work` exports, including core                    | 13,746 B | 5,583 B |
+| Event-driven core                                      |  6,008 B | 2,730 B |
+| `invoke`                                               |  9,240 B | 3,972 B |
+| `after`                                                |  9,541 B | 4,146 B |
+| `effect`                                               | 10,118 B | 4,293 B |
+| `effects`                                              | 10,120 B | 4,294 B |
+| `after` and `invoke`                                   | 10,307 B | 4,401 B |
+| Keyed `work` (includes `run`, `task` and keyed timers) | 11,365 B | 4,784 B |
+| All root exports                                       | 14,067 B | 5,677 B |
 
-Run `pnpm build && pnpm size` to reproduce the measurements. [The size check](scripts/size.mjs) bundles the built package with Rolldown, minifies it and applies Node’s default gzip compression. It also checks which feature implementations remain in each bundle. `pnpm check` fails if the core reaches 3,000 gzipped bytes. Application code, persistence, verification and framework adapters are separate.
+Run `pnpm build && pnpm size` to reproduce the measurements. [The size check](scripts/size.mjs) minifies the built package with Rolldown, applies Node’s default gzip compression and checks which activity implementations remain in the source bundles. `pnpm check` fails if the core reaches 3,000 gzipped bytes. These figures exclude application code, persistence, verification and framework adapters.
 
 ## Licence
 

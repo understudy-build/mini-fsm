@@ -2,7 +2,7 @@
 
 Run `pnpm test:corpus` to exercise 62 named schedules from 18 of the 200 cases in _Implicit state machines_. The tests are self-contained. They encode the inputs, completion order and relevant observations from the Markdown cases. They do not execute the applications or require the corpus checkout. Some tests group related schedules, and others check extra failure paths. The test count and schedule count differ.
 
-The [dispatch examples](../tests/corpus/dispatch.test.ts) use the core. Machines that own requests, timers or subscriptions select their [features](../README.md#which-kind-of-work-fits) with `withWork`. Both use the same actor.
+The [dispatch examples](../tests/corpus/dispatch.test.ts) use the core. Machines with requests, timers or subscriptions declare [activities](../README.md#which-kind-of-work-fits) in `use`. Both use the same actor.
 
 ## Who owns the callback?
 
@@ -11,11 +11,11 @@ A dashboard shows games A and B. Remove B, put it back, then deliver an old scor
 A hand-written registry can handle all three scoreboard schedules. Give each stream a fresh entry, check that the entry is still current before accepting a score, remove it before calling close, and dispose late handles. Both that implementation and the [dashboard machine](../tests/corpus/ownership.test.ts) kept A live, stopped both B streams and ignored the obsolete score in the comparison. With keyed work, this is all the subscription management the caller writes.
 
 ```ts
-work: ({ boards }, { run }) => {
+use: f.work(({ boards }, { run }) => {
   for (const { game } of boards) {
     run(game, ({ deps, send }) => deps.watch(game, (score) => send({ _tag: "score", game, score })))
   }
-}
+})
 ```
 
 The actor compares the complete set on each active commit. That costs a pass over the declared jobs. A hand-written registry can process a single incremental update more cheaply if the source already delivers exact additions and removals. For one state-bound request, use `invoke` to avoid declaring the reply events.
