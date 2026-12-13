@@ -32,9 +32,9 @@ const notices = machine<{
     open: {
       to: [],
       on: {
-        show: (s, { id }) => (s.ids.includes(id) ? s : { ...s, ids: [...s.ids, id] }),
+        show: (s, { id }) => (s.ids.includes(id) ? undefined : { ...s, ids: [...s.ids, id] }),
         dismiss: (s, { id }) =>
-          s.ids.includes(id) ? { ...s, ids: s.ids.filter((key) => key !== id) } : s,
+          s.ids.includes(id) ? { ...s, ids: s.ids.filter((key) => key !== id) } : undefined,
       },
     },
   },
@@ -172,7 +172,7 @@ const invoice: string = step.state.invoice // step._tag is "entered"
 
 Each state's `to` lists the other states it may move to: a single tag (`to: "paying"`), a list (`to: ["idle", "confirming"]`), or omitted (`paid: {}`, equivalent to `to: []`) for a final state. Same-tag updates are always allowed.
 
-Return `undefined` (a bare `return`) from any handler (`states.*.on`, scoped `on.handle`, `after.to`, `invoke.done`, `invoke.fail`) to refuse the transition. Returning `state` itself is an accepted same-tag step (`stayed`, or `entered` when matched by `resetOn`), avoiding reference-equality ambiguity.
+Return `undefined` to refuse a transition in `on`, a shared handler, `after.to`, `invoke.done` or `invoke.fail`. Returning the current state accepts the event. The step is `stayed` unless a resource restarts. A bare `return` works in a guard. For a handler that always refuses, write `return undefined` so TypeScript 5.9 infers the expected return type.
 
 Use top-level `on` to share one handler across a subset of states without duplicating it or reaching for `Variant` casts:
 
@@ -211,9 +211,7 @@ Compile-time checks fail the build when:
 - `machine.done(state, result)` passes a wrong result type for a narrowed invoking state
 - `actor` or an adapter omits `deps` or `onOutput` when declared, or misses a key in an `onOutput` map
 
-At construction time, `machine` throws if an explicit `resetOn` event is not handled by that state. At runtime, untyped code that returns a tag outside `to` throws `IllegalTransition` (`from`, `to`, `trigger`).
-
-At construction, `machine` checks `initial`, `to`, `from` and every named `resetOn` event. An undeclared destination at runtime throws `IllegalTransition`.
+`machine` checks `initial`, `to` and `from` at construction. Each explicit `resetOn` event must have a handler in that state. An undeclared destination at runtime throws `IllegalTransition` with `from`, `to` and `trigger`.
 
 ### Pure steps and `can`
 
@@ -223,7 +221,7 @@ At construction, `machine` checks `initial`, `to`, `from` and every named `reset
 | ------------------------------------- | ----------------------------------------------------------------- |
 | `{ _tag: "ignored" }`                 | no handler for the trigger in this state                          |
 | `{ _tag: "refused", outputs }`        | handler returned `undefined` (even for a `resetOn` / `key` event) |
-| `{ _tag: "stayed", state, outputs }`  | same tag; running activity/timer keeps going                      |
+| `{ _tag: "stayed", state, outputs }`  | same tag, without restarting the current activity or timer        |
 | `{ _tag: "entered", state, outputs }` | new tag, or activity/timer restarted via `resetOn` / `key`        |
 
 `can(state, event)` is `true` for `stayed` and `entered`, and `false` for `ignored` and `refused`. It discards outputs, so UI controls can derive `disabled` directly from machine rules.
@@ -285,18 +283,19 @@ For a single request tied to one state, `invoke` usually needs fewer types than 
 
 - `invoke` runs one request. Supply `run(state, { deps?, signal })`, `done` and `fail`. A successful or failed settlement uses the latest state. Returning the same tag starts another request. Returning `undefined` refuses the step.
 - `after` schedules a transition with `{ ms, to }`. A delay can depend on the snapshot. `undefined` or `Infinity` disables the timer. A negative or invalid delay throws `RangeError`. The clock splits long delays into chunks.
-- `effect` starts a stream or observer. Supply a function `(state, { deps?, send, signal }) => void | Promise<void>` or `{ start, catch?, key?, resetOn? }`. Choose one of `effect` and `invoke` per state. A top-level `effect: { [name]: { from, start, catch?, key? } }` can span states. It stays active within `from` until its key changes.
+- `effect` starts a stream or observer. Supply a function `(state, { deps?, send, signal }) => void | Promise<void>` or `{ start, catch?, key?, resetOn? }`. A state can declare at most one of `effect` and `invoke`. A top-level `effect: { [name]: { from, start, catch?, key? } }` can span states. It stays active within `from` until its key changes.
 - Each state timer, effect or invoke can set its own `key` or `resetOn`. A changed key (compared with `Object.is`) or an accepted same-tag event matching `resetOn` restarts just that resource. Use one tag, a tag array, or `"*"` for all events.
 - `emit` queues one-shot outputs. The actor dispatches them through `onOutput` in order. Check `meta.subscribed` to suppress UI notifications after unmount. Outputs never replay on restore, subscribe, `can`, or `verify`.
 - `detached: true` belongs on the state. Once active, the actor keeps its timers, invokes, effects and keyed work alive after the last unsubscribe. It can start more work in that state and continue through other detached states. Entering an ordinary state with no subscribers or pin tears down the effects. Sending an event to an idle actor changes state without activating work. A later subscription or `start()` activates it again.
 
 ### Awaiting states and steps (`waitFor` and `waitForStep`)
 
-`actor.waitFor(matcher, { signal? })` handles the common state-matching case: pass a state tag (`waitFor("saved")`), array of tags (`waitFor(["saved", "failed"])`), or state predicate (`waitFor((s) => ...)`). It checks `actor.get()` immediately first (unless `signal` is already aborted) and resolves with the narrowed state `Variant<S, K>`.
+`actor.waitFor(matcher, { signal? })` resolves with the current or first future matching snapshot. Pass a tag, a list of tags or a predicate. Tags and type guards narrow the result.
 
 ```ts
+const settled = running.waitFor(["saved", "failed"], { signal })
 running.send("save")
-const settled = await running.waitFor(["saved", "failed"], { signal })
+const result = await settled
 ```
 
 For lower-level step inspection (including `ignored`, `refused`, `trigger`, and `outputs`), use `actor.waitForStep(predicate, { signal? })`, which resolves with the first subsequent `StepRecord` (`{ prev, trigger, step }`). Register `waitForStep` **before** calling `send` so follow-up steps produced inside the same synchronous drain are not missed.
@@ -390,7 +389,7 @@ const PaymentView = () => {
 }
 ```
 
-`fsm`, `initial` (which accepts a state, bare tag, or lazy `() => State` initializer), and `slot` are read once on mount like `useState`. Each step, `onError`, `deps`, `onOutput`, and `onStep` reads the latest render's values, so inline handlers and dependencies stay fresh without `useCallback` or `useMemo`. `send` is permanently stable and `can` is memoized per rendered state snapshot. Share an actor across components with `useActor(shared)` or narrow updates with `useActor(shared, (s) => s._tag)`.
+React captures `fsm`, `initial`, `slot`, `clock` and `maxSteps` on mount. It reads `onError`, `deps`, `onOutput` and `onStep` from the latest committed render. `send` stays stable and `can` is memoized per rendered snapshot. Share an actor with `useActor(shared)` or narrow updates with `useActor(shared, (s) => s._tag)`.
 
 ### Vue
 
@@ -572,7 +571,7 @@ A verified result covers the sampled model. Timers are explored as possible inpu
 | `{ _tag: "partial", states, reason, limit }`                             | nothing broke, but `depth` or `maxStates` cut the search off                               |
 | `{ _tag: "broken", invariant, initial, trace, step?, error?, trigger? }` | a failed property or exploration error with its shortest completed trace                   |
 
-Use `goal` for a list of all snapshots without a path to the target. The `stranded` report includes their shortest traces. A stuck state or a missing tag takes precedence unless `from` explicitly starts later in the graph, in which case only stuck states preempt `stranded`. Pass a state or bare tag to `from`.
+Use `goal` to list **all** snapshots without a path to one target. The `stranded` report includes their shortest traces. Stuck states and missing tags take precedence. When `from` specifies a state or bare tag, earlier tags can be unreachable, so only stuck states take precedence. Named `eventually` checks run first and return the shortest counterexample across goals.
 
 ### Replaying a failure
 
@@ -611,7 +610,6 @@ A synchronous failure in a save, observer, output or cleanup leaves siblings fre
 - Return `undefined` to refuse a transition. Returning the current object accepts it.
 - Rename state and scoped `run` to `effect`. Move `catch` inside the effect and use `resetOn` on each timer, invoke or effect in place of node-level `restart`.
 - Use `waitForStep` for step records. `waitFor` matches the current or next state. Destructure framework bindings by name.
-
 - `stop()` is terminal. Use the unsubscribe function to pause a view and create a new actor after a permanent stop.
 - Move `abortOnUnsubscribe: false` from an invoke to `detached: true` on its state. This keeps all work in that state alive, including chained detached states.
 - `transition()` now narrows results for known event handlers. A handler that always changes tags yields only `entered`. Remove branches TypeScript now proves unreachable.
@@ -639,7 +637,7 @@ A synchronous failure in a save, observer, output or cleanup leaves siblings fre
 | `/persist` `encode(state)`, `skip`, `clear`                        | Return a snapshot, preserve the current checkpoint, or remove it.                                                                                    |
 | `/persist` `IncompatibleSnapshot`                                  | Restore error with `key`, `version` and `reason` for an unsupported version or failed migration.                                                     |
 | `/verify` `eventually`, `stuck`                                    | Named goal predicates and the list of non-final tags with a trapped snapshot.                                                                        |
-| `/verify` `verify(machine, options)`                               | `{ _tag: "verified" \| "incomplete" \| "partial" \| "broken", ... }`                                                                                 |
+| `/verify` `verify(machine, options)`                               | `{ _tag: "verified" \| "stranded" \| "incomplete" \| "partial" \| "broken", ... }`                                                                   |
 | `/verify` `replay(machine, source)`                                | `{ _tag: "replayed" \| "diverged", ... }`                                                                                                            |
 | `/verify` `manualClock(initialMs?)`                                | `{ now(), schedule(ms, callback), advance(ms), pending }`                                                                                            |
 | `/react` `useMachine` / `useActor`                                 | `{ state, send, can, actor }` / `{ state, send, can }` or `useActor(a, select) => { state, send }`                                                   |
@@ -647,7 +645,7 @@ A synchronous failure in a save, observer, output or cleanup leaves siblings fre
 | `/solid` `createMachine` / `createActor`                           | `{ state: Accessor, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                                  |
 | `/svelte` `createMachine` / `createActor`                          | `{ state, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                                                            |
 
-With Rolldown minification, the core is about 10.6 kB (4.5 kB gzipped). Persistence and verification are optional imports. The package has no runtime dependencies.
+With Rolldown minification, the core is about 11.7 kB (4.8 kB gzipped). Persistence and verification are optional imports. The package has no runtime dependencies.
 
 ## Licence
 
