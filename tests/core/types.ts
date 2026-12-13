@@ -3,6 +3,7 @@
 // would check against the widest graph and let every move through.
 import type { Readable } from "svelte/store"
 import { expectTypeOf } from "vitest"
+import type { ShallowRef } from "vue"
 
 import { useActor as useReactActor, useMachine as useReact } from "../../src/adapters/react.ts"
 import {
@@ -44,8 +45,9 @@ const door = machine<{ state: Door; event: Push }>()
 // An actor is a Svelte readable store, so `$search` works in markup.
 expectTypeOf(actor(searchMachine)).toExtend<Readable<State>>()
 
-// The graph keeps each state's literal exits.
+// The graph keeps each state's normalized literal exits (including single-tag `to` and omitted `to`).
 expectTypeOf(searchMachine.graph.idle).toEqualTypeOf<readonly ["loading"]>()
+expectTypeOf(cartMachine.graph.paid).toEqualTypeOf<readonly []>()
 
 // Exported type helpers extract unions from machines and actors.
 expectTypeOf<StateOf<typeof searchMachine>>().toEqualTypeOf<State>()
@@ -138,7 +140,7 @@ actor(searchMachine, { onOutput: () => {} })
 // @ts-expect-error searchMachine declares no deps so `deps` is disallowed
 actor(searchMachine, { deps: {} })
 
-// `deps` + `invoke` + `after` + scoped `on`: full inference checks.
+// `deps` + plain-object `invoke` + `after` + scoped `on` + bare-tag shorthands: full inference checks.
 type Payment =
   | { readonly _tag: "idle" }
   | { readonly _tag: "paying"; readonly invoice: string }
@@ -150,6 +152,7 @@ type PaymentEvent = { readonly _tag: "pay"; readonly invoice: string } | { reado
 type PaymentOutput =
   | { readonly _tag: "redirect"; readonly url: string }
   | { readonly _tag: "payFailed"; readonly error: unknown }
+  | { readonly _tag: "settled" }
 
 type PaymentDeps = {
   readonly pay: (invoice: string, opts: { signal: AbortSignal }) => Promise<"paid" | "challenged">
@@ -165,57 +168,61 @@ const paymentMachine = machine<{
   output: PaymentOutput
   deps: PaymentDeps
 }>()({
-  initial: { _tag: "idle" },
+  initial: "idle",
   on: {
     cancel: {
       from: ["paying", "confirming"],
       handle: (state) => {
         expectTypeOf(state.invoice).toEqualTypeOf<string>()
-        return state.invoice === "locked" ? undefined : { _tag: "idle" }
+        if (state.invoice === "locked") return
+        return "idle"
       },
     },
   },
   states: {
     idle: {
-      to: ["paying"],
+      to: "paying",
       on: { pay: (_, { invoice }) => ({ _tag: "paying", invoice }) },
     },
     paying: {
       to: ["idle", "confirming"],
-      invoke: (task) =>
-        task({
-          run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
-          done: ({ invoice }, result) => {
-            expectTypeOf(result).toEqualTypeOf<"paid" | "challenged">()
-            return result === "challenged" ? { _tag: "confirming", invoice } : { _tag: "idle" }
-          },
-          fail: (_, error, emit) => {
-            emit({ _tag: "payFailed", error })
-            return { _tag: "idle" }
-          },
-        }),
+      invoke: {
+        run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+        done: ({ invoice }, result, emit) => {
+          expectTypeOf(result).toEqualTypeOf<"paid" | "challenged">()
+          if (result === "challenged") return { _tag: "confirming", invoice }
+          emit("settled")
+          return "idle"
+        },
+        fail: (_, error, emit) => {
+          emit({ _tag: "payFailed", error })
+          return "idle"
+        },
+      },
     },
     confirming: {
       to: ["idle", "redirecting"],
-      invoke: (task) =>
-        task({
-          run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
-          done: ({ invoice }, result, emit) => {
-            if (result._tag === "paid") return { _tag: "idle" }
-            emit({ _tag: "redirect", url: result.url })
-            return { _tag: "redirecting", invoice }
-          },
-          fail: (_, error, emit) => {
-            emit({ _tag: "payFailed", error })
-            return { _tag: "idle" }
-          },
-        }),
+      invoke: {
+        run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
+        done: ({ invoice }, result, emit) => {
+          if (result._tag === "paid") {
+            emit("settled")
+            return "idle"
+          }
+          emit({ _tag: "redirect", url: result.url })
+          return { _tag: "redirecting", invoice }
+        },
+        fail: (_, error, emit) => {
+          emit({ _tag: "payFailed", error })
+          return "idle"
+        },
+      },
     },
     redirecting: {
-      to: ["idle"],
+      to: "idle",
       after: {
         ms: (state) => state.invoice.length * 1000,
-        to: () => ({ _tag: "idle" }),
+        to: "idle",
       },
     },
   },
@@ -236,6 +243,7 @@ const fakePaymentDeps: PaymentDeps = {
 const paymentOutputs = {
   redirect: () => {},
   payFailed: () => {},
+  settled: () => {},
 }
 
 // `deps` and `onOutput` are both required on `actor` and every framework adapter.
@@ -244,10 +252,18 @@ actor(paymentMachine, { onOutput: paymentOutputs })
 // @ts-expect-error onOutput is required
 actor(paymentMachine, { deps: fakePaymentDeps })
 const paymentActor = actor(paymentMachine, {
-  initial: () => ({ _tag: "idle" }),
+  initial: () => "idle",
   deps: fakePaymentDeps,
   onOutput: paymentOutputs,
 })
+actor(paymentMachine, {
+  initial: "idle",
+  deps: fakePaymentDeps,
+  onOutput: paymentOutputs,
+})
+// @ts-expect-error `paying` has required `invoice` field, so bare string `initial` is disallowed
+actor(paymentMachine, { initial: "paying", deps: fakePaymentDeps, onOutput: paymentOutputs })
+
 // String shorthand works for bare events (`cancel`), and is rejected for payloaded events (`pay`).
 paymentActor.send("cancel")
 paymentActor.can("cancel")
@@ -271,9 +287,22 @@ machine<{ state: Door; event: Push; deps: () => void }>()
 // @ts-expect-error union containing a callable is disallowed
 machine<{ state: Door; event: Push; deps: { readonly x: number } | (() => void) }>()
 
-// Scoped `on` prevents spreading `state` into an illegal or malformed variant.
+// Scoped `on` prevents spreading `state` into an illegal or malformed variant, and accepts bare target tags.
 machine<{ state: Payment; event: PaymentEvent }>()({
-  initial: { _tag: "idle" },
+  initial: "idle",
+  on: {
+    cancel: { from: ["paying", "confirming"], handle: "idle" },
+  },
+  states: {
+    idle: { to: "paying" },
+    paying: { to: ["idle", "confirming"] },
+    confirming: { to: ["idle", "redirecting"] },
+    redirecting: { to: "idle" },
+  },
+})
+
+machine<{ state: Payment; event: PaymentEvent }>()({
+  initial: "idle",
   on: {
     cancel: {
       from: ["paying", "confirming"],
@@ -282,10 +311,10 @@ machine<{ state: Payment; event: PaymentEvent }>()({
     },
   },
   states: {
-    idle: { to: ["paying"] },
+    idle: { to: "paying" },
     paying: { to: ["idle", "confirming"] },
     confirming: { to: ["idle", "redirecting"] },
-    redirecting: { to: ["idle"] },
+    redirecting: { to: "idle" },
   },
 })
 
@@ -295,20 +324,19 @@ type FetchState =
   | { readonly _tag: "done" }
   | { readonly _tag: "err" }
 const fetchAny = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
-  initial: { _tag: "loading" },
+  initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          // oxlint-disable-next-line typescript/no-explicit-any
-          run: async (): Promise<any> => ({ ok: true }),
-          done: () => ({ _tag: "done" }),
-          fail: () => ({ _tag: "err" }),
-        }),
+      invoke: {
+        // oxlint-disable-next-line typescript/no-explicit-any
+        run: async (): Promise<any> => ({ ok: true }),
+        done: "done",
+        fail: "err",
+      },
     },
-    done: { to: [] },
-    err: { to: [] },
+    done: {},
+    err: {},
   },
 })
 verify(fetchAny, {
@@ -319,19 +347,18 @@ verify(fetchAny, {
 verify(fetchAny, { events: [], invokes: { loading: { done: [{ ok: true }] } } })
 
 const fetchUnknown = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
-  initial: { _tag: "loading" },
+  initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          run: async (): Promise<unknown> => "raw",
-          done: () => ({ _tag: "done" }),
-          fail: () => ({ _tag: "err" }),
-        }),
+      invoke: {
+        run: async (): Promise<unknown> => "raw",
+        done: "done",
+        fail: "err",
+      },
     },
-    done: { to: [] },
-    err: { to: [] },
+    done: {},
+    err: {},
   },
 })
 expectTypeOf<InvokesOf<typeof fetchUnknown>>().toEqualTypeOf<{ readonly loading: unknown }>()
@@ -343,19 +370,21 @@ verify(fetchUnknown, {
 verify(fetchUnknown, { events: [], invokes: { loading: { done: ["raw"] } } })
 
 const fetchMaybeVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
-  initial: { _tag: "loading" },
+  initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          run: async (): Promise<string | void> => undefined,
-          done: () => ({ _tag: "done" }),
-          fail: () => ({ _tag: "err" }),
-        }),
+      invoke: {
+        run: async (): Promise<string | void> => undefined,
+        done: (_, result) => {
+          expectTypeOf(result).toEqualTypeOf<string | void>()
+          return "done"
+        },
+        fail: "err",
+      },
     },
-    done: { to: [] },
-    err: { to: [] },
+    done: {},
+    err: {},
   },
 })
 verify(fetchMaybeVoid, {
@@ -365,22 +394,39 @@ verify(fetchMaybeVoid, {
 })
 
 const fetchVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
-  initial: { _tag: "loading" },
+  initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          run: async () => {},
-          done: () => ({ _tag: "done" }),
-          fail: () => ({ _tag: "err" }),
-        }),
+      invoke: {
+        run: async () => {},
+        done: "done",
+        fail: "err",
+      },
     },
-    done: { to: [] },
-    err: { to: [] },
+    done: {},
+    err: {},
   },
 })
 verify(fetchVoid, { events: [], invokes: { loading: {} } })
+
+// Non-Promise `invoke.run` is rejected at compile time.
+machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+  initial: "loading",
+  states: {
+    loading: {
+      to: ["done", "err"],
+      invoke: {
+        run: () => 42,
+        done: "done",
+        // @ts-expect-error `invoke.run` must return a Promise
+        fail: "err",
+      },
+    },
+    done: {},
+    err: {},
+  },
+})
 
 // `verify` requires typed `invokes` samples for machines with `invoke` and accepts bare event strings.
 // @ts-expect-error invokes is required for paymentMachine
@@ -391,6 +437,8 @@ verify(paymentMachine, {
     paying: { done: ["paid", "challenged"] },
     confirming: { done: [{ _tag: "paid" }, { _tag: "redirect", url: "https://example.com" }] },
   },
+  goal: (s) => s._tag === "idle",
+  from: "idle",
 })
 verify(paymentMachine, {
   events: [],
@@ -403,152 +451,218 @@ verify(paymentMachine, {
 // @ts-expect-error invokes is disallowed on machines without invoke
 verify(searchMachine, { events: [], invokes: {} })
 
-// A guard returns `state` to refuse an event, and a final state may still update itself.
+// A guard returns `undefined` (bare `return`) to refuse an event; omitting `to` marks a final state.
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
-    open: { to: ["closed"], on: { push: () => ({ _tag: "closed", locked: false }) } },
+    open: { to: "closed", on: { push: () => ({ _tag: "closed", locked: false }) } },
     closed: {
       to: ["open", "welded"],
       on: {
-        push: (state) => (state.locked ? state : { _tag: "open" }),
-        weld: () => ({ _tag: "welded" }),
+        push: (state) => {
+          if (state.locked) return
+          return "open"
+        },
+        weld: "welded",
       },
     },
-    welded: { to: [], on: { weld: () => ({ _tag: "welded" }) } },
+    welded: { on: { weld: "welded" } },
+  },
+})
+
+// Target states with required fields reject bare string shorthand (static or returned).
+door({
+  initial: "open",
+  states: {
+    // @ts-expect-error `closed` requires `{ locked: boolean }`
+    open: { to: "closed", on: { push: "closed" } },
+    closed: {},
+    welded: {},
   },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
+  states: {
+    // @ts-expect-error `closed` requires `{ locked: boolean }`
+    open: { to: "closed", on: { push: () => "closed" } },
+    closed: {},
+    welded: {},
+  },
+})
+
+// Bare `initial` rejects states with required fields.
+door({
+  // @ts-expect-error `closed` requires `{ locked: boolean }`
+  initial: "closed",
+  states: { open: {}, closed: {}, welded: {} },
+})
+
+// Bare `emit` rejects outputs with required fields.
+machine<{
+  state: { readonly _tag: "a" }
+  event: { readonly _tag: "go" }
+  output: { readonly _tag: "ping" } | { readonly _tag: "msg"; readonly text: string }
+}>()({
+  initial: "a",
+  states: {
+    a: {
+      on: {
+        go: (_, __, emit) => {
+          emit("ping")
+          // @ts-expect-error `msg` requires `{ text: string }`
+          emit("msg")
+          return "a"
+        },
+      },
+    },
+  },
+})
+
+door({
+  initial: "open",
   // @ts-expect-error every state tag must be handled: `welded` is missing
-  states: { open: { to: ["closed"] }, closed: { to: [] } },
+  states: { open: { to: "closed" }, closed: {} },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   // @ts-expect-error `ajar` is not a state
-  states: { open: { to: [] }, closed: { to: [] }, welded: { to: [] }, ajar: { to: [] } },
+  states: { open: {}, closed: {}, welded: {}, ajar: {} },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
     // @ts-expect-error `to` only names other states: `clsoed` is not one
     open: { to: ["clsoed"] },
-    closed: { to: [] },
-    welded: { to: [] },
+    closed: {},
+    welded: {},
   },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
-    // @ts-expect-error a state cannot list itself in `to`
+    // @ts-expect-error a state cannot list itself in `to` (array)
     open: { to: ["open"] },
-    closed: { to: [] },
-    welded: { to: [] },
+    closed: {},
+    welded: {},
   },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
+  states: {
+    // @ts-expect-error a state cannot list itself in `to` (single tag)
+    open: { to: "open" },
+    closed: {},
+    welded: {},
+  },
+})
+
+door({
+  initial: "open",
   states: {
     // @ts-expect-error `open` may only move to `closed`
-    open: { to: ["closed"], on: { push: () => ({ _tag: "welded" }) } },
-    closed: { to: [] },
-    welded: { to: [] },
+    open: { to: "closed", on: { push: "welded" } },
+    closed: {},
+    welded: {},
   },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
-    open: { to: [] },
-    closed: { to: [] },
-    // @ts-expect-error a final state cannot leave
+    open: {},
+    closed: {},
+    // @ts-expect-error an omitted-`to` final state cannot leave
+    welded: { on: { push: "open" } },
+  },
+})
+
+door({
+  initial: "open",
+  states: {
+    open: {},
+    closed: {},
+    // @ts-expect-error an explicit `to: []` final state cannot leave
     welded: { to: [], on: { push: () => ({ _tag: "open" }) } },
   },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
     // @ts-expect-error an unknown event tag is rejected: `pull` is not an event
-    open: { to: ["closed"], on: { pull: () => ({ _tag: "closed", locked: false }) } },
-    closed: { to: [] },
-    welded: { to: [] },
+    open: { to: "closed", on: { pull: () => ({ _tag: "closed", locked: false }) } },
+    closed: {},
+    welded: {},
   },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
-    // @ts-expect-error `restart` only names events: `pull` is not one
-    open: { to: [], restart: ["pull"] },
-    closed: { to: [] },
-    welded: { to: [] },
+    open: {
+      after: {
+        ms: 100,
+        to: "open",
+        // @ts-expect-error `resetOn` only names events: `pull` is not one
+        resetOn: ["pull"],
+      },
+    },
+    closed: {},
+    welded: {},
   },
 })
 
 door({
-  initial: { _tag: "open" },
-  states: {
-    // @ts-expect-error `catch` is not allowed without `run`
-    open: { to: [], catch: () => ({ _tag: "push" }) },
-    closed: { to: [] },
-    welded: { to: [] },
-  },
-})
-
-door({
-  initial: { _tag: "open" },
+  initial: "open",
   on: {
     push: {
       from: ["open", "welded"],
-      // @ts-expect-error `welded` has `to: []`, so a scoped handler cannot move to `closed`
+      // @ts-expect-error `welded` has no `to`, so a scoped handler cannot move to `closed`
       handle: () => ({ _tag: "closed", locked: false }),
     },
   },
   states: {
-    open: { to: ["closed"] },
-    closed: { to: ["open"] },
-    welded: { to: [] },
+    open: { to: "closed" },
+    closed: { to: "open" },
+    welded: {},
   },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   on: {
     push: {
       from: "*",
-      // @ts-expect-error `welded` has `to: []`, so `from: "*"` cannot move to `closed`
+      // @ts-expect-error `welded` has no `to`, so `from: "*"` cannot move to `closed`
       handle: () => ({ _tag: "closed", locked: false }),
     },
   },
   states: {
-    open: { to: ["closed"] },
-    closed: { to: ["open"] },
-    welded: { to: [] },
+    open: { to: "closed" },
+    closed: { to: "open" },
+    welded: {},
   },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
     open: {
-      to: ["closed"],
+      to: "closed",
       // @ts-expect-error `after.to` cannot move to `welded`
-      after: { ms: 100, to: () => ({ _tag: "welded" }) },
+      after: { ms: 100, to: "welded" },
     },
-    closed: { to: [] },
-    welded: { to: [] },
+    closed: {},
+    welded: {},
   },
 })
 
-// --- 0.9 type checks ---
-
-// 1. BareEventTag: accepts optional-only payloads, rejects required, required `T | undefined`, and multi-shape same-tag unions.
+// BareEventTag: accepts optional-only payloads, rejects required, required `T | undefined`, and multi-shape same-tag unions.
 type BareTestEvent =
   | { readonly _tag: "opt"; readonly note?: string }
   | { readonly _tag: "req"; readonly note: string }
@@ -557,8 +671,8 @@ type BareTestEvent =
   | { readonly _tag: "multi"; readonly y: string }
 
 const bareMachine = machine<{ state: { readonly _tag: "a" }; event: BareTestEvent }>()({
-  initial: { _tag: "a" },
-  states: { a: { to: [] } },
+  initial: "a",
+  states: { a: {} },
 })
 const bareActor = actor(bareMachine)
 bareActor.send("opt")
@@ -573,21 +687,24 @@ bareActor.send("multi")
 // @ts-expect-error multi-shape same-tag union cannot use string shorthand on `can`
 bareActor.can("multi")
 
-// 2. AfterConfig["ms"] accepts static `number | undefined`.
+// `AfterConfig["ms"]` accepts static `number | undefined`, and `after.to` can return `undefined` to refuse.
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
     open: {
-      to: ["closed"],
-      after: { ms: undefined as number | undefined, to: () => ({ _tag: "closed", locked: false }) },
+      to: "closed",
+      after: {
+        ms: undefined as number | undefined,
+        to: () => undefined,
+      },
     },
-    closed: { to: [] },
-    welded: { to: [] },
+    closed: {},
+    welded: {},
   },
 })
 
-// 3. `machine.done` enforces `Inv[K]` for narrowed single-tag states, accepts `unknown` for wide unions,
-//    and narrows return `Step` via `G` for `done`/`fail`/`after`.
+// `machine.done` enforces `Inv[K]` for narrowed single-tag states, accepts `unknown` for wide unions,
+// and narrows return `Step` via `G` for `done`/`fail`/`after`.
 const payingDone = paymentMachine.done({ _tag: "paying", invoice: "inv-1" }, "paid")
 if (payingDone._tag === "entered" || payingDone._tag === "stayed") {
   expectTypeOf(payingDone.state).toEqualTypeOf<Variant<Payment, "paying" | "idle" | "confirming">>()
@@ -625,7 +742,7 @@ useVue(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSolid(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSvelte(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 
-// 4. `Actor<S, E, O = Tagged>` compatibility and `OutputOf` extraction.
+// `Actor<S, E, O = Tagged>` compatibility and `OutputOf` extraction.
 const cartActor = actor(cartMachine, {
   onOutput: (output, meta) => {
     expectTypeOf(output).toEqualTypeOf<CartOutput>()
@@ -645,33 +762,55 @@ expectTypeOf<OutputOf<{}>>().toEqualTypeOf<never>()
 expectTypeOf<StateOf<typeof cartActor>>().toEqualTypeOf<Cart>()
 expectTypeOf<EventOf<typeof cartActor>>().toEqualTypeOf<CartEvent>()
 
-// 5. `waitFor` predicate and type-guard overloads infer `StepRecord<S, E, O>` and narrowed `R`.
-const waitPred = cartActor.waitFor((record) => {
+// `waitFor` narrows by tag, tag list, or state guard; `waitForStep` narrows `StepRecord`.
+expectTypeOf(cartActor.waitFor("paid")).toEqualTypeOf<Promise<Variant<Cart, "paid">>>()
+expectTypeOf(cartActor.waitFor(["cart", "paying"])).toEqualTypeOf<
+  Promise<Variant<Cart, "cart" | "paying">>
+>()
+expectTypeOf(cartActor.waitFor((s) => s._tag === "cart" && s.items > 2)).toEqualTypeOf<
+  Promise<Cart>
+>()
+const isPaying = (s: Cart): s is Variant<Cart, "paying"> => s._tag === "paying"
+expectTypeOf(cartActor.waitFor(isPaying)).toEqualTypeOf<Promise<Variant<Cart, "paying">>>()
+// @ts-expect-error empty tag list is disallowed in `waitFor`
+void cartActor.waitFor([])
+// @ts-expect-error unknown state tag in `waitFor`
+void cartActor.waitFor("unknown")
+
+const waitStepPred = cartActor.waitForStep((record) => {
   expectTypeOf(record).toEqualTypeOf<StepRecord<Cart, CartEvent, CartOutput>>()
   return record.step._tag === "entered"
 })
-expectTypeOf(waitPred).toEqualTypeOf<Promise<StepRecord<Cart, CartEvent, CartOutput>>>()
+expectTypeOf(waitStepPred).toEqualTypeOf<Promise<StepRecord<Cart, CartEvent, CartOutput>>>()
 
 type EnteredPaid = StepRecord<Cart, CartEvent, CartOutput> & {
   readonly step: { readonly _tag: "entered"; readonly state: Variant<Cart, "paid"> }
 }
 const isEnteredPaid = (r: StepRecord<Cart, CartEvent, CartOutput>): r is EnteredPaid =>
   r.step._tag === "entered" && r.step.state._tag === "paid"
-const waitGuard = cartActor.waitFor(isEnteredPaid)
-expectTypeOf(waitGuard).toEqualTypeOf<Promise<EnteredPaid>>()
+const waitStepGuard = cartActor.waitForStep(isEnteredPaid)
+expectTypeOf(waitStepGuard).toEqualTypeOf<Promise<EnteredPaid>>()
 
-// 6. Top-level scoped `run`: narrows `state` to `from`, rejects unknown tags and malformed entries;
-//    7-argument `Definition` stays valid; per-state `invoke` + `run` remains rejected.
-const scopedRunMachine = machine<{ state: Payment; event: PaymentEvent; deps: PaymentDeps }>()({
-  initial: { _tag: "idle" },
-  run: {
+// Top-level scoped `effect`: narrows `state` to `from`, supports `key`, rejects unknown tags and malformed entries;
+// per-state `invoke` + `effect` remains rejected.
+const scopedEffectMachine = machine<{
+  state: Payment
+  event: PaymentEvent
+  deps: PaymentDeps
+}>()({
+  initial: "idle",
+  effect: {
     active: {
       from: ["paying", "confirming"],
+      key: (state) => {
+        expectTypeOf(state).toEqualTypeOf<Variant<Payment, "paying" | "confirming">>()
+        return state.invoice
+      },
       start: (state, scope) => {
         expectTypeOf(state).toEqualTypeOf<Variant<Payment, "paying" | "confirming">>()
         expectTypeOf(scope.deps).toEqualTypeOf<PaymentDeps>()
       },
-      catch: () => ({ _tag: "cancel" }),
+      catch: () => "cancel",
     },
     all: {
       from: "*",
@@ -681,48 +820,48 @@ const scopedRunMachine = machine<{ state: Payment; event: PaymentEvent; deps: Pa
     },
   },
   states: {
-    idle: { to: ["paying"] },
+    idle: { to: "paying" },
     paying: { to: ["idle", "confirming"] },
     confirming: { to: ["idle", "redirecting"] },
-    redirecting: { to: ["idle"] },
+    redirecting: { to: "idle" },
   },
 })
-void scopedRunMachine
+void scopedEffectMachine
 
 door({
-  initial: { _tag: "open" },
-  run: {
-    // @ts-expect-error unknown state tag in `run.from`
+  initial: "open",
+  effect: {
+    // @ts-expect-error unknown state tag in `effect.from`
     bad: { from: ["ajar"], start: () => {} },
   },
-  states: { open: { to: [] }, closed: { to: [] }, welded: { to: [] } },
+  states: { open: {}, closed: {}, welded: {} },
 })
 
 door({
-  initial: { _tag: "open" },
-  run: {
-    // @ts-expect-error `undefined` entry in `run` is disallowed
+  initial: "open",
+  effect: {
+    // @ts-expect-error `undefined` entry in `effect` is disallowed
     watch: undefined,
   },
-  states: { open: { to: [] }, closed: { to: [] }, welded: { to: [] } },
+  states: { open: {}, closed: {}, welded: {} },
 })
 
 door({
-  initial: { _tag: "open" },
-  run: {
+  initial: "open",
+  effect: {
     // @ts-expect-error `from: undefined` is disallowed
     watch: { from: undefined, start: () => {} },
   },
-  states: { open: { to: [] }, closed: { to: [] }, welded: { to: [] } },
+  states: { open: {}, closed: {}, welded: {} },
 })
 
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   // @ts-expect-error numeric key missing `start` is disallowed
-  run: {
+  effect: {
     123: { from: ["open"] },
   },
-  states: { open: { to: [] }, closed: { to: [] }, welded: { to: [] } },
+  states: { open: {}, closed: {}, welded: {} },
 })
 
 // 7-argument Definition annotation remains valid.
@@ -731,36 +870,36 @@ type SevenArgDef = Definition<
   Push,
   never,
   never,
-  { open: readonly ["closed"]; closed: readonly []; welded: readonly [] },
+  { open: "closed" },
   Record<string, never>,
   Record<string, never>
 >
 const sevenArgCheck = (d: SevenArgDef) => d.initial
 void sevenArgCheck
 
-// Per-state `invoke` and `run` remain mutually exclusive.
+// Per-state `invoke` and `effect` remain mutually exclusive.
 door({
-  initial: { _tag: "open" },
+  initial: "open",
   states: {
-    // @ts-expect-error per-state `invoke` and `run` cannot coexist
     open: {
-      to: ["closed"],
-      invoke: (task) =>
-        task({
-          run: async () => 1,
-          done: () => ({ _tag: "closed", locked: false }),
-          fail: () => ({ _tag: "open" }),
-        }),
-      run: () => {},
+      to: "closed",
+      invoke: {
+        run: async () => 1,
+        done: () => ({ _tag: "closed", locked: false }),
+        fail: "open",
+      },
+      // @ts-expect-error per-state `invoke` and `effect` cannot coexist
+      effect: () => {},
     },
-    closed: { to: [] },
-    welded: { to: [] },
+    closed: {},
+    welded: {},
   },
 })
 
-// 7. 2-arg `VerifyOptions<S, E>`, 3-arg `VerifyOptions<S, E, Inv>`, and 2-arg `Report<S, E>` work with output-emitting machines.
+// 2-arg `VerifyOptions<S, E>`, 3-arg `VerifyOptions<S, E, Inv>`, and 2-arg `Report<S, E>` work with output-emitting machines.
 const cartVerifyOpts: VerifyOptions<Cart, CartEvent> = {
   events: ["add", "pay"],
+  goal: (state) => state._tag === "paid",
   transitions: {
     "always ok": (record) => {
       expectTypeOf(record.step._tag).toEqualTypeOf<"entered" | "stayed" | "refused" | "ignored">()
@@ -769,7 +908,9 @@ const cartVerifyOpts: VerifyOptions<Cart, CartEvent> = {
   },
 }
 const cartReport: Report<Cart, CartEvent> = verify(cartMachine, cartVerifyOpts)
-void cartReport
+if (cartReport._tag === "stranded") {
+  expectTypeOf(cartReport.stranded[0]?.state).toEqualTypeOf<Cart | undefined>()
+}
 
 const paymentVerifyOpts: VerifyOptions<Payment, PaymentEvent, InvokesOf<typeof paymentMachine>> = {
   events: [{ _tag: "pay", invoice: "1" }, "cancel"],
@@ -781,15 +922,42 @@ const paymentVerifyOpts: VerifyOptions<Payment, PaymentEvent, InvokesOf<typeof p
 const paymentReport: Report<Payment, PaymentEvent> = verify(paymentMachine, paymentVerifyOpts)
 void paymentReport
 
-// 8. Adapter 4th return slot / `.actor` exposes `Actor<S, E, O>`.
+// Adapter object returns `{ state, send, can, actor }` and `useActor`/`createActor` `select` overload.
 const checkAdapters = () => {
-  const [, , , reactActor] = useReact(cartMachine, { onOutput: () => {} })
-  expectTypeOf(reactActor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
-  const [, , , vueActor] = useVue(cartMachine, { onOutput: () => {} })
-  expectTypeOf(vueActor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
-  const [, , , solidActor] = createSolid(cartMachine, { onOutput: () => {} })
-  expectTypeOf(solidActor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+  const reactView = useReact(cartMachine, { onOutput: () => {} })
+  expectTypeOf(reactView.state).toEqualTypeOf<Cart>()
+  expectTypeOf(reactView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+
+  const reactSelected = useReactActor(cartActor, (s) => s._tag)
+  expectTypeOf(reactSelected.state).toEqualTypeOf<Cart["_tag"]>()
+  // @ts-expect-error `can` is omitted when `select` is provided
+  void reactSelected.can
+
+  const vueView = useVue(cartMachine, { onOutput: () => {} })
+  expectTypeOf(vueView.state).toEqualTypeOf<Readonly<ShallowRef<Cart>>>()
+  expectTypeOf(vueView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+
+  const vueSelected = useVueActor(cartActor, (s) => s._tag)
+  expectTypeOf(vueSelected.state).toEqualTypeOf<Readonly<ShallowRef<Cart["_tag"]>>>()
+  // @ts-expect-error `can` is omitted when `select` is provided
+  void vueSelected.can
+
+  const solidView = createSolid(cartMachine, { onOutput: () => {} })
+  expectTypeOf(solidView.state()).toEqualTypeOf<Cart>()
+  expectTypeOf(solidView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+
+  const solidSelected = createSolidActor(cartActor, (s) => s._tag)
+  expectTypeOf(solidSelected.state()).toEqualTypeOf<Cart["_tag"]>()
+  // @ts-expect-error `can` is omitted when `select` is provided
+  void solidSelected.can
+
   const svelteView = createSvelte(cartMachine, { onOutput: () => {} })
+  expectTypeOf(svelteView.state).toEqualTypeOf<Cart>()
   expectTypeOf(svelteView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+
+  const svelteSelected = createSvelteActor(cartActor, (s) => s._tag)
+  expectTypeOf(svelteSelected.state).toEqualTypeOf<Cart["_tag"]>()
+  // @ts-expect-error `can` is omitted when `select` is provided
+  void svelteSelected.can
 }
 void checkAdapters

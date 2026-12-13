@@ -23,36 +23,64 @@ import {
  * Subscribes a Vue component or `effectScope` (such as a Pinia store) to an existing `actor`.
  * Inside a component, activities start on mount and server/hydration render `running.initial`
  * before moving to `running.get()`. Inside an `effectScope` without a component instance,
- * subscription runs immediately and cleans up on scope disposal.
+ * subscription runs immediately and cleans up on scope disposal. Pass an optional `select`
+ * function to subscribe only to a derived slice (compared with `Object.is`).
  */
-export const useActor = <S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
+export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
   running: Actor<S, E, O>,
-): readonly [
-  Readonly<ShallowRef<S>>,
-  (event: EventInput<E>) => void,
-  (event: EventInput<E>) => boolean,
-] => {
+): {
+  readonly state: Readonly<ShallowRef<S>>
+  readonly send: (event: EventInput<E>) => void
+  readonly can: (event: EventInput<E>) => boolean
+}
+export function useActor<S extends Tagged, E extends Tagged, Selected, O extends Tagged = Tagged>(
+  running: Actor<S, E, O>,
+  select: (state: S) => Selected,
+): {
+  readonly state: Readonly<ShallowRef<Selected>>
+  readonly send: (event: EventInput<E>) => void
+}
+export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
+  running: Actor<S, E, O>,
+  select?: (state: S) => unknown,
+): {
+  readonly state: Readonly<ShallowRef<unknown>>
+  readonly send: (event: EventInput<E>) => void
+  readonly can?: (event: EventInput<E>) => boolean
+} {
   const instance = getCurrentInstance()
   // The server provides its render context, and Vue gives a component its element before setup
   // only when it hydrates one.
   const early = Boolean(instance && (inject(ssrContextKey, null) || instance.vnode.el))
-  // Vue's overloads cannot rule out a nested ref for a generic `S`; states are plain tagged objects.
-  const state = shallowRef(early ? running.initial : running.get()) as ShallowRef<S>
+  let lastRaw = early ? running.initial : running.get()
+  // Vue's overloads cannot rule out a nested ref for a generic value.
+  const state = shallowRef(select ? select(lastRaw) : lastRaw) as ShallowRef<unknown>
+  const update = (next: S) => {
+    if (Object.is(next, lastRaw)) return
+    lastRaw = next
+    const value = select ? select(next) : next
+    if (!Object.is(state.value, value)) state.value = value
+  }
   if (instance) {
     let stop: (() => void) | undefined
     onMounted(() => {
-      stop = running.subscribe((next) => {
-        state.value = next
-      })
+      stop = running.subscribe(update)
     })
     onBeforeUnmount(() => stop?.())
   } else if (getCurrentScope()) {
-    const stop = running.subscribe((next) => {
-      state.value = next
-    })
+    const stop = running.subscribe(update)
     onScopeDispose(stop)
   }
-  return [state, running.send, (event) => running.can(event, state.value)] as const
+  if (select) {
+    return { state, send: running.send }
+  }
+  return {
+    state,
+    send: running.send,
+    // `can` is only returned when `select` is absent, where `state.value` is `S`.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    can: (event) => running.can(event, state.value as S),
+  }
 }
 
 /**
@@ -62,17 +90,17 @@ export const useActor = <S extends Tagged, E extends Tagged, O extends Tagged = 
 export const useMachine = <S extends Tagged, E extends Tagged, O extends Tagged = never, R = never>(
   fsm: Machine<S, E, O, R>,
   ...[options]: ActorArgs<S, E, O, R>
-): readonly [
-  Readonly<ShallowRef<S>>,
-  (event: EventInput<E>) => void,
-  (event: EventInput<E>) => boolean,
-  Actor<S, E, O>,
-] => {
+): {
+  readonly state: Readonly<ShallowRef<S>>
+  readonly send: (event: EventInput<E>) => void
+  readonly can: (event: EventInput<E>) => boolean
+  readonly actor: Actor<S, E, O>
+} => {
   const instance = getCurrentInstance()
   const ssr = Boolean(instance && inject(ssrContextKey, null))
   const resolved = ssr && options?.slot ? { ...options, slot: undefined } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
-  const [state, send, can] = useActor(running)
-  return [state, send, can, running] as const
+  const { state, send, can } = useActor(running)
+  return { state, send, can, actor: running }
 }

@@ -13,18 +13,60 @@ import {
 /**
  * Subscribes a Solid computation to an existing `actor`. Activities start once the component
  * settles in the browser, so server rendering never runs them. `can` reads `state`, so any
- * computation calling it tracks the actor.
+ * computation calling it tracks the actor. Pass an optional `select` function to subscribe only
+ * to a derived slice (compared with `Object.is`).
  */
-export const createActor = <S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
+export function createActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
   running: Actor<S, E, O>,
-): readonly [Accessor<S>, (event: EventInput<E>) => void, (event: EventInput<E>) => boolean] => {
-  const [state, set] = createSignal(
-    // Solid's overloads cannot rule out a function for a generic `S`; states are plain tagged objects.
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    (isServer || isHydrating() ? running.initial : running.get()) as Exclude<S, Function>,
+): {
+  readonly state: Accessor<S>
+  readonly send: (event: EventInput<E>) => void
+  readonly can: (event: EventInput<E>) => boolean
+}
+export function createActor<
+  S extends Tagged,
+  E extends Tagged,
+  Selected,
+  O extends Tagged = Tagged,
+>(
+  running: Actor<S, E, O>,
+  select: (state: S) => Selected,
+): {
+  readonly state: Accessor<Selected>
+  readonly send: (event: EventInput<E>) => void
+}
+export function createActor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>(
+  running: Actor<S, E, O>,
+  select?: (state: S) => unknown,
+): {
+  readonly state: Accessor<unknown>
+  readonly send: (event: EventInput<E>) => void
+  readonly can?: (event: EventInput<E>) => boolean
+} {
+  let lastRaw = isServer || isHydrating() ? running.initial : running.get()
+  let lastValue: unknown = select ? select(lastRaw) : lastRaw
+  const [state, set] = createSignal(lastValue)
+  onSettled(() =>
+    running.subscribe((next) => {
+      if (Object.is(next, lastRaw)) return
+      lastRaw = next
+      const value = select ? select(next) : next
+      if (!Object.is(value, lastValue)) {
+        lastValue = value
+        set(() => value)
+      }
+    }),
   )
-  onSettled(() => running.subscribe((next) => set(() => next)))
-  return [state, running.send, (event) => running.can(event, state())] as const
+  if (select) {
+    return { state, send: running.send }
+  }
+  return {
+    state,
+    send: running.send,
+    // `can` is only returned when `select` is absent, where `state()` is `S`.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    can: (event) => running.can(event, state() as S),
+  }
 }
 
 /**
@@ -39,15 +81,15 @@ export const createMachine = <
 >(
   fsm: Machine<S, E, O, R>,
   ...[options]: ActorArgs<S, E, O, R>
-): readonly [
-  Accessor<S>,
-  (event: EventInput<E>) => void,
-  (event: EventInput<E>) => boolean,
-  Actor<S, E, O>,
-] => {
+): {
+  readonly state: Accessor<S>
+  readonly send: (event: EventInput<E>) => void
+  readonly can: (event: EventInput<E>) => boolean
+  readonly actor: Actor<S, E, O>
+} => {
   const resolved = isServer && options?.slot ? { ...options, slot: undefined } : options
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   const running = actor(fsm, ...([resolved] as unknown as ActorArgs<S, E, O, R>))
-  const [state, send, can] = createActor(running)
-  return [state, send, can, running] as const
+  const { state, send, can } = createActor(running)
+  return { state, send, can, actor: running }
 }

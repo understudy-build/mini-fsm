@@ -1,4 +1,8 @@
-import type { EventInput, Graph, Machine, Step, Tagged } from "./index.ts"
+import type { EventInput, Graph, Machine, StateInput, Step, Tagged } from "./index.ts"
+
+const toTagged = <U extends Tagged>(input: U | string): U =>
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  (typeof input === "string" ? { _tag: input } : input) as U
 
 export type VerifyTrigger<E extends Tagged> =
   | { readonly _tag: "event"; readonly event: E }
@@ -17,16 +21,30 @@ export type Trace<S extends Tagged, E extends Tagged> = ReadonlyArray<{
   readonly state: S
 }>
 
+export type StrandedState<S extends Tagged, E extends Tagged> = {
+  readonly state: S
+  readonly trace: Trace<S, E>
+}
+
 /**
  * `verified`: the search finished, every state tag was reached, no non-final state was stuck,
- * and every invariant held. `incomplete`: every invariant held and the search finished, but some
- * tags were `unreached` or `stuck`. `partial`: no invariant broke, but `depth` or `maxStates` cut
- * the search off with states left to explore. `broken`: the shortest trace that breaks `invariant`.
+ * every invariant held, and (when `goal` is set) every reachable state had a path to a goal state.
+ * `stranded`: invariants held and the search finished, but some reachable states have no observed
+ * path to any state satisfying `goal`. `incomplete`: every invariant held and the search finished,
+ * but some tags were `unreached` or `stuck`. `partial`: no invariant broke, but `depth` or
+ * `maxStates` cut the search off with states left to explore. `broken`: the shortest trace that
+ * breaks `invariant`.
  */
 export type Report<S extends Tagged, E extends Tagged, O extends Tagged = Tagged> =
   | {
       readonly _tag: "verified"
       readonly states: number
+    }
+  | {
+      readonly _tag: "stranded"
+      readonly states: number
+      readonly initial: S
+      readonly stranded: ReadonlyArray<StrandedState<S, E>>
     }
   | {
       readonly _tag: "incomplete"
@@ -78,7 +96,9 @@ export type VerifyOptions<
   readonly transitions?: Readonly<
     Record<string, (record: VerifyRecord<NoInfer<S>, NoInfer<E>, NoInfer<O>>) => boolean>
   >
-  readonly from?: NoInfer<S>
+  /** When set, every reachable state must have an observed path to a state where `goal` is `true`. */
+  readonly goal?: (state: NoInfer<S>) => boolean
+  readonly from?: NoInfer<StateInput<S>>
   readonly depth?: number
   readonly maxStates?: number
   readonly key?: (state: NoInfer<S>) => string
@@ -171,7 +191,8 @@ const defaultFail: ReadonlyArray<unknown> = [new Error("fail")]
 /**
  * Explores every reachable state breadth first from `from` (`machine.initial` by default), firing
  * sample `events`, sample `invokes` settlements, and `after` timers, and returns the shortest
- * trace that breaks any state `invariant` or `transition` invariant.
+ * trace that breaks any state `invariant` or `transition` invariant. When `goal` is provided,
+ * also checks that every reachable state has an observed path to some goal state.
  */
 export const verify = <
   S extends Tagged,
@@ -190,7 +211,8 @@ export const verify = <
     events,
     invariants = {},
     transitions = {},
-    from = fsm.initial,
+    goal,
+    from,
     depth = 12,
     maxStates = 10_000,
     key = canonicalKey,
@@ -210,7 +232,7 @@ export const verify = <
   const brokenTransition = (prev: S, trigger: VerifyTrigger<E>, step: Step<S, O>) =>
     transitionNames.find((name) => !transitions[name]!({ prev, trigger, step }))
   const eventsFor = typeof events === "function" ? events : () => events
-  const initial = from
+  const initial = from !== undefined ? toTagged<S>(from) : fsm.initial
   const first = broken(initial)
   if (first !== undefined) return { _tag: "broken", invariant: first, initial, trace: [] }
 
@@ -220,8 +242,7 @@ export const verify = <
     const steps: Array<{ readonly trigger: VerifyTrigger<E>; readonly step: Step<S, O> }> = []
     for (const input of eventsFor(state)) {
       const step = pure.transition(state, input)
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      const event = (typeof input === "string" ? { _tag: input } : input) as E
+      const event = toTagged<E>(input)
       steps.push({ trigger: { _tag: "event", event }, step })
     }
     const sample = invokes?.[state._tag]
@@ -240,14 +261,28 @@ export const verify = <
     return steps
   }
 
-  const seen = new Map([[key(initial), initial]])
+  const initialKey = key(initial)
+  const seen = new Map([[initialKey, initial]])
+  const traces = new Map<string, Trace<S, E>>(goal ? [[initialKey, []]] : undefined)
+  const reverseAdj = new Map<string, Set<string>>()
+  const recordEdge = (fromKey: string, toKey: string) => {
+    if (!goal || fromKey === toKey) return
+    let preds = reverseAdj.get(toKey)
+    if (!preds) {
+      preds = new Set()
+      reverseAdj.set(toKey, preds)
+    }
+    preds.add(fromKey)
+  }
 
-  let frontier: Array<{ readonly state: S; readonly trace: Trace<S, E> }> = [
-    { state: initial, trace: [] },
-  ]
+  let frontier: Array<{
+    readonly state: S
+    readonly stateKey: string
+    readonly trace: Trace<S, E>
+  }> = [{ state: initial, stateKey: initialKey, trace: [] }]
   for (let level = 0; level < depth && frontier.length > 0; level++) {
     const found: typeof frontier = []
-    for (const { state, trace } of frontier) {
+    for (const { state, stateKey, trace } of frontier) {
       for (const { trigger, step } of stepsFrom(state)) {
         const failedTransition = brokenTransition(state, trigger, step)
         if (failedTransition !== undefined) {
@@ -261,16 +296,21 @@ export const verify = <
         }
         if (!("state" in step)) continue
         const moveKey = key(step.state)
-        // Two triggers can lead to the same new state.
-        if (seen.has(moveKey)) continue
+        // Two triggers can lead to the same state; still record the edge for goal reachability.
+        if (seen.has(moveKey)) {
+          recordEdge(stateKey, moveKey)
+          continue
+        }
         if (seen.size >= maxStates) {
           return { _tag: "partial", states: seen.size, reason: "maxStates", limit: maxStates }
         }
         seen.set(moveKey, step.state)
+        recordEdge(stateKey, moveKey)
         const path = [...trace, { trigger, state: step.state }]
+        if (goal) traces.set(moveKey, path)
         const invariant = broken(step.state)
         if (invariant !== undefined) return { _tag: "broken", invariant, initial, trace: path }
-        found.push({ state: step.state, trace: path })
+        found.push({ state: step.state, stateKey: moveKey, trace: path })
       }
     }
     frontier = found
@@ -278,7 +318,7 @@ export const verify = <
 
   // Check transitions out of the final frontier too, and report `partial` if any reach unseen states.
   let hasUnseen = false
-  for (const { state, trace } of frontier) {
+  for (const { state, stateKey, trace } of frontier) {
     for (const { trigger, step } of stepsFrom(state)) {
       const failedTransition = brokenTransition(state, trigger, step)
       if (failedTransition !== undefined) {
@@ -290,13 +330,52 @@ export const verify = <
           step,
         }
       }
-      if ("state" in step && !seen.has(key(step.state))) {
-        hasUnseen = true
+      if ("state" in step) {
+        const moveKey = key(step.state)
+        if (!seen.has(moveKey)) {
+          hasUnseen = true
+        } else {
+          recordEdge(stateKey, moveKey)
+        }
       }
     }
   }
   if (hasUnseen) {
     return { _tag: "partial", states: seen.size, reason: "depth", limit: depth }
+  }
+
+  if (goal) {
+    const canReachGoal = new Set<string>()
+    const queue: Array<string> = []
+    for (const [stateKey, state] of seen) {
+      if (goal(state)) {
+        canReachGoal.add(stateKey)
+        queue.push(stateKey)
+      }
+    }
+    for (let i = 0; i < queue.length; i++) {
+      const preds = reverseAdj.get(queue[i]!)
+      if (!preds) continue
+      for (const pred of preds) {
+        if (canReachGoal.has(pred)) continue
+        canReachGoal.add(pred)
+        queue.push(pred)
+      }
+    }
+    const stranded: Array<StrandedState<S, E>> = []
+    for (const [stateKey, state] of seen) {
+      if (!canReachGoal.has(stateKey)) {
+        stranded.push({ state, trace: traces.get(stateKey) ?? [] })
+      }
+    }
+    if (stranded.length > 0) {
+      return {
+        _tag: "stranded",
+        states: seen.size,
+        initial,
+        stranded,
+      }
+    }
   }
 
   const reached = new Set([...seen.values()].map((state) => state._tag))

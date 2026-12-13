@@ -20,7 +20,7 @@ afterEach(() => {
 })
 
 const Search = defineComponent(() => {
-  const [state, send] = useMachine(searchMachine)
+  const { state, send } = useMachine(searchMachine)
   return () =>
     h("div", [
       h(
@@ -64,7 +64,7 @@ test("works inside an `effectScope` outside a component and aborts on scope stop
   const scope = effectScope()
   const result = scope.run(() => useMachine(searchMachine))!
 
-  const [state, send] = result
+  const { state, send } = result
   send({ _tag: "search", query: "ts" })
   expect(state.value).toEqual({ _tag: "loading", query: "ts" })
   expect(requests).toHaveLength(1)
@@ -77,7 +77,7 @@ test("works inside an `effectScope` outside a component and aborts on scope stop
 test("`useActor` binds an existing shared actor", async () => {
   const shared = actor(cartMachine, { onOutput: () => {} })
   const View = defineComponent(() => {
-    const [state, send, can] = useActor(shared)
+    const { state, send, can } = useActor(shared)
     return () =>
       h("div", [
         h("button", { type: "button", onClick: () => send({ _tag: "add" }) }, "Add"),
@@ -96,7 +96,7 @@ test("`useActor` binds an existing shared actor", async () => {
 })
 
 const Shop = defineComponent(() => {
-  const [, send, can] = useMachine(cartMachine, { onOutput: () => {} })
+  const { send, can } = useMachine(cartMachine, { onOutput: () => {} })
   return () =>
     h("div", [
       h("button", { type: "button", onClick: () => send({ _tag: "add" }) }, "Add"),
@@ -121,7 +121,7 @@ test("a control follows what the machine can take", async () => {
 
 const Cart = (persist: Persist) =>
   defineComponent(() => {
-    const [state] = useMachine(cartMachine, {
+    const { state } = useMachine(cartMachine, {
       slot: persist("cart", CartZod),
       onOutput: () => {},
     })
@@ -180,27 +180,26 @@ test("`useMachine` supports `deps` getter, `invoke`, `after`, and exhaustive `on
     output: { readonly _tag: "loaded"; readonly text: string }
     deps: { readonly load: () => Promise<string> }
   }>()({
-    initial: { _tag: "idle" },
+    initial: "idle",
     states: {
-      idle: { to: ["loading"], on: { go: () => ({ _tag: "loading" }) } },
+      idle: { to: "loading", on: { go: "loading" } },
       loading: {
-        to: ["done"],
-        invoke: (task) =>
-          task({
-            run: (_, { deps }) => deps.load(),
-            done: (_, text, emit) => {
-              emit({ _tag: "loaded", text })
-              return { _tag: "done", text }
-            },
-            fail: () => ({ _tag: "done", text: "err" }),
-          }),
+        to: "done",
+        invoke: {
+          run: (_, { deps }) => deps.load(),
+          done: (_, text, emit) => {
+            emit({ _tag: "loaded", text })
+            return { _tag: "done", text }
+          },
+          fail: () => ({ _tag: "done", text: "err" }),
+        },
       },
-      done: { to: ["idle"], after: { ms: 500, to: () => ({ _tag: "idle" }) } },
+      done: { to: "idle", after: { ms: 500, to: "idle" } },
     },
   })
 
   const View = defineComponent(() => {
-    const [state, send] = useMachine(m, {
+    const { state, send } = useMachine(m, {
       deps: () => ({ load: () => deferred.promise }),
       onOutput: { loaded: ({ text }) => outputs.push(text) },
     })
@@ -223,18 +222,45 @@ test("`useMachine` supports `deps` getter, `invoke`, `after`, and exhaustive `on
   vi.useRealTimers()
 })
 
-test("`useMachine` exposes `actor` as the 4th tuple slot for `waitFor` and `stop`", async () => {
+test("`useMachine` exposes `actor` for `waitFor` and `stop`, and `useActor` supports `select`", async () => {
   const scope = effectScope()
-  const [state, send, , running] = scope.run(() => useMachine(cartMachine, { onOutput: () => {} }))!
+  const {
+    state,
+    send,
+    actor: running,
+  } = scope.run(() => useMachine(cartMachine, { onOutput: () => {} }))!
 
-  const settled = running.waitFor(
-    (r) => r.step._tag === "entered" && r.step.state._tag === "paying",
-  )
+  const settled = running.waitFor("paying")
   send("add")
   send("pay")
-  const record = await settled
-  expect(record.step._tag).toBe("entered")
+  const payingState = await settled
+  expect(payingState).toEqual({ _tag: "paying", items: 1 })
   expect(state.value).toEqual({ _tag: "paying", items: 1 })
   expect(running.get()).toEqual({ _tag: "paying", items: 1 })
   scope.stop()
+
+  // `useActor` with `select` skips unrelated component re-renders.
+  const shared = actor(cartMachine, { onOutput: () => {} })
+  let renders = 0
+  const Badge = defineComponent(() => {
+    const { state: tag } = useActor(shared, (s) => s._tag)
+    return () => {
+      renders += 1
+      return h("p", tag.value)
+    }
+  })
+
+  const wrapper = mount(Badge)
+  expect(renders).toBe(1)
+  expect(wrapper.text()).toBe("cart")
+
+  shared.send("add")
+  await flushPromises()
+  expect(renders).toBe(1)
+
+  shared.send("pay")
+  await flushPromises()
+  expect(renders).toBe(2)
+  expect(wrapper.text()).toBe("paying")
+  wrapper.unmount()
 })

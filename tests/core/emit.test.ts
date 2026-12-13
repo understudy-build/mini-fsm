@@ -39,16 +39,17 @@ test("a refused step leaves the running activity running", () => {
     initial: { _tag: "closed", locked: true },
     states: {
       closed: {
-        to: [],
         on: {
-          open: (state, _, emit) => {
-            emit({ _tag: "locked" })
-            return state
+          open: (_, __, emit) => {
+            emit("locked")
+            return
           },
         },
-        restart: ["open"],
-        run: (_, { signal }) => {
-          signals.push(signal)
+        effect: {
+          resetOn: "open",
+          start: (_, { signal }) => {
+            signals.push(signal)
+          },
         },
       },
     },
@@ -213,19 +214,21 @@ test("an `onOutput` that throws during an activity's send is reported, not turne
         to: ["done", "failed"],
         on: {
           finish: (_, __, emit) => {
-            emit({ _tag: "done" })
-            return { _tag: "done" }
+            emit("done")
+            return "done"
           },
-          fail: () => ({ _tag: "failed" }),
+          fail: "failed",
         },
-        run: async (_, { send }) => {
-          await Promise.resolve()
-          send({ _tag: "finish" })
+        effect: {
+          start: async (_, { send }) => {
+            await Promise.resolve()
+            send("finish")
+          },
+          catch: () => "fail",
         },
-        catch: () => ({ _tag: "fail" }),
       },
-      done: { to: [] },
-      failed: { to: [] },
+      done: {},
+      failed: {},
     },
   })
   const reported: Array<() => void> = []

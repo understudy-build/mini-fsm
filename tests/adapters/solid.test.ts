@@ -22,7 +22,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 test("tracks state and aborts the request in flight on dispose", async () => {
   const requests = fakeFetch()
   const root = createRoot((dispose) => {
-    const [state, send] = createMachine(searchMachine)
+    const { state, send } = createMachine(searchMachine)
     return { state, send, dispose }
   })
   flush()
@@ -46,7 +46,7 @@ test("tracks state and aborts the request in flight on dispose", async () => {
 test("`createActor` binds an existing shared actor", () => {
   const shared = actor(cartMachine, { onOutput: () => {} })
   const root = createRoot((dispose) => {
-    const [state, send, can] = createActor(shared)
+    const { state, send, can } = createActor(shared)
     return { state, send, can, dispose }
   })
   flush()
@@ -72,7 +72,7 @@ const button = (name: string, onclick: () => void) => {
 
 test("a control follows what the machine can take", () => {
   const root = createRoot((dispose) => {
-    const [, send, can] = createMachine(cartMachine, { onOutput: () => {} })
+    const { send, can } = createMachine(cartMachine, { onOutput: () => {} })
     button("Add", () => send({ _tag: "add" }))
     const pay = button("Pay", () => send({ _tag: "pay" }))
     createRenderEffect(
@@ -103,7 +103,7 @@ test("while hydrating, `state` is the state the server rendered, and moves to th
   const persist = createPersister(localStorage)
   sharedConfig.hydrating = true
   const root = createRoot((dispose) => {
-    const [state] = createMachine(cartMachine, {
+    const { state } = createMachine(cartMachine, {
       slot: persist("cart", CartZod),
       onOutput: () => {},
     })
@@ -122,7 +122,7 @@ test("a client-only render has the saved state from the start", () => {
   const persist = createPersister(localStorage)
 
   const root = createRoot((dispose) => {
-    const [state] = createMachine(cartMachine, {
+    const { state } = createMachine(cartMachine, {
       slot: persist("cart", CartZod),
       onOutput: () => {},
     })
@@ -146,27 +146,26 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
     output: { readonly _tag: "loaded"; readonly text: string }
     deps: { readonly load: () => Promise<string> }
   }>()({
-    initial: { _tag: "idle" },
+    initial: "idle",
     states: {
-      idle: { to: ["loading"], on: { go: () => ({ _tag: "loading" }) } },
+      idle: { to: "loading", on: { go: "loading" } },
       loading: {
-        to: ["done"],
-        invoke: (task) =>
-          task({
-            run: (_, { deps }) => deps.load(),
-            done: (_, text, emit) => {
-              emit({ _tag: "loaded", text })
-              return { _tag: "done", text }
-            },
-            fail: () => ({ _tag: "done", text: "err" }),
-          }),
+        to: "done",
+        invoke: {
+          run: (_, { deps }) => deps.load(),
+          done: (_, text, emit) => {
+            emit({ _tag: "loaded", text })
+            return { _tag: "done", text }
+          },
+          fail: () => ({ _tag: "done", text: "err" }),
+        },
       },
-      done: { to: ["idle"], after: { ms: 500, to: () => ({ _tag: "idle" }) } },
+      done: { to: "idle", after: { ms: 500, to: "idle" } },
     },
   })
 
   const root = createRoot((dispose) => {
-    const [state, send] = createMachine(m, {
+    const { state, send } = createMachine(m, {
       deps: () => ({ load: () => deferred.promise }),
       onOutput: { loaded: ({ text }) => outputs.push(text) },
     })
@@ -191,23 +190,46 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
   vi.useRealTimers()
 })
 
-test("`createMachine` exposes `actor` as the 4th tuple slot for `waitFor` and `stop`", async () => {
+test("`createMachine` exposes `actor` for `waitFor` and `stop`, and `createActor` supports `select`", async () => {
   const root = createRoot((dispose) => {
-    const [state, send, , running] = createMachine(cartMachine, { onOutput: () => {} })
+    const { state, send, actor: running } = createMachine(cartMachine, { onOutput: () => {} })
     return { state, send, running, dispose }
   })
   flush()
 
-  const settled = root.running.waitFor(
-    (r) => r.step._tag === "entered" && r.step.state._tag === "paying",
-  )
+  const settled = root.running.waitFor("paying")
   root.send("add")
   root.send("pay")
   flush()
 
-  const record = await settled
-  expect(record.step._tag).toBe("entered")
+  const payingState = await settled
+  expect(payingState).toEqual({ _tag: "paying", items: 1 })
   expect(root.state()).toEqual({ _tag: "paying", items: 1 })
   expect(root.running.get()).toEqual({ _tag: "paying", items: 1 })
   root.dispose()
+
+  // `createActor` with `select` skips unrelated downstream computations.
+  const shared = actor(cartMachine, { onOutput: () => {} })
+  const seen: Array<string> = []
+  const selRoot = createRoot((dispose) => {
+    const { state: tag } = createActor(shared, (s) => s._tag)
+    createRenderEffect(
+      () => tag(),
+      (value) => {
+        seen.push(value)
+      },
+    )
+    return { tag, dispose }
+  })
+  flush()
+  expect(seen).toEqual(["cart"])
+
+  shared.send("add")
+  flush()
+  expect(seen).toEqual(["cart"])
+
+  shared.send("pay")
+  flush()
+  expect(seen).toEqual(["cart", "paying"])
+  selRoot.dispose()
 })
