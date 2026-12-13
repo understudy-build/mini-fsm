@@ -415,11 +415,11 @@ export const verify = <
   ): Report<S, E, O> => ({
     _tag: "broken",
     invariant:
-      error instanceof Error
-        ? error.message
+      (error instanceof Error
+        ? error.message || error.name
         : typeof error === "string"
           ? error
-          : "Exploration failed",
+          : "") || "Exploration failed",
     initial,
     trace: trace(path),
     error,
@@ -522,14 +522,20 @@ export const verify = <
     }
   }
 
+  // Discovery order gives the shortest witness across all failed goals.
+  if (failures.size > 0) {
+    for (const visit of seen.values()) {
+      const invariant = failures.get(visit)
+      if (invariant !== undefined)
+        return { _tag: "broken", invariant, initial, trace: trace(visit.path) }
+    }
+  }
+
   // Any parent with an edge across tags already belongs to exits, so walking
   // all incoming edges is equivalent to following same-tag predecessors only.
   backwards(exits)
   const stuck = new Set<S["_tag"]>()
   for (const visit of seen.values()) {
-    const invariant = failures.get(visit)
-    if (invariant !== undefined)
-      return { _tag: "broken", invariant, initial, trace: trace(visit.path) }
     const tag = visit.state._tag as S["_tag"]
     if (!exits.has(visit) && fsm.graph[tag].length) stuck.add(tag)
   }

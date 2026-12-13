@@ -984,6 +984,18 @@ test("Throwing input generators and goals identify the offending state", () => {
     })
 })
 
+test.each([
+  { error: new Error(), invariant: "Error" },
+  { error: "", invariant: "Exploration failed" },
+])("A failure without a message identifies itself as $invariant", ({ error, invariant }) => {
+  const report = verify(scanner, {
+    events: () => {
+      throw error
+    },
+  })
+  expect(report).toMatchObject({ _tag: "broken", invariant, error, trace: [] })
+})
+
 test("Replay rows with undefined expectations behave like omitted fields", () => {
   expect(
     replay(scanner, [
