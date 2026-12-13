@@ -1,4 +1,11 @@
-import { useCallback, useInsertionEffect, useRef, useState, useSyncExternalStore } from "react"
+import {
+  useCallback,
+  useInsertionEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react"
 
 import {
   actor,
@@ -16,28 +23,23 @@ import {
 } from "../index.ts"
 import { dispatchOutput, resolveDeps } from "../internal.ts"
 
-type SnapshotCache<S> = {
-  readonly raw: S
-  readonly select: (state: S) => unknown
-  readonly value: unknown
-}
-
-const readSelected = <S>(
-  cache: { current: SnapshotCache<S> | undefined },
-  raw: S,
-  select: (state: S) => unknown,
-): unknown => {
-  const prev = cache.current
-  if (prev && Object.is(prev.raw, raw) && Object.is(prev.select, select)) {
-    return prev.value
+const makeSelectedReader = <S>(getRaw: () => S, select: (state: S) => unknown): (() => unknown) => {
+  let has = false
+  let lastRaw: S | undefined
+  let lastValue: unknown
+  return () => {
+    const raw = getRaw()
+    if (has && Object.is(raw, lastRaw)) return lastValue
+    const next = select(raw)
+    if (has && Object.is(lastValue, next)) {
+      lastRaw = raw
+      return lastValue
+    }
+    has = true
+    lastRaw = raw
+    lastValue = next
+    return next
   }
-  const next = select(raw)
-  if (prev && Object.is(prev.value, next)) {
-    cache.current = { raw, select, value: prev.value }
-    return prev.value
-  }
-  cache.current = { raw, select, value: next }
-  return next
 }
 
 /**
@@ -68,12 +70,16 @@ export function useActor<S extends Tagged, E extends Tagged, O extends Tagged = 
   readonly send: (event: EventInput<E>) => void
   readonly can?: (event: EventInput<E>) => boolean
 } {
-  const clientCache = useRef<SnapshotCache<S> | undefined>(undefined)
-  const serverCache = useRef<SnapshotCache<S> | undefined>(undefined)
-  const getSnapshot = select ? () => readSelected(clientCache, running.get(), select) : running.get
-  const getServerSnapshot = select
-    ? () => readSelected(serverCache, running.initial, select)
-    : () => running.initial
+  const [getSnapshot, getServerSnapshot] = useMemo(
+    () =>
+      select
+        ? [
+            makeSelectedReader(running.get, select),
+            makeSelectedReader(() => running.initial, select),
+          ]
+        : [running.get, () => running.initial],
+    [running, select],
+  )
   const snapshot = useSyncExternalStore(running.subscribe, getSnapshot, getServerSnapshot)
   const can = useCallback(
     // `can` is only returned when `select` is absent, where `snapshot` is `S`.

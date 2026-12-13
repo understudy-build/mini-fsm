@@ -99,11 +99,12 @@ const checkoutMachine = machine<{
     },
     paying: {
       to: "paid",
-      invoke: {
-        run: (_, { deps }) => deps.charge(),
-        done: "paid",
-        fail: "paid",
-      },
+      invoke: (task) =>
+        task({
+          run: (_, { deps }) => deps.charge(),
+          done: "paid",
+          fail: "paid",
+        }),
     },
     paid: {},
   },
@@ -322,15 +323,16 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
       },
       saving: {
         to: "done",
-        invoke: {
-          abortOnUnsubscribe: false,
-          run: () => deferred.promise,
-          done: (_, __, emit) => {
-            emit({ _tag: "notice", kind: "finished" })
-            return "done"
-          },
-          fail: "done",
-        },
+        invoke: (task) =>
+          task({
+            abortOnUnsubscribe: false,
+            run: () => deferred.promise,
+            done: (_, __, emit) => {
+              emit({ _tag: "notice", kind: "finished" })
+              return "done"
+            },
+            fail: "done",
+          }),
       },
       done: {},
     },
@@ -383,60 +385,80 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
   ])
 })
 
-test("`useActor` with `select` skips unrelated updates, caches snapshots, and `can` stays referentially stable across unrelated renders", () => {
-  const shared = actor(cartMachine, { onOutput: () => {} })
+test("`useActor` with `select` skips unrelated updates, tracks captured props and actor swaps, and keeps `can` stable across unrelated renders", () => {
+  const actorA = actor(cartMachine, { onOutput: () => {} })
+  const actorB = actor(cartMachine, { initial: { _tag: "paying", items: 3 }, onOutput: () => {} })
   let tagRenders = 0
   let derivedRenders = 0
   const seenCans: Array<unknown> = []
 
-  const TagBadge = () => {
+  const TagBadge = ({ target, prefix }: { target: Actor<Cart, CartEvent>; prefix: string }) => {
     tagRenders += 1
-    const { state: tag } = useActor(shared, (s) => s._tag)
-    return <p>tag:{tag}</p>
+    const { state: label } = useActor(target, (s) => `${prefix}:${s._tag}`)
+    return <p>tag:{label}</p>
   }
 
-  const DerivedView = () => {
+  const DerivedView = ({ target }: { target: Actor<Cart, CartEvent> }) => {
     derivedRenders += 1
     // Inline selector returning a new object must NOT trigger a `useSyncExternalStore` render loop.
-    const { state } = useActor(shared, (s) => ({ tag: s._tag }))
+    const { state } = useActor(target, (s) => ({ tag: s._tag }))
     return <p>derived:{state.tag}</p>
   }
 
-  const CanTracker = ({ tick }: { tick: number }) => {
-    const { can } = useActor(shared)
+  const CanTracker = ({ target, tick }: { target: Actor<Cart, CartEvent>; tick: number }) => {
+    const { can } = useActor(target)
     seenCans.push(can)
     return <p>tick:{tick}</p>
   }
 
   const { rerender } = render(
     <>
-      <TagBadge />
-      <DerivedView />
-      <CanTracker tick={1} />
+      <TagBadge target={actorA} prefix="v1" />
+      <DerivedView target={actorA} />
+      <CanTracker target={actorA} tick={1} />
     </>,
   )
   expect(tagRenders).toBe(1)
   expect(derivedRenders).toBe(1)
-  expect(screen.getByText("tag:cart")).toBeTruthy()
+  expect(screen.getByText("tag:v1:cart")).toBeTruthy()
+  expect(screen.getByText("derived:cart")).toBeTruthy()
 
-  // Unrelated parent re-render keeps `can` referentially stable.
+  // Changing captured prop `prefix` updates the selected slice immediately; `can` stays stable on unchanged state; `DerivedView` renders once without looping.
   rerender(
     <>
-      <TagBadge />
-      <DerivedView />
-      <CanTracker tick={2} />
+      <TagBadge target={actorA} prefix="v2" />
+      <DerivedView target={actorA} />
+      <CanTracker target={actorA} tick={2} />
     </>,
   )
   expect(seenCans[0]).toBe(seenCans[1])
   expect(tagRenders).toBe(2)
+  expect(derivedRenders).toBe(2)
+  expect(screen.getByText("tag:v2:cart")).toBeTruthy()
 
-  // Adding an item updates `items` without changing `_tag`: `TagBadge` skips re-render, `can` updates.
-  act(() => shared.send("add"))
+  // Adding an item updates `items` without changing `_tag`: `TagBadge` skips re-render; `DerivedView` (fresh object selector) updates once without looping; `can` updates.
+  act(() => actorA.send("add"))
   expect(tagRenders).toBe(2)
+  expect(derivedRenders).toBe(3)
   expect(seenCans[2]).not.toBe(seenCans[1])
 
   // Moving to `paying` changes `_tag`: `TagBadge` re-renders once.
-  act(() => shared.send("pay"))
+  act(() => actorA.send("pay"))
   expect(tagRenders).toBe(3)
-  expect(screen.getByText("tag:paying")).toBeTruthy()
+  expect(derivedRenders).toBe(4)
+  expect(screen.getByText("tag:v2:paying")).toBeTruthy()
+
+  // Swapping the `running` actor prop switches subscriptions cleanly to `actorB`.
+  rerender(
+    <>
+      <TagBadge target={actorB} prefix="v2" />
+      <DerivedView target={actorB} />
+      <CanTracker target={actorB} tick={3} />
+    </>,
+  )
+  expect(screen.getByText("tag:v2:paying")).toBeTruthy()
+
+  act(() => actorB.send("confirm"))
+  expect(screen.getByText("tag:v2:paid")).toBeTruthy()
+  expect(screen.getByText("derived:paid")).toBeTruthy()
 })

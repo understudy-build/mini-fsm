@@ -344,6 +344,30 @@ export const verify = <
     return { _tag: "partial", states: seen.size, reason: "depth", limit: depth }
   }
 
+  const reached = new Set([...seen.values()].map((state) => state._tag))
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  const tags = Object.keys(fsm.graph) as Array<S["_tag"]>
+  // A state that may move on but that no sample trigger changes.
+  // A new object with the same content changes nothing either.
+  const stuck = [...seen.values()].filter(
+    (state) =>
+      fsm.graph[state._tag as S["_tag"]].length > 0 &&
+      stepsFrom(state).every(({ step }) => !("state" in step) || key(step.state) === key(state)),
+  )
+  const unreached = tags.filter((tag) => !reached.has(tag))
+  const stuckTags = [...new Set(stuck.map((state) => state._tag))]
+  // Check incomplete exploration before `goal` reachability so missing sample events do not
+  // masquerade as a liveness bug. When `from` is set, earlier tags are naturally unreached, so
+  // only `stuck` states preempt `stranded`.
+  if (stuckTags.length > 0 || (from === undefined && unreached.length > 0)) {
+    return {
+      _tag: "incomplete",
+      states: seen.size,
+      unreached,
+      stuck: stuckTags,
+    }
+  }
+
   if (goal) {
     const canReachGoal = new Set<string>()
     const queue: Array<string> = []
@@ -378,19 +402,7 @@ export const verify = <
     }
   }
 
-  const reached = new Set([...seen.values()].map((state) => state._tag))
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  const tags = Object.keys(fsm.graph) as Array<S["_tag"]>
-  // A state that may move on but that no sample trigger changes.
-  // A new object with the same content changes nothing either.
-  const stuck = [...seen.values()].filter(
-    (state) =>
-      fsm.graph[state._tag as S["_tag"]].length > 0 &&
-      stepsFrom(state).every(({ step }) => !("state" in step) || key(step.state) === key(state)),
-  )
-  const unreached = tags.filter((tag) => !reached.has(tag))
-  const stuckTags = [...new Set(stuck.map((state) => state._tag))]
-  if (unreached.length > 0 || stuckTags.length > 0) {
+  if (unreached.length > 0) {
     return {
       _tag: "incomplete",
       states: seen.size,

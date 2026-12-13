@@ -604,29 +604,104 @@ test("`goal` reports `stranded` with shortest traces for trap states, livelock c
     ],
   })
 
-  // 2. When no goal state is reachable at all, `initial` itself is reported stranded with empty trace.
-  const noneReport = verify(m, {
-    events: ["fail", "tick"],
-    goal: (s) => s._tag === "paid",
-  })
-  expect(noneReport).toMatchObject({
-    _tag: "stranded",
-    initial: { _tag: "idle" },
-    stranded: [{ state: { _tag: "idle" }, trace: [] }, expect.anything(), expect.anything()],
+  // 2. Missing sample events report `incomplete` before `stranded`, so incomplete exploration does
+  //    not masquerade as a liveness bug.
+  expect(
+    verify(m, {
+      events: [],
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({
+    _tag: "incomplete",
+    states: 1,
+    unreached: ["paid", "retrying", "backoff", "abandoned"],
+    stuck: ["idle"],
   })
 
-  // 3. `partial` and `broken` take precedence over `stranded`.
   expect(
     verify(m, {
       events: ["fail", "tick"],
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({
+    _tag: "incomplete",
+    states: 3,
+    unreached: ["paid", "abandoned"],
+    stuck: [],
+  })
+
+  // 3. When all tags are reached and none are stuck, an unreachable goal reports `initial` stranded.
+  type LoopOnly = { readonly _tag: "a"; readonly ok: boolean } | { readonly _tag: "b" }
+  const noGoalMachine = machine<{ state: LoopOnly; event: { readonly _tag: "step" } }>()({
+    initial: { _tag: "a", ok: false },
+    states: {
+      a: { to: "b", on: { step: "b" } },
+      b: { to: "a", on: { step: () => ({ _tag: "a", ok: false }) } },
+    },
+  })
+  expect(
+    verify(noGoalMachine, {
+      events: ["step"],
+      goal: (s) => s._tag === "a" && s.ok,
+    }),
+  ).toMatchObject({
+    _tag: "stranded",
+    states: 2,
+    initial: { _tag: "a", ok: false },
+    stranded: [
+      { state: { _tag: "a", ok: false }, trace: [] },
+      { state: { _tag: "b" }, trace: [{ state: { _tag: "b" } }] },
+    ],
+  })
+
+  // 4. With `from`, earlier states are naturally unreached, so `goal` still reports `stranded`
+  //    (unless a state reachable from `from` is `stuck`).
+  expect(
+    verify(m, {
+      from: "retrying",
+      events: ["tick"],
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({
+    _tag: "stranded",
+    states: 2,
+    initial: { _tag: "retrying" },
+    stranded: [
+      { state: { _tag: "retrying" }, trace: [] },
+      {
+        state: { _tag: "backoff" },
+        trace: [
+          { trigger: { _tag: "event", event: { _tag: "tick" } }, state: { _tag: "backoff" } },
+        ],
+      },
+    ],
+  })
+
+  expect(
+    verify(m, {
+      from: "retrying",
+      events: [],
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({
+    _tag: "incomplete",
+    states: 1,
+    unreached: ["idle", "paid", "backoff", "abandoned"],
+    stuck: ["retrying"],
+  })
+
+  // 5. `partial` and `broken` take precedence over `stranded`.
+  expect(
+    verify(m, {
+      events: ["pay", "fail", "tick", "abandon"],
       depth: 1,
       goal: (s) => s._tag === "paid",
     }),
-  ).toEqual({ _tag: "partial", states: 2, reason: "depth", limit: 1 })
+  ).toEqual({ _tag: "partial", states: 4, reason: "depth", limit: 1 })
 
   expect(
     verify(m, {
-      events: ["fail", "tick"],
+      events: ["pay", "fail", "tick", "abandon"],
       invariants: { "no backoff": (s) => s._tag !== "backoff" },
       goal: (s) => s._tag === "paid",
     }),

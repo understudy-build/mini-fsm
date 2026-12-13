@@ -151,14 +151,15 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
       idle: { to: "loading", on: { go: "loading" } },
       loading: {
         to: "done",
-        invoke: {
-          run: (_, { deps }) => deps.load(),
-          done: (_, text, emit) => {
-            emit({ _tag: "loaded", text })
-            return { _tag: "done", text }
-          },
-          fail: () => ({ _tag: "done", text: "err" }),
-        },
+        invoke: (task) =>
+          task({
+            run: (_, { deps }) => deps.load(),
+            done: (_, text, emit) => {
+              emit({ _tag: "loaded", text })
+              return { _tag: "done", text }
+            },
+            fail: () => ({ _tag: "done", text: "err" }),
+          }),
       },
       done: { to: "idle", after: { ms: 500, to: "idle" } },
     },

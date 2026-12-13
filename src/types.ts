@@ -70,6 +70,7 @@ export type OutputOf<M> = M extends {
     ? O
     : never
 
+declare const invokeResultBrand: unique symbol
 declare const machineInvokesBrand: unique symbol
 declare const machineDepsBrand: unique symbol
 
@@ -107,12 +108,9 @@ export type ToInput<S extends Tagged, K extends S["_tag"]> =
   | Exclude<S["_tag"], K>
   | ReadonlyArray<Exclude<S["_tag"], K>>
 
-/** Any single tag or list of tags from `S` (used as per-state graph slot constraint). */
-export type AnyToInput<S extends Tagged> = S["_tag"] | ReadonlyArray<S["_tag"]>
-
-/** Input shape for `states.*.to` in a machine definition (omitting `to` marks a final state). */
+/** Per-state raw `to` map inferred by `machine()`. States that omit `to` default to `unknown` (final). */
 export type GraphInput<S extends Tagged> = {
-  readonly [K in S["_tag"]]?: ToInput<S, K>
+  readonly [K in S["_tag"]]: unknown
 }
 
 /** For each state tag, the other states it may move to. Staying in the same tag is always allowed. */
@@ -137,7 +135,7 @@ type NormalizeTo<S extends Tagged, K extends S["_tag"], To> = [To] extends [neve
       : readonly []
 
 export type NormalizeGraph<S extends Tagged, G extends GraphInput<S>> = {
-  readonly [K in S["_tag"]]: K extends keyof G ? NormalizeTo<S, K, G[K]> : readonly []
+  readonly [K in S["_tag"]]: NormalizeTo<S, K, G[K]>
 }
 
 /** Event filter for resetting a timer or restarting an activity on accepted same-tag events. */
@@ -263,8 +261,6 @@ type InvokeFail<
       ? (state: Variant<S, K>, error: unknown) => AllowedReturn<S, Allowed>
       : (state: Variant<S, K>, error: unknown, emit: Emit<O>) => AllowedReturn<S, Allowed>)
 
-type UnwrapPromise<P> = P extends Promise<infer A> ? A : never
-
 export type InvokeConfig<
   S extends Tagged,
   K extends S["_tag"],
@@ -272,15 +268,11 @@ export type InvokeConfig<
   E extends Tagged,
   O extends Tagged,
   R,
-  I,
+  A,
 > = {
-  readonly run: (state: Variant<S, K>, scope: InvokeScope<R>) => I
-  readonly done: InvokeDone<S, K, Allowed, O, UnwrapPromise<NoInfer<I>>>
-  readonly fail: [unknown] extends [NoInfer<I>]
-    ? InvokeFail<S, K, Allowed, O>
-    : [NoInfer<I>] extends [Promise<unknown>]
-      ? InvokeFail<S, K, Allowed, O>
-      : never
+  readonly run: (state: Variant<S, K>, scope: InvokeScope<R>) => Promise<A>
+  readonly done: InvokeDone<S, K, Allowed, O, A>
+  readonly fail: InvokeFail<S, K, Allowed, O>
   /** When `key` changes on a same-tag `on` update, the in-flight invoke aborts and restarts. */
   readonly key?: (state: Variant<S, K>) => unknown
   /** Events whose accepted same-tag step aborts and restarts the in-flight invoke (`"*"` for any). */
@@ -288,6 +280,19 @@ export type InvokeConfig<
   /** Defaults to `true`. Set to `false` so an in-flight mutation settles even after unmount. */
   readonly abortOnUnsubscribe?: boolean
 }
+
+export type InvokeDef<A> = {
+  readonly [invokeResultBrand]: () => A
+}
+
+export type InvokeBuilder<
+  S extends Tagged,
+  K extends S["_tag"],
+  Allowed extends S["_tag"],
+  E extends Tagged,
+  O extends Tagged,
+  R,
+> = <A>(config: InvokeConfig<S, K, Allowed, E, O, R, A>) => InvokeDef<A>
 
 export type EffectFn<S extends Tagged, E extends Tagged, R = never> = (
   state: S,
@@ -346,36 +351,17 @@ export type ScopedMap<S extends Tagged, E extends Tagged> = {
 
 export type ScopedEffectMap<S extends Tagged> = Readonly<Record<string, ScopedFrom<S>>>
 
-type FromTags<S extends Tagged, Entry> = Entry extends "*"
-  ? S["_tag"]
-  : Entry extends ReadonlyArray<S["_tag"]>
-    ? Entry[number]
-    : never
-
-type UnionToIntersection<U> = (U extends unknown ? (k: U) => void : never) extends (
-  k: infer I,
-) => void
-  ? I
-  : never
-
-type LastOf<U> =
-  UnionToIntersection<U extends unknown ? () => U : never> extends () => infer R ? R : never
-
-export type UnionToTuple<U, Acc extends ReadonlyArray<unknown> = []> = [U] extends [never]
-  ? Acc
-  : UnionToTuple<Exclude<U, LastOf<U>>, [LastOf<U>, ...Acc]>
-
-type StateNode<
+type Node<
   S extends Tagged,
   E extends Tagged,
   O extends Tagged,
   R,
   K extends S["_tag"],
-  G,
-  I,
+  To,
+  InvBox,
 > = {
   /** The other states this one may move to. Omit or pass `[]` for a final state. */
-  readonly to?: G & ToInput<S, K>
+  readonly to?: To & ToInput<S, K>
   /**
    * Each handler takes the current state and the event and returns the next state (or bare tag),
    * or `undefined` to refuse. Payloadless targets can be written directly as a bare tag string.
@@ -383,173 +369,62 @@ type StateNode<
    * `emit` when the machine declares an `output` type.
    */
   readonly on?: {
-    readonly [T in E["_tag"]]?: StateHandler<S, E, O, K, K | ToTags<NoInfer<G>>, T>
+    readonly [T in E["_tag"]]?: StateHandler<S, E, O, K, K | ToTags<NoInfer<To>>, T>
   }
   /** Optional declarative timer scoped to being in this state. Can coexist with `invoke` or `effect`. */
-  readonly after?: AfterConfig<S, E, O, K, K | ToTags<NoInfer<G>>>
-  /**
-   * Single-shot async work scoped to this state. Settling runs `done` or `fail` through the
-   * state that started it, dropping late settlements once the state is exited. Mutually exclusive
-   * with per-state `effect`.
-   */
-  readonly invoke?: InvokeConfig<S, K, K | ToTags<NoInfer<G>>, E, O, R, I>
-  /**
-   * Multi-event ongoing activity (such as a stream, upload progress, WebSocket, or observer).
-   * Runs on enter/restore once subscribed, aborts `signal` on exit or last unsubscribe, and
-   * reports events via `send`. Mutually exclusive with per-state `invoke`.
-   */
-  readonly effect?: [NoInfer<I>] extends [Promise<unknown>] ? never : EffectDef<Variant<S, K>, E, R>
+  readonly after?: AfterConfig<S, E, O, K, K | ToTags<NoInfer<To>>>
+} & (
+  | {
+      readonly invoke?: never
+      readonly effect?: never
+    }
+  | {
+      /**
+       * Single-shot async work scoped to this state. Settling runs `done` or `fail` through the
+       * state that started it, dropping late settlements once the state is exited. Mutually
+       * exclusive with per-state `effect`.
+       */
+      readonly invoke: (task: InvokeBuilder<S, K, K | ToTags<NoInfer<To>>, E, O, R>) => InvBox
+      readonly effect?: never
+    }
+  | {
+      readonly invoke?: never
+      /**
+       * Multi-event ongoing activity (such as a stream, upload progress, WebSocket, or observer).
+       * Runs on enter/restore once subscribed, aborts `signal` on exit or last unsubscribe, and
+       * reports events via `send`. Mutually exclusive with per-state `invoke`.
+       */
+      readonly effect: EffectDef<Variant<S, K>, E, R>
+    }
+)
+
+// Presence-based extraction: only keys whose inferred value is an `InvokeDef<A>` are kept,
+// so `Promise<any>`, `Promise<unknown>`, `Promise<void>`, and `Promise<never>` are all preserved accurately.
+export type ExtractInvokes<S extends Tagged, Inv> = {
+  readonly [
+    K in keyof Inv & S["_tag"] as 0 extends 1 & Inv[K]
+      ? never
+      : [Inv[K]] extends [InvokeDef<infer _>]
+        ? K
+        : never
+  ]: Inv[K] extends InvokeDef<infer A> ? A : never
 }
 
-type StateSlot<
+type FromTags<S extends Tagged, Entry> = Entry extends "*"
+  ? S["_tag"]
+  : Entry extends ReadonlyArray<S["_tag"]>
+    ? Entry[number]
+    : never
+
+export type Definition<
   S extends Tagged,
   E extends Tagged,
   O extends Tagged,
   R,
-  K,
-  G,
-  I,
-> = K extends S["_tag"] ? { readonly [P in K]: StateNode<S, E, O, R, P, G, I> } : unknown
-
-type OverflowStateSlots<
-  S extends Tagged,
-  E extends Tagged,
-  O extends Tagged,
-  R,
-  Rest extends S["_tag"],
-> = [Rest] extends [never]
-  ? unknown
-  : { readonly [K in Rest]: StateNode<S, E, O, R, K, ToInput<S, K>, Promise<unknown>> }
-
-type GraphSlot<S extends Tagged, K, G> = K extends S["_tag"]
-  ? { readonly [P in K]: NormalizeTo<S, P, G> }
-  : unknown
-
-type OverflowGraphSlots<S extends Tagged, Rest extends S["_tag"]> = [Rest] extends [never]
-  ? unknown
-  : { readonly [K in Rest]: ReadonlyArray<Exclude<S["_tag"], K>> }
-
-type InvokeSlot<S extends Tagged, K, I> = K extends S["_tag"]
-  ? [I] extends [never]
-    ? unknown
-    : 0 extends 1 & I
-      ? unknown
-      : [I] extends [Promise<unknown>]
-        ? { readonly [P in K]: UnwrapPromise<I> }
-        : unknown
-  : unknown
-
-type Simplify<T> = { readonly [K in keyof T]: T[K] } & {}
-
-type CoveredTags<Tags extends ReadonlyArray<unknown>> =
-  | Tags[0]
-  | Tags[1]
-  | Tags[2]
-  | Tags[3]
-  | Tags[4]
-  | Tags[5]
-  | Tags[6]
-  | Tags[7]
-  | Tags[8]
-  | Tags[9]
-  | Tags[10]
-  | Tags[11]
-  | Tags[12]
-  | Tags[13]
-  | Tags[14]
-  | Tags[15]
-  | Tags[16]
-  | Tags[17]
-  | Tags[18]
-  | Tags[19]
-  | Tags[20]
-  | Tags[21]
-  | Tags[22]
-  | Tags[23]
-
-type RawSlottedGraph<
-  S extends Tagged,
-  Tags extends ReadonlyArray<unknown>,
-  G extends ReadonlyArray<unknown>,
-> = GraphSlot<S, Tags[0], G[0]> &
-  GraphSlot<S, Tags[1], G[1]> &
-  GraphSlot<S, Tags[2], G[2]> &
-  GraphSlot<S, Tags[3], G[3]> &
-  GraphSlot<S, Tags[4], G[4]> &
-  GraphSlot<S, Tags[5], G[5]> &
-  GraphSlot<S, Tags[6], G[6]> &
-  GraphSlot<S, Tags[7], G[7]> &
-  GraphSlot<S, Tags[8], G[8]> &
-  GraphSlot<S, Tags[9], G[9]> &
-  GraphSlot<S, Tags[10], G[10]> &
-  GraphSlot<S, Tags[11], G[11]> &
-  GraphSlot<S, Tags[12], G[12]> &
-  GraphSlot<S, Tags[13], G[13]> &
-  GraphSlot<S, Tags[14], G[14]> &
-  GraphSlot<S, Tags[15], G[15]> &
-  GraphSlot<S, Tags[16], G[16]> &
-  GraphSlot<S, Tags[17], G[17]> &
-  GraphSlot<S, Tags[18], G[18]> &
-  GraphSlot<S, Tags[19], G[19]> &
-  GraphSlot<S, Tags[20], G[20]> &
-  GraphSlot<S, Tags[21], G[21]> &
-  GraphSlot<S, Tags[22], G[22]> &
-  GraphSlot<S, Tags[23], G[23]> &
-  OverflowGraphSlots<S, Exclude<S["_tag"], CoveredTags<Tags>>>
-
-export type SlottedGraph<
-  S extends Tagged,
-  Tags extends ReadonlyArray<unknown>,
-  G extends ReadonlyArray<unknown>,
-> = {
-  readonly [K in S["_tag"]]: K extends keyof RawSlottedGraph<S, Tags, G>
-    ? RawSlottedGraph<S, Tags, G>[K] extends ReadonlyArray<Exclude<S["_tag"], K>>
-      ? RawSlottedGraph<S, Tags, G>[K]
-      : ReadonlyArray<Exclude<S["_tag"], K>>
-    : ReadonlyArray<Exclude<S["_tag"], K>>
-}
-
-export type SlottedInvokes<
-  S extends Tagged,
-  Tags extends ReadonlyArray<unknown>,
-  I extends ReadonlyArray<unknown>,
-> = Simplify<
-  InvokeSlot<S, Tags[0], I[0]> &
-    InvokeSlot<S, Tags[1], I[1]> &
-    InvokeSlot<S, Tags[2], I[2]> &
-    InvokeSlot<S, Tags[3], I[3]> &
-    InvokeSlot<S, Tags[4], I[4]> &
-    InvokeSlot<S, Tags[5], I[5]> &
-    InvokeSlot<S, Tags[6], I[6]> &
-    InvokeSlot<S, Tags[7], I[7]> &
-    InvokeSlot<S, Tags[8], I[8]> &
-    InvokeSlot<S, Tags[9], I[9]> &
-    InvokeSlot<S, Tags[10], I[10]> &
-    InvokeSlot<S, Tags[11], I[11]> &
-    InvokeSlot<S, Tags[12], I[12]> &
-    InvokeSlot<S, Tags[13], I[13]> &
-    InvokeSlot<S, Tags[14], I[14]> &
-    InvokeSlot<S, Tags[15], I[15]> &
-    InvokeSlot<S, Tags[16], I[16]> &
-    InvokeSlot<S, Tags[17], I[17]> &
-    InvokeSlot<S, Tags[18], I[18]> &
-    InvokeSlot<S, Tags[19], I[19]> &
-    InvokeSlot<S, Tags[20], I[20]> &
-    InvokeSlot<S, Tags[21], I[21]> &
-    InvokeSlot<S, Tags[22], I[22]> &
-    InvokeSlot<S, Tags[23], I[23]>
->
-
-export type SlottedDefinition<
-  S extends Tagged,
-  E extends Tagged,
-  O extends Tagged,
-  R,
-  Tags extends ReadonlyArray<unknown>,
-  G extends ReadonlyArray<unknown>,
-  I extends ReadonlyArray<unknown>,
+  G extends GraphInput<S>,
   F extends ScopedMap<S, E>,
-  A extends ScopedEffectMap<S>,
+  Inv extends { readonly [K in S["_tag"]]?: unknown },
+  A extends ScopedEffectMap<S> = EmptyRecord,
 > = {
   readonly initial: StateInput<S>
   /**
@@ -559,7 +434,7 @@ export type SlottedDefinition<
   readonly on?: {
     readonly [T in keyof F & E["_tag"]]?: {
       readonly from: F[T]
-      readonly handle: ScopedHandle<S, E, O, SlottedGraph<S, Tags, G>, FromTags<S, F[T]>, T>
+      readonly handle: ScopedHandle<S, E, O, NormalizeGraph<S, G>, FromTags<S, F[T]>, T>
     }
   }
   /**
@@ -578,69 +453,25 @@ export type SlottedDefinition<
     }
   }
   /** Every state tag must appear, so adding a state to the union fails the build until it is handled. */
-  readonly states: StateSlot<S, E, O, R, Tags[0], G[0], I[0]> &
-    StateSlot<S, E, O, R, Tags[1], G[1], I[1]> &
-    StateSlot<S, E, O, R, Tags[2], G[2], I[2]> &
-    StateSlot<S, E, O, R, Tags[3], G[3], I[3]> &
-    StateSlot<S, E, O, R, Tags[4], G[4], I[4]> &
-    StateSlot<S, E, O, R, Tags[5], G[5], I[5]> &
-    StateSlot<S, E, O, R, Tags[6], G[6], I[6]> &
-    StateSlot<S, E, O, R, Tags[7], G[7], I[7]> &
-    StateSlot<S, E, O, R, Tags[8], G[8], I[8]> &
-    StateSlot<S, E, O, R, Tags[9], G[9], I[9]> &
-    StateSlot<S, E, O, R, Tags[10], G[10], I[10]> &
-    StateSlot<S, E, O, R, Tags[11], G[11], I[11]> &
-    StateSlot<S, E, O, R, Tags[12], G[12], I[12]> &
-    StateSlot<S, E, O, R, Tags[13], G[13], I[13]> &
-    StateSlot<S, E, O, R, Tags[14], G[14], I[14]> &
-    StateSlot<S, E, O, R, Tags[15], G[15], I[15]> &
-    StateSlot<S, E, O, R, Tags[16], G[16], I[16]> &
-    StateSlot<S, E, O, R, Tags[17], G[17], I[17]> &
-    StateSlot<S, E, O, R, Tags[18], G[18], I[18]> &
-    StateSlot<S, E, O, R, Tags[19], G[19], I[19]> &
-    StateSlot<S, E, O, R, Tags[20], G[20], I[20]> &
-    StateSlot<S, E, O, R, Tags[21], G[21], I[21]> &
-    StateSlot<S, E, O, R, Tags[22], G[22], I[22]> &
-    StateSlot<S, E, O, R, Tags[23], G[23], I[23]> &
-    OverflowStateSlots<S, E, O, R, Exclude<S["_tag"], CoveredTags<Tags>>>
-}
-
-/** Public machine definition type for annotating standalone machine definitions. */
-export type Definition<
-  S extends Tagged,
-  E extends Tagged,
-  O extends Tagged = never,
-  R = never,
-  G extends GraphInput<S> = GraphInput<S>,
-  F extends ScopedMap<S, E> = EmptyRecord,
-  Inv extends { readonly [K in S["_tag"]]?: Promise<unknown> } = EmptyRecord,
-  A extends ScopedEffectMap<S> = EmptyRecord,
-> = {
-  readonly initial: StateInput<S>
-  readonly on?: {
-    readonly [T in keyof F & E["_tag"]]?: {
-      readonly from: F[T]
-      readonly handle: ScopedHandle<S, E, O, NormalizeGraph<S, G>, FromTags<S, F[T]>, T>
-    }
-  }
-  readonly effect?: {
-    readonly [Name in keyof A]: {
-      readonly from: A[Name]
-      readonly start: EffectFn<Variant<S, FromTags<S, NoInfer<A[Name]>>>, E, R>
-      readonly catch?: (error: unknown) => EventInput<E>
-      readonly key?: (state: Variant<S, FromTags<S, NoInfer<A[Name]>>>) => unknown
-    }
-  }
   readonly states: {
-    readonly [K in S["_tag"]]: StateNode<
+    readonly [K in keyof G & S["_tag"]]: Node<
       S,
       E,
       O,
       R,
       K,
-      K extends keyof G ? G[K] : readonly [],
-      K extends keyof Inv ? Inv[K] : unknown
+      G[K],
+      // oxlint-disable-next-line typescript/no-explicit-any
+      K extends keyof Inv
+        ? Inv[K] extends InvokeDef<any>
+          ? Inv[K]
+          : InvokeDef<any>
+        : InvokeDef<any>
     >
+  } & {
+    readonly [K in keyof Inv & S["_tag"]]?: {
+      readonly invoke?: (...args: ReadonlyArray<never>) => Inv[K]
+    }
   }
 }
 
@@ -666,7 +497,7 @@ export type Machine<
   R = never,
   G extends Graph<S> = Graph<S>,
   // Default `any` keeps `Machine<S, E, O, R>` assignable from concrete invoking machines
-  // (contravariant `done` parameter) while concrete machines carry exact `SlottedInvokes`.
+  // (contravariant `done` parameter) while concrete machines carry exact `ExtractInvokes`.
   // oxlint-disable-next-line typescript/no-explicit-any
   Inv extends Record<string, unknown> = any,
 > = {

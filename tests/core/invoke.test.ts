@@ -65,30 +65,32 @@ const paymentMachine = machine<{
     },
     paying: {
       to: ["idle", "confirming"],
-      invoke: {
-        run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
-        done: ({ invoice }, result) =>
-          result === "challenged" ? { _tag: "confirming", invoice } : "idle",
-        fail: (_, error, emit) => {
-          emit({ _tag: "payFailed", error })
-          return "idle"
-        },
-      },
+      invoke: (task) =>
+        task({
+          run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+          done: ({ invoice }, result) =>
+            result === "challenged" ? { _tag: "confirming", invoice } : "idle",
+          fail: (_, error, emit) => {
+            emit({ _tag: "payFailed", error })
+            return "idle"
+          },
+        }),
     },
     confirming: {
       to: ["idle", "redirecting"],
-      invoke: {
-        run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
-        done: ({ invoice }, result, emit) => {
-          if (result._tag === "paid") return "idle"
-          emit({ _tag: "redirect", url: result.url })
-          return { _tag: "redirecting", invoice }
-        },
-        fail: (_, error, emit) => {
-          emit({ _tag: "confirmFailed", error })
-          return "idle"
-        },
-      },
+      invoke: (task) =>
+        task({
+          run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
+          done: ({ invoice }, result, emit) => {
+            if (result._tag === "paid") return "idle"
+            emit({ _tag: "redirect", url: result.url })
+            return { _tag: "redirecting", invoice }
+          },
+          fail: (_, error, emit) => {
+            emit({ _tag: "confirmFailed", error })
+            return "idle"
+          },
+        }),
     },
     redirecting: {
       to: "idle",
@@ -221,12 +223,13 @@ test("debounced auto-save queue: `after.resetOn` debounces identical edits witho
       saving: {
         to: ["idle", "failed"],
         on: { edit: (s, { draft }) => ({ ...s, queued: draft }) },
-        invoke: {
-          run: ({ current }, { deps, signal }) => deps.save(current, signal),
-          key: (s) => s.current,
-          done: (s) => (s.queued !== undefined ? { _tag: "saving", current: s.queued } : "idle"),
-          fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
-        },
+        invoke: (task) =>
+          task({
+            run: ({ current }, { deps, signal }) => deps.save(current, signal),
+            key: (s) => s.current,
+            done: (s) => (s.queued !== undefined ? { _tag: "saving", current: s.queued } : "idle"),
+            fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
+          }),
       },
       failed: {
         to: ["saving", "editing"],
@@ -305,28 +308,30 @@ test("`abortOnUnsubscribe: false` lets an active invoke settle and emit after un
       idle: { to: ["saving"], on: { save: () => ({ _tag: "saving", n: 1 }) } },
       saving: {
         to: "chaining",
-        invoke: {
-          abortOnUnsubscribe: false,
-          run: (_, { signal }) => {
-            signals.push(signal)
-            return first.promise
-          },
-          done: (_, __, emit) => {
-            emit("saved")
-            return "chaining"
-          },
-          fail: "chaining",
-        },
+        invoke: (task) =>
+          task({
+            abortOnUnsubscribe: false,
+            run: (_, { signal }) => {
+              signals.push(signal)
+              return first.promise
+            },
+            done: (_, __, emit) => {
+              emit("saved")
+              return "chaining"
+            },
+            fail: "chaining",
+          }),
       },
       chaining: {
-        invoke: {
-          run: () => {
-            chainStarts += 1
-            return new Promise(() => {})
-          },
-          done: () => undefined,
-          fail: () => undefined,
-        },
+        invoke: (task) =>
+          task({
+            run: () => {
+              chainStarts += 1
+              return new Promise(() => {})
+            },
+            done: () => undefined,
+            fail: () => undefined,
+          }),
       },
     },
   })
@@ -369,15 +374,16 @@ test("`actor.stop()` aborts even `abortOnUnsubscribe: false` invokes", async () 
     states: {
       saving: {
         to: "done",
-        invoke: {
-          abortOnUnsubscribe: false,
-          run: (_, { signal }) => {
-            captured = signal
-            return p.promise
-          },
-          done: "done",
-          fail: "done",
-        },
+        invoke: (task) =>
+          task({
+            abortOnUnsubscribe: false,
+            run: (_, { signal }) => {
+              captured = signal
+              return p.promise
+            },
+            done: "done",
+            fail: "done",
+          }),
       },
       done: {},
     },
@@ -408,14 +414,15 @@ test("`after` coexists with `invoke` for request timeouts and supports dynamic `
     states: {
       loading: {
         to: ["timedOut", "done"],
-        invoke: {
-          run: (_, { signal }) => {
-            requestSignal = signal
-            return new Promise(() => {})
-          },
-          done: "done",
-          fail: (s) => ({ _tag: "timedOut", attempt: s.attempt }),
-        },
+        invoke: (task) =>
+          task({
+            run: (_, { signal }) => {
+              requestSignal = signal
+              return new Promise(() => {})
+            },
+            done: "done",
+            fail: (s) => ({ _tag: "timedOut", attempt: s.attempt }),
+          }),
         after: {
           ms: (s) => s.attempt * 1_000,
           to: (s) => ({ _tag: "timedOut", attempt: s.attempt }),
@@ -453,13 +460,14 @@ test("`invoke.done` and `after` returning `undefined` refuse without infinite re
     initial: "loop",
     states: {
       loop: {
-        invoke: {
-          run: async () => {
-            runs += 1
-          },
-          done: () => undefined,
-          fail: () => undefined,
-        },
+        invoke: (task) =>
+          task({
+            run: async () => {
+              runs += 1
+            },
+            done: () => undefined,
+            fail: () => undefined,
+          }),
         after: {
           ms: 10,
           to: () => {
@@ -624,12 +632,13 @@ test("`invoke.key` change on a same-tag event returns `entered`, aborts in-fligh
       loading: {
         to: "done",
         on: { search: (_, { q }) => ({ _tag: "loading", q }) },
-        invoke: {
-          key: (s) => s.q,
-          run: ({ q }, { deps, signal }) => deps.fetch(q, signal),
-          done: ({ q }, items) => ({ _tag: "done", q, items }),
-          fail: ({ q }) => ({ _tag: "done", q, items: [] }),
-        },
+        invoke: (task) =>
+          task({
+            key: (s) => s.q,
+            run: ({ q }, { deps, signal }) => deps.fetch(q, signal),
+            done: ({ q }, items) => ({ _tag: "done", q, items }),
+            fail: ({ q }) => ({ _tag: "done", q, items: [] }),
+          }),
       },
       done: {},
     },
@@ -680,13 +689,14 @@ test("refused `done`, `fail`, and `after` stay parked across later `subscribe` a
     states: {
       park: {
         on: { touch: (s) => ({ _tag: "park", n: s.n + 1 }) },
-        invoke: {
-          run: async () => {
-            runs += 1
-          },
-          done: () => undefined,
-          fail: () => undefined,
-        },
+        invoke: (task) =>
+          task({
+            run: async () => {
+              runs += 1
+            },
+            done: () => undefined,
+            fail: () => undefined,
+          }),
         after: {
           ms: 20,
           to: () => {
@@ -818,16 +828,18 @@ test("unified re-entry: `after.resetOn` resets `after`, `after` same-tag restart
     states: {
       trying: {
         to: "done",
-        invoke: {
-          run: (_, { signal }) => {
-            signals.push(signal)
-            const r = Promise.withResolvers<void>()
-            resolvers.push(r)
-            return r.promise
-          },
-          done: (s) => (s.more ? { _tag: "trying", attempt: s.attempt + 1, more: false } : "done"),
-          fail: "done",
-        },
+        invoke: (task) =>
+          task({
+            run: (_, { signal }) => {
+              signals.push(signal)
+              const r = Promise.withResolvers<void>()
+              resolvers.push(r)
+              return r.promise
+            },
+            done: (s) =>
+              s.more ? { _tag: "trying", attempt: s.attempt + 1, more: false } : "done",
+            fail: "done",
+          }),
         after: {
           ms: 100,
           to: (s) => ({ _tag: "trying", attempt: s.attempt + 1, more: s.more }),
@@ -929,14 +941,15 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
     initial: { _tag: "a" },
     states: {
       a: {
-        invoke: {
-          run: async () => "ok",
-          done: ((_: unknown, __: unknown, emit: (o: { readonly _tag: "note" }) => void) => {
-            emit({ _tag: "note" })
-            return { _tag: "b" }
-          }) as never,
-          fail: (() => ({ _tag: "b" })) as never,
-        },
+        invoke: (task) =>
+          task({
+            run: async () => "ok",
+            done: ((_: unknown, __: unknown, emit: (o: { readonly _tag: "note" }) => void) => {
+              emit({ _tag: "note" })
+              return { _tag: "b" }
+            }) as never,
+            fail: (() => ({ _tag: "b" })) as never,
+          }),
       },
       b: {},
     },
@@ -960,14 +973,15 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
     states: {
       a: {
         to: "b",
-        invoke: {
-          run: async () => "ok",
-          done: "b",
-          fail: () => {
-            failCalls += 1
-            return "a"
-          },
-        },
+        invoke: (task) =>
+          task({
+            run: async () => "ok",
+            done: "b",
+            fail: () => {
+              failCalls += 1
+              return "a"
+            },
+          }),
       },
       b: {},
     },
@@ -1011,11 +1025,12 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
     states: {
       loading: {
         to: ["done", "err"],
-        invoke: {
-          run: async (): Promise<unknown> => "raw",
-          done: "done",
-          fail: "err",
-        },
+        invoke: (task) =>
+          task({
+            run: async (): Promise<unknown> => "raw",
+            done: "done",
+            fail: "err",
+          }),
       },
       done: {},
       err: {},
@@ -1040,15 +1055,16 @@ test("detached `abortOnUnsubscribe: false` invoke settles `waitFor` and passes `
       idle: { to: ["saving"], on: { save: () => ({ _tag: "saving" }) } },
       saving: {
         to: "saved",
-        invoke: {
-          abortOnUnsubscribe: false,
-          run: () => deferred.promise,
-          done: (_, id, emit) => {
-            emit({ _tag: "done", id })
-            return "saved"
-          },
-          fail: "saved",
-        },
+        invoke: (task) =>
+          task({
+            abortOnUnsubscribe: false,
+            run: () => deferred.promise,
+            done: (_, id, emit) => {
+              emit({ _tag: "done", id })
+              return "saved"
+            },
+            fail: "saved",
+          }),
       },
       saved: {},
     },
@@ -1147,11 +1163,12 @@ test("top-level scoped `effect` spans `from` states, restarts on `key` change, c
       },
       saving: {
         to: ["working", "done"],
-        invoke: {
-          run: () => saveDeferred.promise,
-          done: (s) => ({ _tag: "working", rev: s.rev, doc: s.doc }),
-          fail: "done",
-        },
+        invoke: (task) =>
+          task({
+            run: () => saveDeferred.promise,
+            done: (s) => ({ _tag: "working", rev: s.rev, doc: s.doc }),
+            fail: "done",
+          }),
       },
       done: {},
     },

@@ -59,7 +59,9 @@ export type LooseEffect<S extends Tagged, E extends Tagged, R> =
 export type LooseNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
   readonly to?: string | ReadonlyArray<string>
   readonly on?: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
-  readonly invoke?: LooseInvoke<S, O, R>
+  readonly invoke?: (
+    task: (cfg: LooseInvoke<S, O, R>) => LooseInvoke<S, O, R>,
+  ) => LooseInvoke<S, O, R>
   readonly after?: LooseAfter<S, O>
   readonly effect?: LooseEffect<S, E, R>
 }

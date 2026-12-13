@@ -250,7 +250,8 @@ test("throws eagerly when `resetOn` names an event the state does not handle", (
       states: {
         open: {
           to: "closed",
-          invoke: { run: async () => {}, done: "closed", fail: "open", resetOn: "push" },
+          invoke: (task) =>
+            task({ run: async () => {}, done: "closed", fail: "open", resetOn: "push" }),
         },
         closed: {},
       },

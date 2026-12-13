@@ -62,30 +62,32 @@ export const paymentMachine = machine<{
     },
     paying: {
       to: ["idle", "confirming"],
-      invoke: {
-        run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
-        done: ({ invoice }, result) =>
-          result === "challenged" ? { _tag: "confirming", invoice } : "idle",
-        fail: (_, error, emit) => {
-          emit({ _tag: "payFailed", error })
-          return "idle"
-        },
-      },
+      invoke: (task) =>
+        task({
+          run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+          done: ({ invoice }, result) =>
+            result === "challenged" ? { _tag: "confirming", invoice } : "idle",
+          fail: (_, error, emit) => {
+            emit({ _tag: "payFailed", error })
+            return "idle"
+          },
+        }),
     },
     confirming: {
       to: ["idle", "redirecting"],
-      invoke: {
-        run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
-        done: ({ invoice }, result, emit) => {
-          if (result._tag === "paid") return "idle"
-          emit({ _tag: "redirect", url: result.url })
-          return { _tag: "redirecting", invoice }
-        },
-        fail: (_, error, emit) => {
-          emit({ _tag: "payFailed", error })
-          return "idle"
-        },
-      },
+      invoke: (task) =>
+        task({
+          run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
+          done: ({ invoice }, result, emit) => {
+            if (result._tag === "paid") return "idle"
+            emit({ _tag: "redirect", url: result.url })
+            return { _tag: "redirecting", invoice }
+          },
+          fail: (_, error, emit) => {
+            emit({ _tag: "payFailed", error })
+            return "idle"
+          },
+        }),
     },
     redirecting: {
       to: "idle",
@@ -182,7 +184,7 @@ match(payment, {
 
 Side effects split into four channels:
 
-- `invoke` belongs to **single-shot async work** (requests, mutations): `{ run, done, fail, key?, resetOn?, abortOnUnsubscribe? }`. It runs `run(state, { deps?, signal })`, requires `fail`, and routes settlement back through `done` or `fail` using the latest state while the entry `signal` is live. Returning the same tag from `done`/`fail` restarts the invoke; setting `key: (state) => unknown` restarts it on same-tag `on` updates when `Object.is` changes; setting `resetOn` (`"event"`, `["a", "b"]`, or `"*"`) restarts it on matching accepted same-tag events; setting `abortOnUnsubscribe: false` lets an active mutation finish, persist, and emit outputs after unmount without starting any chained state's work (call `actor.stop()` to force-abort).
+- `invoke` belongs to **single-shot async work** (requests, mutations): `(task) => task({ run, done, fail, key?, resetOn?, abortOnUnsubscribe? })`. It runs `run(state, { deps?, signal })`, requires `fail`, and routes settlement back through `done` or `fail` using the latest state while the entry `signal` is live. Returning the same tag from `done`/`fail` restarts the invoke; setting `key: (state) => unknown` restarts it on same-tag `on` updates when `Object.is` changes; setting `resetOn` (`"event"`, `["a", "b"]`, or `"*"`) restarts it on matching accepted same-tag events; setting `abortOnUnsubscribe: false` lets an active mutation finish, persist, and emit outputs after unmount without starting any chained state's work (call `actor.stop()` to force-abort).
 - `after` belongs to **declarative timers**: `{ ms, to, key?, resetOn? }`. `ms` accepts `number | undefined` or `(state) => number | undefined` for dynamic backoff or conditional timers (`undefined` or `Infinity` pauses or skips scheduling; negative or `NaN` values throw `RangeError`; delays above 24.8 days chunk cleanly). Omitting `key` and `resetOn` keeps a deadline timer running across same-tag updates (and coexists with `invoke` for request timeouts); `key` resets the timer when `Object.is` changes; `resetOn` resets the timer on matching accepted same-tag events (debouncing identical edits without synthetic revision fields).
 - `effect` belongs to **multi-event ongoing activities** (upload progress, WebSockets, DOM observers). Per-state `effect` takes either a function `(state, { deps?, send, signal }) => void | Promise<void>` or `{ start, catch?, key?, resetOn? }`, and is mutually exclusive with per-state `invoke`. Top-level scoped `effect: { [name]: { from, start, catch?, key? } }` starts when entering `from` (or `"*"`), stays alive across transitions within `from` (restarting only if `key` changes), and aborts on leaving `from`, last unsubscribe, or `actor.stop()`.
 - `emit` belongs to **one-shot transition outputs** (toasts, analytics, redirects). Handlers queue typed data (or bare tags) into `step.outputs`; actors dispatch each output once per step through `onOutput` (either an exhaustive `{ [tag]: handler }` map or a single `(output, meta) => void` function). Each handler receives `meta: { subscribed: boolean }` so UI side effects like toasts can check whether a subscriber is still mounted when an `abortOnUnsubscribe: false` invoke settles. Outputs never replay on restore, subscribe, `can`, or `verify`.
@@ -234,13 +236,14 @@ export const autoSaveMachine = machine<{
     saving: {
       to: ["idle", "failed"],
       on: { edit: (s, { draft }) => ({ ...s, queued: draft }) },
-      invoke: {
-        run: ({ current }, { deps, signal }) => deps.save(current, signal),
-        key: (s) => s.current,
-        abortOnUnsubscribe: false,
-        done: (s) => (s.queued !== undefined ? { _tag: "saving", current: s.queued } : "idle"),
-        fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
-      },
+      invoke: (task) =>
+        task({
+          run: ({ current }, { deps, signal }) => deps.save(current, signal),
+          key: (s) => s.current,
+          abortOnUnsubscribe: false,
+          done: (s) => (s.queued !== undefined ? { _tag: "saving", current: s.queued } : "idle"),
+          fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
+        }),
     },
     failed: {
       to: ["saving", "editing"],
@@ -417,7 +420,7 @@ const report = verify(paymentMachine, {
 })
 ```
 
-`invokes` is required (and typed per invoking state) when a machine declares `invoke`; `fail` defaults to `[new Error("fail")]`, and `done` defaults to `[undefined]` when `invoke.run` returns `Promise<void>`. `after` timers fire automatically (skipping states whose `after.ms` resolves to `undefined` or `Infinity`). Optional settings: `invariants` (per-state predicates), `transitions` (per-step predicates over `{ prev, trigger, step }`, checked on every attempted edge including `ignored`, `refused`, and back-edges), `goal` (reachability predicate: every reachable state must have an observed path to some goal state), `from` (state or bare tag), `depth` (`12`), `maxStates` (`10_000`), and `key` (canonical structural encoder handling `Set`, `Map`, `Error`, `Date`, `RegExp`, `bigint`, `toJSON()`, `NaN`/`±Infinity`, and sparse arrays, throwing `TypeError` on circular references).
+`invokes` is required (and typed per invoking state) when a machine declares `invoke`; `fail` defaults to `[new Error("fail")]`, and `done` defaults to `[undefined]` when `invoke.run` returns `Promise<void>`. `after` timers fire automatically (skipping states whose `after.ms` resolves to `undefined` or `Infinity`). Optional settings: `invariants` (per-state predicates), `transitions` (per-step predicates over `{ prev, trigger, step }`, checked on every attempted edge including `ignored`, `refused`, and back-edges), `goal` (reachability predicate checked once exploration is complete and no states are `stuck`, or `unreached` when `from` is omitted, so missing sample events report `incomplete` before `stranded`), `from` (state or bare tag), `depth` (`12`), `maxStates` (`10_000`), and `key` (canonical structural encoder handling `Set`, `Map`, `Error`, `Date`, `RegExp`, `bigint`, `toJSON()`, `NaN`/`±Infinity`, and sparse arrays, throwing `TypeError` on circular references).
 
 | Report                                                 | Meaning                                                                                  |
 | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
@@ -457,7 +460,7 @@ There is no context, nesting, or parallel states. All data lives on the state va
 | `/solid` `createMachine` / `createActor`                           | `{ state: Accessor, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                 |
 | `/svelte` `createMachine` / `createActor`                          | `{ state, send, can, actor }` / `{ state, send, can }` or `{ state, send }` with `select`                           |
 
-Minified sizes: core 7.7 kB (3.2 kB gz), adapters 571 B to 1.0 kB (338 to 540 B gz), `/persist` 0.9 kB (0.5 kB gz), `/verify` 4.3 kB (1.8 kB gz). Zero runtime dependencies.
+Minified sizes: core 7.7 kB (3.2 kB gz), adapters 571 to 915 B (338 to 520 B gz), `/persist` 0.9 kB (0.5 kB gz), `/verify` 4.4 kB (1.8 kB gz). Zero runtime dependencies.
 
 ## Licence
 

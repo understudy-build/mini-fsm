@@ -186,37 +186,39 @@ const paymentMachine = machine<{
     },
     paying: {
       to: ["idle", "confirming"],
-      invoke: {
-        run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
-        done: ({ invoice }, result, emit) => {
-          expectTypeOf(result).toEqualTypeOf<"paid" | "challenged">()
-          if (result === "challenged") return { _tag: "confirming", invoice }
-          emit("settled")
-          return "idle"
-        },
-        fail: (_, error, emit) => {
-          emit({ _tag: "payFailed", error })
-          return "idle"
-        },
-      },
+      invoke: (task) =>
+        task({
+          run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+          done: ({ invoice }, result, emit) => {
+            expectTypeOf(result).toEqualTypeOf<"paid" | "challenged">()
+            if (result === "challenged") return { _tag: "confirming", invoice }
+            emit("settled")
+            return "idle"
+          },
+          fail: (_, error, emit) => {
+            emit({ _tag: "payFailed", error })
+            return "idle"
+          },
+        }),
     },
     confirming: {
       to: ["idle", "redirecting"],
-      invoke: {
-        run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
-        done: ({ invoice }, result, emit) => {
-          if (result._tag === "paid") {
-            emit("settled")
+      invoke: (task) =>
+        task({
+          run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
+          done: ({ invoice }, result, emit) => {
+            if (result._tag === "paid") {
+              emit("settled")
+              return "idle"
+            }
+            emit({ _tag: "redirect", url: result.url })
+            return { _tag: "redirecting", invoice }
+          },
+          fail: (_, error, emit) => {
+            emit({ _tag: "payFailed", error })
             return "idle"
-          }
-          emit({ _tag: "redirect", url: result.url })
-          return { _tag: "redirecting", invoice }
-        },
-        fail: (_, error, emit) => {
-          emit({ _tag: "payFailed", error })
-          return "idle"
-        },
-      },
+          },
+        }),
     },
     redirecting: {
       to: "idle",
@@ -328,12 +330,13 @@ const fetchAny = machine<{ state: FetchState; event: { readonly _tag: "go" } }>(
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: {
-        // oxlint-disable-next-line typescript/no-explicit-any
-        run: async (): Promise<any> => ({ ok: true }),
-        done: "done",
-        fail: "err",
-      },
+      invoke: (task) =>
+        task({
+          // oxlint-disable-next-line typescript/no-explicit-any
+          run: async (): Promise<any> => ({ ok: true }),
+          done: "done",
+          fail: "err",
+        }),
     },
     done: {},
     err: {},
@@ -351,11 +354,12 @@ const fetchUnknown = machine<{ state: FetchState; event: { readonly _tag: "go" }
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: {
-        run: async (): Promise<unknown> => "raw",
-        done: "done",
-        fail: "err",
-      },
+      invoke: (task) =>
+        task({
+          run: async (): Promise<unknown> => "raw",
+          done: "done",
+          fail: "err",
+        }),
     },
     done: {},
     err: {},
@@ -374,14 +378,15 @@ const fetchMaybeVoid = machine<{ state: FetchState; event: { readonly _tag: "go"
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: {
-        run: async (): Promise<string | void> => undefined,
-        done: (_, result) => {
-          expectTypeOf(result).toEqualTypeOf<string | void>()
-          return "done"
-        },
-        fail: "err",
-      },
+      invoke: (task) =>
+        task({
+          run: async (): Promise<string | void> => undefined,
+          done: (_, result) => {
+            expectTypeOf(result).toEqualTypeOf<string | void>()
+            return "done"
+          },
+          fail: "err",
+        }),
     },
     done: {},
     err: {},
@@ -398,11 +403,12 @@ const fetchVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: {
-        run: async () => {},
-        done: "done",
-        fail: "err",
-      },
+      invoke: (task) =>
+        task({
+          run: async () => {},
+          done: "done",
+          fail: "err",
+        }),
     },
     done: {},
     err: {},
@@ -410,18 +416,19 @@ const fetchVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>
 })
 verify(fetchVoid, { events: [], invokes: { loading: {} } })
 
-// Non-Promise `invoke.run` is rejected at compile time.
+// Non-Promise `invoke.run` reports its compile error directly on `run`.
 machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
   initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: {
-        run: () => 42,
-        done: "done",
-        // @ts-expect-error `invoke.run` must return a Promise
-        fail: "err",
-      },
+      invoke: (task) =>
+        task({
+          // @ts-expect-error `invoke.run` must return a Promise
+          run: () => 42,
+          done: "done",
+          fail: "err",
+        }),
     },
     done: {},
     err: {},
@@ -870,7 +877,7 @@ type SevenArgDef = Definition<
   Push,
   never,
   never,
-  { open: "closed" },
+  { open: "closed"; closed: readonly []; welded: readonly [] },
   Record<string, never>,
   Record<string, never>
 >
@@ -881,18 +888,144 @@ void sevenArgCheck
 door({
   initial: "open",
   states: {
+    // @ts-expect-error per-state `invoke` and `effect` cannot coexist
     open: {
       to: "closed",
-      invoke: {
-        run: async () => 1,
-        done: () => ({ _tag: "closed", locked: false }),
-        fail: "open",
-      },
-      // @ts-expect-error per-state `invoke` and `effect` cannot coexist
+      invoke: (task) =>
+        task({
+          run: async () => 1,
+          done: () => ({ _tag: "closed", locked: false }),
+          fail: "open",
+        }),
       effect: () => {},
     },
     closed: {},
     welded: {},
+  },
+})
+
+// Arbitrary state counts (26+ states) preserve `to` enforcement, `effect`, `invoke`, `InvokesOf`, and `verify`.
+type LargeState =
+  | { readonly _tag: "s01" }
+  | { readonly _tag: "s02" }
+  | { readonly _tag: "s03" }
+  | { readonly _tag: "s04" }
+  | { readonly _tag: "s05" }
+  | { readonly _tag: "s06" }
+  | { readonly _tag: "s07" }
+  | { readonly _tag: "s08" }
+  | { readonly _tag: "s09" }
+  | { readonly _tag: "s10" }
+  | { readonly _tag: "s11" }
+  | { readonly _tag: "s12" }
+  | { readonly _tag: "s13" }
+  | { readonly _tag: "s14" }
+  | { readonly _tag: "s15" }
+  | { readonly _tag: "s16" }
+  | { readonly _tag: "s17" }
+  | { readonly _tag: "s18" }
+  | { readonly _tag: "s19" }
+  | { readonly _tag: "s20" }
+  | { readonly _tag: "s21" }
+  | { readonly _tag: "s22" }
+  | { readonly _tag: "s23" }
+  | { readonly _tag: "s24" }
+  | { readonly _tag: "s25"; readonly id: string }
+  | { readonly _tag: "s26"; readonly count: number }
+
+const largeMachine = machine<{
+  state: LargeState
+  event: { readonly _tag: "go" }
+  deps: { readonly load: (id: string) => Promise<"ok" | "retry"> }
+}>()({
+  initial: "s01",
+  states: {
+    s01: { to: "s02", on: { go: "s02" } },
+    s02: { to: "s25", on: { go: () => ({ _tag: "s25", id: "x" }) } },
+    s03: {},
+    s04: {},
+    s05: {},
+    s06: {},
+    s07: {},
+    s08: {},
+    s09: {},
+    s10: {},
+    s11: {},
+    s12: {},
+    s13: {},
+    s14: {},
+    s15: {},
+    s16: {},
+    s17: {},
+    s18: {},
+    s19: {},
+    s20: {},
+    s21: {},
+    s22: {},
+    s23: {},
+    s24: {},
+    s25: {
+      to: ["s01", "s26"],
+      invoke: (task) =>
+        task({
+          run: ({ id }, { deps }) => deps.load(id),
+          done: (_, result) => {
+            expectTypeOf(result).toEqualTypeOf<"ok" | "retry">()
+            return result === "ok" ? "s01" : { _tag: "s26", count: 1 }
+          },
+          fail: "s01",
+        }),
+    },
+    s26: {
+      to: "s01",
+      on: { go: "s01" },
+      effect: (s) => {
+        expectTypeOf(s.count).toEqualTypeOf<number>()
+      },
+    },
+  },
+})
+
+expectTypeOf(largeMachine.graph.s24).toEqualTypeOf<readonly []>()
+expectTypeOf(largeMachine.graph.s25).toEqualTypeOf<readonly ["s01", "s26"]>()
+expectTypeOf(largeMachine.graph.s26).toEqualTypeOf<readonly ["s01"]>()
+expectTypeOf<InvokesOf<typeof largeMachine>>().toEqualTypeOf<{ readonly s25: "ok" | "retry" }>()
+verify(largeMachine, { events: ["go"], invokes: { s25: { done: ["ok", "retry"] } } })
+verify(largeMachine, {
+  events: ["go"],
+  // @ts-expect-error invalid result literal on 25th state
+  invokes: { s25: { done: ["nope"] } },
+})
+machine<{ state: LargeState; event: { readonly _tag: "go" } }>()({
+  initial: "s01",
+  states: {
+    s01: {},
+    s02: {},
+    s03: {},
+    s04: {},
+    s05: {},
+    s06: {},
+    s07: {},
+    s08: {},
+    s09: {},
+    s10: {},
+    s11: {},
+    s12: {},
+    s13: {},
+    s14: {},
+    s15: {},
+    s16: {},
+    s17: {},
+    s18: {},
+    s19: {},
+    s20: {},
+    s21: {},
+    s22: {},
+    s23: {},
+    s24: {},
+    s25: {},
+    // @ts-expect-error `s26` only lists `s01` in `to`, so `s02` is rejected
+    s26: { to: "s01", on: { go: "s02" } },
   },
 })
 
