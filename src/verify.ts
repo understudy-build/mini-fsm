@@ -499,11 +499,11 @@ export const verify = <
   const backwards = (seeds: Set<Visit>) => {
     for (const visit of seeds) for (const parent of visit.parents) seeds.add(parent)
   }
-  const reach = (goal: (state: S) => boolean) => {
+  const reach = (predicate: (state: S) => boolean) => {
     const reachable = new Set<Visit>()
     for (const visit of seen.values()) {
       try {
-        if (goal(visit.state)) reachable.add(visit)
+        if (predicate(visit.state)) reachable.add(visit)
       } catch (error) {
         return failure(error, visit)
       }
@@ -512,8 +512,8 @@ export const verify = <
     return reachable
   }
   const failures = new Map<Visit, string>()
-  for (const [name, goal] of Object.entries(eventually)) {
-    const reachable = reach(goal)
+  for (const [name, predicate] of Object.entries(eventually)) {
+    const reachable = reach(predicate)
     if (!(reachable instanceof Set)) return reachable
     for (const visit of seen.values()) {
       if (reachable.has(visit)) continue

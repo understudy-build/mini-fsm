@@ -26,9 +26,15 @@ type Handlers<
   }
 }
 
-export type Returns<S extends Tagged, E extends Tagged, Local, Shared> = {
+export type Returns<S extends Tagged, E extends Tagged, Local, Shared, Overrides> = {
   readonly states: {
     readonly [K in keyof Local & S["_tag"]]: Handlers<E, Local[K], keyof Local[K] & "on", "local">
+  } & {
+    // A union can omit on in one branch. Capture possible local overrides
+    // separately, since keyof Local[K] sees only properties common to every branch.
+    readonly [K in keyof Overrides & S["_tag"]]: {
+      readonly on?: { readonly [T in keyof Overrides[K]]: T extends E["_tag"] ? unknown : never }
+    }
   }
 } & Handlers<E, Shared, keyof Shared & "on", "shared">
 
@@ -70,7 +76,7 @@ type SharedOutcome<S extends Tagged, O, K extends S["_tag"], From, Result> = Fro
         : { readonly _tag: "ignored" }
     : Step<S, O>
 
-type LocalTags<Local> = "on" extends keyof Local ? keyof NonNullable<Local["on"]> : never
+type Keys<T> = T extends unknown ? keyof T : never
 
 type ForEvent<
   S extends Tagged,
@@ -79,10 +85,11 @@ type ForEvent<
   T extends string,
   Local,
   Shared,
+  Overrides,
   F,
 > = Local extends { readonly on: Record<T, unknown> }
   ? Outcome<S, O, K, Local["on"][T]>
-  : T extends LocalTags<Local>
+  : T extends Keys<Overrides>
     ? Step<S, O>
     : T extends keyof F
       ? Shared extends { readonly on: Record<T, unknown> }
@@ -97,6 +104,7 @@ export type Inferred<
   G extends Graph<S>,
   Local,
   Shared,
+  Overrides,
   F,
 > = {
   readonly transition: <Current extends S, const T extends E["_tag"]>(
@@ -110,6 +118,7 @@ export type Inferred<
         T,
         Local[Current["_tag"] & keyof Local],
         Shared,
+        Overrides[Current["_tag"] & keyof Overrides],
         F
       >
     : never

@@ -148,3 +148,38 @@ const optionalSharedResult = optionalDefinition.transition(
 expectTypeOf<"ignored">().toExtend<typeof optionalSharedResult._tag>()
 if ("state" in optionalSharedResult)
   expectTypeOf(optionalSharedResult.state._tag).toExtend<"a" | "b">()
+
+const override = machine<{ state: Route; event: Choose }>()({
+  initial: { _tag: "a" },
+  on: { choose: { from: ["a"], handle: () => ({ _tag: "a" }) } },
+  states: { a: nodeUnion, b: { to: [] }, c: { to: [] } },
+})
+const overridden = override.transition({ _tag: "a" }, { _tag: "choose", stay: false })
+if ("state" in overridden) expectTypeOf(overridden.state._tag).toEqualTypeOf<"a" | "b">()
+
+declare const alternatives: Required<typeof optional> | { reset: () => { _tag: "a" } }
+const handlerUnion = machine<{ state: Route; event: Choose | { _tag: "reset" } }>()({
+  initial: { _tag: "a" },
+  on: { choose: { from: ["a"], handle: () => ({ _tag: "a" }) } },
+  states: { a: { to: ["b"], on: alternatives }, b: { to: [] }, c: { to: [] } },
+})
+const viaHandler = handlerUnion.transition({ _tag: "a" }, { _tag: "choose", stay: false })
+if ("state" in viaHandler) expectTypeOf(viaHandler.state._tag).toEqualTypeOf<"a" | "b">()
+
+const shorthand = machine<{
+  state: Route
+  event: { _tag: "open" } | { _tag: "reset" } | Choose
+}>()({
+  initial: "a",
+  on: { reset: { from: ["b"], handle: "a" } },
+  states: {
+    a: { to: "b", on: { open: "b", choose: (s, e) => (e.stay ? s : undefined) } },
+    b: { to: "a" },
+    c: {},
+  },
+})
+const opened = shorthand.transition({ _tag: "a" }, "open")
+expectTypeOf(opened.state._tag).toEqualTypeOf<"b">()
+expectTypeOf(shorthand.transition(opened.state, "reset").state._tag).toEqualTypeOf<"a">()
+const guarded = shorthand.transition({ _tag: "a" }, { _tag: "choose", stay: true })
+expectTypeOf(guarded._tag).toEqualTypeOf<"refused" | "stayed" | "entered">()

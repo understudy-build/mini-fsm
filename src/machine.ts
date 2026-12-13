@@ -120,13 +120,14 @@ export const machine =
   <Spec extends MachineSpec>(): (<
     const H,
     const Shared,
+    const Overrides,
     const G extends GraphInput<Spec["state"]>,
     const F extends ScopedMap<Spec["state"], SpecEvents<Spec>> = EmptyRecord,
     const Inv extends { readonly [K in Spec["state"]["_tag"]]?: unknown } = EmptyRecord,
     const A extends ScopedEffectMap<Spec["state"]> = EmptyRecord,
   >(
     definition: DistinctEvents<Spec> &
-      Returns<Spec["state"], SpecEvents<Spec>, H, Shared> &
+      Returns<Spec["state"], SpecEvents<Spec>, H, Shared, Overrides> &
       Definition<Spec["state"], SpecEvents<Spec>, SpecOutput<Spec>, SpecDeps<Spec>, G, F, Inv, A>,
   ) => Inferred<
     Spec["state"],
@@ -135,6 +136,7 @@ export const machine =
     NormalizeGraph<Spec["state"], G>,
     H,
     Shared,
+    Overrides,
     F
   > &
     Machine<
