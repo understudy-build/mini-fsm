@@ -40,15 +40,13 @@ const shared = actor(cartMachine, {
   slot: persist("cart", CartZod, { version: 2 }),
   onOutput: noop,
 })
-expectTypeOf(useReactActor(shared)[0]).toEqualTypeOf<Cart>()
-expectTypeOf(useVueActor(shared)[0].value).toEqualTypeOf<Cart>()
-expectTypeOf(createSolidActor(shared)[0]()).toEqualTypeOf<Cart>()
+expectTypeOf(useReactActor(shared).state).toEqualTypeOf<Cart>()
+expectTypeOf(useVueActor(shared).state.value).toEqualTypeOf<Cart>()
+expectTypeOf(createSolidActor(shared).state()).toEqualTypeOf<Cart>()
 expectTypeOf(createSvelteActor(shared).state).toEqualTypeOf<Cart>()
 
-// `initial` still takes a state, and adapters still infer `State` from the machine.
-expectTypeOf(
-  useReact(cartMachine, { initial: { _tag: "paid" }, onOutput: noop })[0],
-).toEqualTypeOf<Cart>()
+// `initial` still takes a state (or bare tag), and adapters still infer `State` from the machine.
+expectTypeOf(useReact(cartMachine, { initial: "paid", onOutput: noop }).state).toEqualTypeOf<Cart>()
 
 // @ts-expect-error the schema decodes a state the machine does not have
 actor(cartMachine, { slot: persist("cart", z.object({ _tag: z.literal("lost") })), onOutput: noop })

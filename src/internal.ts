@@ -1,81 +1,104 @@
 import type { Tagged } from "./match.ts"
-import type { DepsInput, Emit, EventInput, OutputHandler, OutputMeta, Step } from "./types.ts"
+import type {
+  BareTag,
+  DepsInput,
+  Emit,
+  EventInput,
+  OutputHandler,
+  OutputMeta,
+  Step,
+} from "./types.ts"
 
-export type LooseHandler<S extends Tagged, E extends Tagged, O> = (
-  state: S,
-  event: E,
-  emit: Emit<O>,
-) => S | undefined
+export type LooseResetOn = string | ReadonlyArray<string>
 
-export type LooseInvoke<S extends Tagged, O, R> = {
+export type LooseStateResult<S extends Tagged> = S | string | undefined
+
+export type LooseHandler<S extends Tagged, E extends Tagged, O extends Tagged> =
+  | string
+  | ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>)
+
+export type LooseInvoke<S extends Tagged, O extends Tagged, R> = {
   readonly run: (
     state: S,
     scope: { readonly deps?: R; readonly signal: AbortSignal },
   ) => Promise<unknown>
-  readonly done: (state: S, result: unknown, emit: Emit<O>) => S
-  readonly fail: (state: S, error: unknown, emit: Emit<O>) => S
+  readonly done: string | ((state: S, result: unknown, emit: Emit<O>) => LooseStateResult<S>)
+  readonly fail: string | ((state: S, error: unknown, emit: Emit<O>) => LooseStateResult<S>)
   readonly key?: (state: S) => unknown
+  readonly resetOn?: LooseResetOn
   readonly abortOnUnsubscribe?: boolean
 }
 
-export type LooseAfter<S extends Tagged, O> = {
+export type LooseAfter<S extends Tagged, O extends Tagged> = {
   readonly ms: number | undefined | ((state: S) => number | undefined)
-  readonly to: (state: S, emit: Emit<O>) => S
+  readonly to: string | ((state: S, emit: Emit<O>) => LooseStateResult<S>)
   readonly key?: (state: S) => unknown
+  readonly resetOn?: LooseResetOn
 }
 
-export type LooseNode<S extends Tagged, E extends Tagged, O, R> = {
-  readonly to: ReadonlyArray<string>
+export type LooseEffectFn<S extends Tagged, E extends Tagged, R> = (
+  state: S,
+  scope: {
+    readonly deps?: R
+    readonly send: (event: EventInput<E>) => void
+    readonly signal: AbortSignal
+  },
+) => void | Promise<void>
+
+export type LooseEffectConfig<S extends Tagged, E extends Tagged, R> = {
+  readonly start: LooseEffectFn<S, E, R>
+  readonly catch?: (error: unknown) => EventInput<E>
+  readonly key?: (state: S) => unknown
+  readonly resetOn?: LooseResetOn
+}
+
+export type LooseEffect<S extends Tagged, E extends Tagged, R> =
+  | LooseEffectFn<S, E, R>
+  | LooseEffectConfig<S, E, R>
+
+export type LooseNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+  readonly to?: string | ReadonlyArray<string>
   readonly on?: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
-  readonly restart?: ReadonlyArray<string>
   readonly invoke?: (
     task: (cfg: LooseInvoke<S, O, R>) => LooseInvoke<S, O, R>,
   ) => LooseInvoke<S, O, R>
   readonly after?: LooseAfter<S, O>
-  readonly run?: (
-    state: S,
-    scope: {
-      readonly deps?: R
-      readonly send: (event: EventInput<E>) => void
-      readonly signal: AbortSignal
-    },
-  ) => void | Promise<void>
-  readonly catch?: (error: unknown) => E
+  readonly effect?: LooseEffect<S, E, R>
 }
 
-export type LooseScoped<S extends Tagged, E extends Tagged, O> = {
+export type LooseScoped<S extends Tagged, E extends Tagged, O extends Tagged> = {
   readonly from: "*" | ReadonlyArray<string>
   readonly handle: LooseHandler<S, E, O>
 }
 
-export type LooseScopedRun<S extends Tagged, E extends Tagged, R> = {
+export type LooseScopedEffect<S extends Tagged, E extends Tagged, R> = {
   readonly from: "*" | ReadonlyArray<string>
-  readonly start: (
-    state: S,
-    scope: {
-      readonly deps?: R
-      readonly send: (event: EventInput<E>) => void
-      readonly signal: AbortSignal
-    },
-  ) => void | Promise<void>
-  readonly catch?: (error: unknown) => E
+  readonly start: LooseEffectFn<S, E, R>
+  readonly catch?: (error: unknown) => EventInput<E>
+  readonly key?: (state: S) => unknown
 }
 
-export type CompiledScopedRun<S extends Tagged, E extends Tagged, R> = LooseScopedRun<S, E, R> & {
+export type CompiledScopedEffect<S extends Tagged, E extends Tagged, R> = LooseScopedEffect<
+  S,
+  E,
+  R
+> & {
   readonly name: string
 }
 
-export type CompiledNode<S extends Tagged, E extends Tagged, O, R> = Omit<
-  LooseNode<S, E, O, R>,
-  "invoke" | "on"
-> & {
-  readonly on: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
+export type CompiledNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+  readonly to: ReadonlyArray<string>
+  readonly on: Readonly<
+    Record<string, ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined>
+  >
   readonly invoke?: LooseInvoke<S, O, R> | undefined
+  readonly after?: LooseAfter<S, O> | undefined
+  readonly effect?: LooseEffectConfig<S, E, R> | undefined
 }
 
 export type CompiledMachine = {
   readonly states: Readonly<Record<string, CompiledNode<Tagged, Tagged, Tagged, unknown>>>
-  readonly scopedRuns: ReadonlyArray<CompiledScopedRun<Tagged, Tagged, unknown>>
+  readonly scopedEffects: ReadonlyArray<CompiledScopedEffect<Tagged, Tagged, unknown>>
 }
 
 /** Symbol carrying compiled metadata on `Machine` instances (survives shallow `{ ...fsm }` copies). */
@@ -89,10 +112,16 @@ export const keyChanged = <S>(
   next: S,
 ): boolean => Boolean(key && !Object.is(key(prev), key(next)))
 
+export const matchesResetOn = (resetOn: LooseResetOn | undefined, eventTag: string): boolean => {
+  if (resetOn === undefined) return false
+  if (resetOn === "*") return true
+  return typeof resetOn === "string" ? resetOn === eventTag : resetOn.includes(eventTag)
+}
+
 export const inFrom = (from: "*" | ReadonlyArray<string>, tag: string): boolean =>
   from === "*" || from.includes(tag)
 
-export const resolveDelay = <S extends Tagged, O>(
+export const resolveDelay = <S extends Tagged, O extends Tagged>(
   after: LooseAfter<S, O>,
   state: S,
 ): number | undefined => {
@@ -103,15 +132,8 @@ export const resolveDelay = <S extends Tagged, O>(
 }
 
 export const runActivity = <S extends Tagged, E extends Tagged, R>(
-  activity: (
-    state: S,
-    scope: {
-      readonly deps?: R
-      readonly send: (event: EventInput<E>) => void
-      readonly signal: AbortSignal
-    },
-  ) => void | Promise<void>,
-  catchError: ((error: unknown) => E) | undefined,
+  activity: LooseEffectFn<S, E, R>,
+  catchError: ((error: unknown) => EventInput<E>) | undefined,
   state: S,
   scope: {
     readonly deps?: R
@@ -127,10 +149,10 @@ export const runActivity = <S extends Tagged, E extends Tagged, R>(
     scope.send(catchError(error))
   })
 
-export const toEvent = <E extends Tagged>(input: EventInput<E>): E =>
-  // A string input is always a bare tag for a payloadless event in `E`.
+export const toTagged = <U extends Tagged>(input: U | BareTag<U>): U =>
+  // A string input is always a bare tag for a payloadless variant in `U`.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-  (typeof input === "string" ? { _tag: input } : input) as E
+  (typeof input === "string" ? { _tag: input } : input) as U
 
 export const dispatchOutput = <O extends Tagged>(
   handler: OutputHandler<O>,

@@ -3,13 +3,14 @@ import {
   dispatchOutput,
   inFrom,
   keyChanged,
+  matchesResetOn,
   resolveDelay,
   resolveDeps,
   runActivity,
-  toEvent,
+  toTagged,
   type CompiledMachine,
   type CompiledNode,
-  type CompiledScopedRun,
+  type CompiledScopedEffect,
 } from "./internal.ts"
 import { match, type Tagged } from "./match.ts"
 import {
@@ -77,14 +78,14 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
   const getInitial = (): S => {
     if (resolvedInitial === undefined) {
       const init = options?.initial
-      resolvedInitial = typeof init === "function" ? init() : (init ?? fsm.initial)
+      resolvedInitial = toTagged<S>(typeof init === "function" ? init() : (init ?? fsm.initial))
     }
     return resolvedInitial
   }
 
   let state = slot?.load() ?? getInitial()
   let activity: ActivityState
-  const scopedRuns = new Map<string, AbortController>()
+  const scopedEffects = new Map<string, AbortController>()
   let timer: TimerState
   const listeners = new Set<(state: S) => void>()
   const waiters = new Set<Waiter<S, E, O>>()
@@ -114,24 +115,30 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
     controller.abort()
   }
 
-  const leaveScopedRuns = (nextTag?: string) => {
+  const leaveScopedEffects = (prev?: S, next?: S) => {
     const toAbort: Array<AbortController> = []
-    for (const entry of meta.scopedRuns) {
-      if (nextTag !== undefined && inFrom(entry.from, nextTag)) continue
-      const controller = scopedRuns.get(entry.name)
+    for (const entry of meta.scopedEffects) {
+      const controller = scopedEffects.get(entry.name)
       if (!controller) continue
-      scopedRuns.delete(entry.name)
+      if (
+        next !== undefined &&
+        inFrom(entry.from, next._tag) &&
+        !(prev !== undefined && keyChanged(entry.key, prev, next))
+      ) {
+        continue
+      }
+      scopedEffects.delete(entry.name)
       toAbort.push(controller)
     }
     for (const controller of toAbort) controller.abort()
   }
 
-  const makeRunScope = (controller: AbortController, deps: R | undefined): Scope<E, R> => {
+  const makeEffectScope = (controller: AbortController, deps: R | undefined): Scope<E, R> => {
     const isAborted = () => controller.signal.aborted
-    const sendFromRun = (input: EventInput<E>) => {
+    const sendFromEffect = (input: EventInput<E>) => {
       if (controller.signal.aborted) return
       try {
-        enqueue({ _tag: "event", event: toEvent(input) }, isAborted)
+        enqueue({ _tag: "event", event: toTagged<E>(input) }, isAborted)
       } catch (error) {
         // A listener or handler bug is not the activity failing: report it instead of reaching `catch`.
         reportAsyncError(error)
@@ -141,14 +148,14 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     return (
       deps !== undefined
-        ? { deps, send: sendFromRun, signal: controller.signal }
-        : { send: sendFromRun, signal: controller.signal }
+        ? { deps, send: sendFromEffect, signal: controller.signal }
+        : { send: sendFromEffect, signal: controller.signal }
     ) as Scope<E, R>
   }
 
   const startActivity = () => {
     const node = nodeFor(state)
-    if (!node?.invoke && !node?.run) return
+    if (!node?.invoke && !node?.effect) return
     const controller = new AbortController()
     const isAborted = () => controller.signal.aborted
     const deps = resolveDeps(depsInput)
@@ -180,14 +187,14 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
       return
     }
     activity = { controller, detach: false }
-    void fsm.run(state, makeRunScope(controller, deps))
+    void fsm.effect(state, makeEffectScope(controller, deps))
   }
 
-  const startScopedRun = (entry: CompiledScopedRun<S, E, R>) => {
+  const startScopedEffect = (entry: CompiledScopedEffect<S, E, R>) => {
     const controller = new AbortController()
-    scopedRuns.set(entry.name, controller)
+    scopedEffects.set(entry.name, controller)
     const deps = resolveDeps(depsInput)
-    const scope = makeRunScope(controller, deps) as {
+    const scope = makeEffectScope(controller, deps) as {
       readonly deps?: R
       readonly send: (event: EventInput<E>) => void
       readonly signal: AbortSignal
@@ -229,11 +236,11 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
     const delay = after ? resolveDelay(after, snapshot) : undefined
     if (activity === undefined) startActivity()
     if (listeners.size === 0 || state !== snapshot) return
-    for (const raw of meta.scopedRuns) {
+    for (const raw of meta.scopedEffects) {
       if (listeners.size === 0 || state !== snapshot) return
-      if (!inFrom(raw.from, snapshot._tag) || scopedRuns.has(raw.name)) continue
+      if (!inFrom(raw.from, snapshot._tag) || scopedEffects.has(raw.name)) continue
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      startScopedRun(raw as unknown as CompiledScopedRun<S, E, R>)
+      startScopedEffect(raw as unknown as CompiledScopedEffect<S, E, R>)
     }
     if (listeners.size === 0 || state !== snapshot) return
     if (timer === undefined) startTimer(delay)
@@ -270,7 +277,7 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
     if (listeners.size === 0) {
       clearTimer()
       leaveActivity(false)
-      leaveScopedRuns()
+      leaveScopedEffects()
     }
   }
 
@@ -305,22 +312,25 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
         leaveActivity(true)
         clearTimer()
       } else {
-        const restarted = Boolean(prevNode?.restart?.includes(trigger.event._tag))
-        if (restarted || keyChanged(prevNode?.invoke?.key, prev, next)) {
+        const eventTag = trigger.event._tag
+        if (
+          matchesResetOn(prevNode?.invoke?.resetOn, eventTag) ||
+          keyChanged(prevNode?.invoke?.key, prev, next) ||
+          matchesResetOn(prevNode?.effect?.resetOn, eventTag) ||
+          keyChanged(prevNode?.effect?.key, prev, next)
+        ) {
           leaveActivity(true)
         }
         if (
-          restarted ||
-          (prevNode?.after &&
-            (keyChanged(prevNode.after.key, prev, next) ||
-              resolveDelay(prevNode.after, next) === undefined))
+          prevNode?.after &&
+          (matchesResetOn(prevNode.after.resetOn, eventTag) ||
+            keyChanged(prevNode.after.key, prev, next) ||
+            resolveDelay(prevNode.after, next) === undefined)
         ) {
           clearTimer()
         }
       }
-      if (next._tag !== prev._tag) {
-        leaveScopedRuns(next._tag)
-      }
+      leaveScopedEffects(prev, next)
 
       state = next
       slot?.save(state)
@@ -349,7 +359,7 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
     }
   }
 
-  const send = (input: EventInput<E>) => enqueue({ _tag: "event", event: toEvent(input) })
+  const send = (input: EventInput<E>) => enqueue({ _tag: "event", event: toTagged<E>(input) })
 
   const subscribe = (listener: (state: S) => void) => {
     const entry = (next: S) => listener(next)
@@ -372,7 +382,7 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
     }
   }
 
-  const waitFor = ((
+  const waitForStep = ((
     predicate: (record: StepRecord<S, E, O>) => boolean,
     waitOptions?: { readonly signal?: AbortSignal },
   ): Promise<StepRecord<S, E, O>> => {
@@ -392,6 +402,31 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
       waiters.add(waiter)
       signal?.addEventListener("abort", onAbort, { once: true })
     })
+  }) as Actor<S, E, O>["waitForStep"]
+
+  // Overload return types narrow `S` to `Variant<S, K>` or guard target `R` when matched.
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  const waitFor = ((
+    matcher: S["_tag"] | ReadonlyArray<S["_tag"]> | ((state: S) => boolean),
+    waitOptions?: { readonly signal?: AbortSignal },
+  ): Promise<S> => {
+    const signal = waitOptions?.signal
+    if (signal?.aborted) return Promise.reject(signal.reason)
+    const check: (s: S) => boolean =
+      typeof matcher === "function"
+        ? matcher
+        : Array.isArray(matcher)
+          ? (s) => matcher.includes(s._tag)
+          : (s) => s._tag === matcher
+    try {
+      if (check(state)) return Promise.resolve(state)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+    return waitForStep(
+      (record) => "state" in record.step && check(record.step.state),
+      waitOptions,
+    ).then((record) => ("state" in record.step ? record.step.state : state))
   }) as Actor<S, E, O>["waitFor"]
 
   const stop = () => {
@@ -405,8 +440,8 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
       toAbort.push(activity.controller)
     }
     activity = undefined
-    for (const controller of scopedRuns.values()) toAbort.push(controller)
-    scopedRuns.clear()
+    for (const controller of scopedEffects.values()) toAbort.push(controller)
+    scopedEffects.clear()
     const pendingWaiters = [...waiters]
     waiters.clear()
     for (const controller of toAbort) controller.abort()
@@ -425,6 +460,7 @@ export const actor = <S extends Tagged, E extends Tagged, O extends Tagged = nev
     can: (event, at) => fsm.can(at ?? state, event),
     subscribe,
     waitFor,
+    waitForStep,
     stop,
   }
 }

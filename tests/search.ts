@@ -17,7 +17,7 @@ const parseItems = (json: unknown): ReadonlyArray<string> => {
 }
 
 export const searchMachine = machine<{ state: State; event: Event }>()({
-  initial: { _tag: "idle" },
+  initial: "idle",
   on: {
     search: {
       from: "*",
@@ -25,7 +25,7 @@ export const searchMachine = machine<{ state: State; event: Event }>()({
     },
   },
   states: {
-    idle: { to: ["loading"] },
+    idle: { to: "loading" },
     loading: {
       to: ["success", "failure"],
       on: {
@@ -33,14 +33,16 @@ export const searchMachine = machine<{ state: State; event: Event }>()({
         reject: (state, event) => ({ _tag: "failure", query: state.query, error: event.error }),
       },
       // A new query restarts the request; leaving `loading` aborts it and drops its error.
-      restart: ["search"],
-      run: async (state, { send, signal }) => {
-        const response = await fetch(`/search?q=${encodeURIComponent(state.query)}`, { signal })
-        send({ _tag: "resolve", items: parseItems(await response.json()) })
+      effect: {
+        resetOn: "search",
+        start: async (state, { send, signal }) => {
+          const response = await fetch(`/search?q=${encodeURIComponent(state.query)}`, { signal })
+          send({ _tag: "resolve", items: parseItems(await response.json()) })
+        },
+        catch: (error) => ({ _tag: "reject", error: String(error) }),
       },
-      catch: (error) => ({ _tag: "reject", error: String(error) }),
     },
-    success: { to: ["loading"] },
-    failure: { to: ["loading"] },
+    success: { to: "loading" },
+    failure: { to: "loading" },
   },
 })

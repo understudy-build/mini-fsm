@@ -21,7 +21,7 @@ afterEach(() => {
 })
 
 const Search = ({ initial }: { initial?: State }) => {
-  const [state, send] = useMachine(searchMachine, initial ? { initial } : undefined)
+  const { state, send } = useMachine(searchMachine, initial ? { initial } : undefined)
   return (
     <div>
       <button type="button" onClick={() => send({ _tag: "search", query: "ts" })}>
@@ -89,7 +89,7 @@ const checkoutMachine = machine<{
         pay: (state, _, emit) => {
           if (state.items === 0) {
             emit({ _tag: "toast", message: "Your cart is empty" })
-            return state
+            return
           }
           emit({ _tag: "toast", message: "Paying" })
           emit({ _tag: "track", event: "pay" })
@@ -98,20 +98,20 @@ const checkoutMachine = machine<{
       },
     },
     paying: {
-      to: ["paid"],
+      to: "paid",
       invoke: (task) =>
         task({
           run: (_, { deps }) => deps.charge(),
-          done: () => ({ _tag: "paid" }),
-          fail: () => ({ _tag: "paid" }),
+          done: "paid",
+          fail: "paid",
         }),
     },
-    paid: { to: [] },
+    paid: {},
   },
 })
 
 const Shop = ({ log }: { log: (line: string) => void }) => {
-  const [state, send, can] = useMachine(checkoutMachine, {
+  const { state, send, can } = useMachine(checkoutMachine, {
     deps: {
       charge: () => {
         log("charge")
@@ -169,7 +169,7 @@ test("inline `deps` and `onOutput` map stay fresh across re-renders without `use
 })
 
 const AddButton = ({ target }: { target: Actor<Cart, CartEvent> }) => {
-  const [, send] = useActor(target)
+  const { send } = useActor(target)
   return (
     <button type="button" onClick={() => send({ _tag: "add" })}>
       Add
@@ -178,7 +178,7 @@ const AddButton = ({ target }: { target: Actor<Cart, CartEvent> }) => {
 }
 
 const Summary = ({ target }: { target: Actor<Cart, CartEvent> }) => {
-  const [state, , can] = useActor(target)
+  const { state, can } = useActor(target)
   return (
     <div>
       <p>{state._tag === "paid" ? "Paid" : `${state._tag}: ${state.items}`}</p>
@@ -208,7 +208,7 @@ test("`useActor` shares one actor across components without a Provider", () => {
 })
 
 const CartView = ({ persist }: { persist: Persist }) => {
-  const [state] = useMachine(cartMachine, {
+  const { state } = useMachine(cartMachine, {
     slot: persist("cart", CartZod),
     onOutput: () => {},
   })
@@ -240,7 +240,7 @@ test("the server renders the state before loading, and hydration then shows the 
 test("lazy `initial` runs once across re-renders and bare event strings work in React", () => {
   const init = vi.fn<() => Cart>(() => ({ _tag: "cart", items: 1 }))
   const View = ({ label }: { label: string }) => {
-    const [state, send, can] = useMachine(cartMachine, {
+    const { state, send, can } = useMachine(cartMachine, {
       initial: init,
       onOutput: () => {},
     })
@@ -261,7 +261,7 @@ test("lazy `initial` runs once across re-renders and bare event strings work in 
 test("getter-form `deps: () => R` stays fresh across React re-renders", () => {
   const calls: Array<string> = []
   const View = ({ tag }: { tag: string }) => {
-    const [, send] = useMachine(checkoutMachine, {
+    const { send } = useMachine(checkoutMachine, {
       initial: { _tag: "cart", items: 1 },
       deps: () => ({
         charge: () => {
@@ -285,7 +285,7 @@ test("getter-form `deps: () => R` stays fresh across React re-renders", () => {
   expect(calls).toEqual(["v2"])
 })
 
-test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under StrictMode with scoped `run` and `waitFor`", async () => {
+test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under StrictMode with scoped `effect` and `waitFor`", async () => {
   const deferred = Promise.withResolvers<string>()
   const metas: Array<{ readonly tag: string; readonly subscribed: boolean }> = []
   const scopedSignals: Array<AbortSignal> = []
@@ -302,8 +302,8 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
     event: { readonly _tag: "save" }
     output: { readonly _tag: "notice"; readonly kind: string }
   }>()({
-    initial: { _tag: "idle" },
-    run: {
+    initial: "idle",
+    effect: {
       session: {
         from: ["idle", "saving"],
         start: (_, { signal }) => {
@@ -313,33 +313,37 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
     },
     states: {
       idle: {
-        to: ["saving"],
+        to: "saving",
         on: {
           save: (_, __, emit) => {
             emit({ _tag: "notice", kind: "started" })
-            return { _tag: "saving" }
+            return "saving"
           },
         },
       },
       saving: {
-        to: ["done"],
+        to: "done",
         invoke: (task) =>
           task({
             abortOnUnsubscribe: false,
             run: () => deferred.promise,
             done: (_, __, emit) => {
               emit({ _tag: "notice", kind: "finished" })
-              return { _tag: "done" }
+              return "done"
             },
-            fail: () => ({ _tag: "done" }),
+            fail: "done",
           }),
       },
-      done: { to: [] },
+      done: {},
     },
   })
 
   const View = () => {
-    const [state, send, , running] = useMachine(saveMachine, {
+    const {
+      state,
+      send,
+      actor: running,
+    } = useMachine(saveMachine, {
       onOutput: {
         notice: ({ kind }, meta) => metas.push({ tag: kind, subscribed: meta.subscribed }),
       },
@@ -358,27 +362,103 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
     </StrictMode>,
   )
 
-  // StrictMode double-mount aborted the first scoped run and kept the second active.
+  // StrictMode double-mount aborted the first scoped effect and kept the second active.
   expect(scopedSignals.map((s) => s.aborted)).toEqual([true, false])
   expect(capturedActor).toBeDefined()
 
-  const settled = capturedActor!.waitFor(
-    (r) => r.step._tag === "entered" && r.step.state._tag === "done",
-  )
+  const settled = capturedActor!.waitFor("done")
 
   fireEvent.click(screen.getByRole("button", { name: "idle" }))
   expect(screen.getByRole("button", { name: "saving" })).toBeTruthy()
   expect(metas).toEqual([{ tag: "started", subscribed: true }])
 
-  // Unmount while detached invoke is in flight: scoped run aborts, invoke settles with `subscribed: false`, `waitFor` resolves.
+  // Unmount while detached invoke is in flight: scoped effect aborts, invoke settles with `subscribed: false`, `waitFor` resolves.
   unmount()
   expect(scopedSignals[1]!.aborted).toBe(true)
 
   deferred.resolve("ok")
-  const record = await settled
-  expect(record.step._tag).toBe("entered")
+  const finalState = await settled
+  expect(finalState).toEqual({ _tag: "done" })
   expect(metas).toEqual([
     { tag: "started", subscribed: true },
     { tag: "finished", subscribed: false },
   ])
+})
+
+test("`useActor` with `select` skips unrelated updates, tracks captured props and actor swaps, and keeps `can` stable across unrelated renders", () => {
+  const actorA = actor(cartMachine, { onOutput: () => {} })
+  const actorB = actor(cartMachine, { initial: { _tag: "paying", items: 3 }, onOutput: () => {} })
+  let tagRenders = 0
+  let derivedRenders = 0
+  const seenCans: Array<unknown> = []
+
+  const TagBadge = ({ target, prefix }: { target: Actor<Cart, CartEvent>; prefix: string }) => {
+    tagRenders += 1
+    const { state: label } = useActor(target, (s) => `${prefix}:${s._tag}`)
+    return <p>tag:{label}</p>
+  }
+
+  const DerivedView = ({ target }: { target: Actor<Cart, CartEvent> }) => {
+    derivedRenders += 1
+    // Inline selector returning a new object must NOT trigger a `useSyncExternalStore` render loop.
+    const { state } = useActor(target, (s) => ({ tag: s._tag }))
+    return <p>derived:{state.tag}</p>
+  }
+
+  const CanTracker = ({ target, tick }: { target: Actor<Cart, CartEvent>; tick: number }) => {
+    const { can } = useActor(target)
+    seenCans.push(can)
+    return <p>tick:{tick}</p>
+  }
+
+  const { rerender } = render(
+    <>
+      <TagBadge target={actorA} prefix="v1" />
+      <DerivedView target={actorA} />
+      <CanTracker target={actorA} tick={1} />
+    </>,
+  )
+  expect(tagRenders).toBe(1)
+  expect(derivedRenders).toBe(1)
+  expect(screen.getByText("tag:v1:cart")).toBeTruthy()
+  expect(screen.getByText("derived:cart")).toBeTruthy()
+
+  // Changing captured prop `prefix` updates the selected slice immediately; `can` stays stable on unchanged state; `DerivedView` renders once without looping.
+  rerender(
+    <>
+      <TagBadge target={actorA} prefix="v2" />
+      <DerivedView target={actorA} />
+      <CanTracker target={actorA} tick={2} />
+    </>,
+  )
+  expect(seenCans[0]).toBe(seenCans[1])
+  expect(tagRenders).toBe(2)
+  expect(derivedRenders).toBe(2)
+  expect(screen.getByText("tag:v2:cart")).toBeTruthy()
+
+  // Adding an item updates `items` without changing `_tag`: `TagBadge` skips re-render; `DerivedView` (fresh object selector) updates once without looping; `can` updates.
+  act(() => actorA.send("add"))
+  expect(tagRenders).toBe(2)
+  expect(derivedRenders).toBe(3)
+  expect(seenCans[2]).not.toBe(seenCans[1])
+
+  // Moving to `paying` changes `_tag`: `TagBadge` re-renders once.
+  act(() => actorA.send("pay"))
+  expect(tagRenders).toBe(3)
+  expect(derivedRenders).toBe(4)
+  expect(screen.getByText("tag:v2:paying")).toBeTruthy()
+
+  // Swapping the `running` actor prop switches subscriptions cleanly to `actorB`.
+  rerender(
+    <>
+      <TagBadge target={actorB} prefix="v2" />
+      <DerivedView target={actorB} />
+      <CanTracker target={actorB} tick={3} />
+    </>,
+  )
+  expect(screen.getByText("tag:v2:paying")).toBeTruthy()
+
+  act(() => actorB.send("confirm"))
+  expect(screen.getByText("tag:v2:paid")).toBeTruthy()
+  expect(screen.getByText("derived:paid")).toBeTruthy()
 })

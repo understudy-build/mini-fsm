@@ -3,16 +3,21 @@ import {
   ignoredStep,
   inFrom,
   keyChanged,
+  matchesResetOn,
   resolveDelay,
   runActivity,
-  toEvent,
+  toTagged,
   type CompiledMachine,
   type CompiledNode,
-  type CompiledScopedRun,
+  type CompiledScopedEffect,
+  type LooseEffect,
+  type LooseEffectConfig,
   type LooseHandler,
   type LooseNode,
+  type LooseResetOn,
   type LooseScoped,
-  type LooseScopedRun,
+  type LooseScopedEffect,
+  type LooseStateResult,
 } from "./internal.ts"
 import type { Tagged } from "./match.ts"
 import {
@@ -22,36 +27,74 @@ import {
   type EmptyRecord,
   type EventInput,
   type ExtractInvokes,
-  type Graph,
+  type GraphInput,
   type Machine,
   type MachineSpec,
+  type NormalizeGraph,
   type Scope,
+  type ScopedEffectMap,
   type ScopedMap,
-  type ScopedRunMap,
   type SpecDeps,
   type SpecOutput,
   type Step,
 } from "./types.ts"
 
-const runCollected = <S extends Tagged, O>(
+const normalizeTo = (to: string | ReadonlyArray<string> | undefined): ReadonlyArray<string> => {
+  if (to === undefined) return []
+  return typeof to === "string" ? [to] : to
+}
+
+const normalizeHandler = <S extends Tagged, E extends Tagged, O extends Tagged>(
+  handler: LooseHandler<S, E, O>,
+): ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) =>
+  typeof handler === "string" ? () => handler : handler
+
+const normalizeEffect = <S extends Tagged, E extends Tagged, R>(
+  effect: LooseEffect<S, E, R> | undefined,
+): LooseEffectConfig<S, E, R> | undefined => {
+  if (effect === undefined) return undefined
+  return typeof effect === "function" ? { start: effect } : effect
+}
+
+const validateResetOn = (
+  tag: string,
+  field: string,
+  resetOn: LooseResetOn | undefined,
+  mergedOn: Readonly<Record<string, unknown>>,
+) => {
+  if (resetOn === undefined || resetOn === "*") return
+  const events = typeof resetOn === "string" ? [resetOn] : resetOn
+  for (const eventTag of events) {
+    if (!mergedOn[eventTag]) {
+      throw new Error(
+        `State "${tag}" lists "${eventTag}" in \`${field}\`, but has no handler for it`,
+      )
+    }
+  }
+}
+
+const runCollected = <S extends Tagged, O extends Tagged>(
   node: { readonly to: ReadonlyArray<string> },
   prev: S,
   trigger: string,
-  compute: (emit: Emit<O>) => S | undefined,
+  compute: (emit: Emit<O>) => LooseStateResult<S>,
   restartActivity: (next: S) => boolean,
 ): Step<S, O> => {
   const outputs: Array<O> = []
   let open = true
-  let next: S | undefined
+  let raw: LooseStateResult<S>
   try {
-    next = compute((output) => {
+    raw = compute((output) => {
       if (!open) throw new Error("`emit` was called once its handler returned")
-      outputs.push(output)
+      outputs.push(toTagged(output))
     })
   } finally {
     open = false
   }
-  if (next === undefined || next === prev) return { _tag: "refused", outputs }
+  if (raw === undefined) return { _tag: "refused", outputs }
+  // Bare string targets normalize to `{ _tag }`, validated against `node.to` below.
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+  const next = (typeof raw === "string" ? { _tag: raw } : raw) as S
   if (next._tag !== prev._tag) {
     if (!node.to.includes(next._tag)) {
       throw new IllegalTransition(prev._tag, next._tag, trigger)
@@ -72,10 +115,10 @@ const runCollected = <S extends Tagged, O>(
  */
 export const machine =
   <Spec extends MachineSpec>(): (<
-    const G extends Graph<Spec["state"]>,
+    const G extends GraphInput<Spec["state"]>,
     const F extends ScopedMap<Spec["state"], Spec["event"]> = EmptyRecord,
     const Inv extends { readonly [K in Spec["state"]["_tag"]]?: unknown } = EmptyRecord,
-    const A extends ScopedRunMap<Spec["state"]> = EmptyRecord,
+    const A extends ScopedEffectMap<Spec["state"]> = EmptyRecord,
   >(
     definition: Definition<
       Spec["state"],
@@ -92,7 +135,7 @@ export const machine =
     Spec["event"],
     SpecOutput<Spec>,
     SpecDeps<Spec>,
-    G,
+    NormalizeGraph<Spec["state"], G>,
     ExtractInvokes<Spec["state"], Inv>
   >) =>
   (definition) => {
@@ -111,54 +154,56 @@ export const machine =
       | Readonly<Record<string, LooseScoped<S, E, O> | undefined>>
       | undefined
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    const rawScopedRuns = definition.run as unknown as
-      | Readonly<Record<string, LooseScopedRun<S, E, R> | undefined>>
+    const rawScopedEffects = definition.effect as unknown as
+      | Readonly<Record<string, LooseScopedEffect<S, E, R> | undefined>>
       | undefined
 
-    const scopedRuns: Array<CompiledScopedRun<S, E, R>> = []
-    if (rawScopedRuns) {
-      for (const [name, entry] of Object.entries(rawScopedRuns)) {
-        if (entry) scopedRuns.push({ ...entry, name })
+    const scopedEffects: Array<CompiledScopedEffect<S, E, R>> = []
+    if (rawScopedEffects) {
+      for (const [name, entry] of Object.entries(rawScopedEffects)) {
+        if (entry) scopedEffects.push({ ...entry, name })
       }
     }
 
     const states: Record<string, CompiledNode<S, E, O, R>> = {}
     for (const [tag, node] of Object.entries(rawStates)) {
-      const mergedOn: Record<string, LooseHandler<S, E, O> | undefined> = {}
+      const mergedOn: Record<
+        string,
+        ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined
+      > = {}
       if (scopedOn) {
         for (const [eventTag, scoped] of Object.entries(scopedOn)) {
           if (scoped && inFrom(scoped.from, tag)) {
-            mergedOn[eventTag] = scoped.handle
+            mergedOn[eventTag] = normalizeHandler(scoped.handle)
           }
         }
       }
       if (node.on) {
         for (const [eventTag, handler] of Object.entries(node.on)) {
-          if (handler !== undefined) mergedOn[eventTag] = handler
+          if (handler !== undefined) mergedOn[eventTag] = normalizeHandler(handler)
         }
       }
-      if (node.restart) {
-        for (const eventTag of node.restart) {
-          if (!mergedOn[eventTag]) {
-            throw new Error(
-              `State "${tag}" lists "${eventTag}" in \`restart\`, but has no handler for it`,
-            )
-          }
-        }
-      }
+      const invoke = node.invoke ? node.invoke((cfg) => cfg) : undefined
+      const effect = normalizeEffect(node.effect)
+      validateResetOn(tag, "after.resetOn", node.after?.resetOn, mergedOn)
+      validateResetOn(tag, "invoke.resetOn", invoke?.resetOn, mergedOn)
+      validateResetOn(tag, "effect.resetOn", effect?.resetOn, mergedOn)
       states[tag] = {
-        ...node,
+        to: normalizeTo(node.to),
         on: mergedOn,
-        invoke: node.invoke ? node.invoke((cfg) => cfg) : undefined,
+        invoke,
+        after: node.after,
+        effect,
       }
     }
 
     const graph = Object.fromEntries(Object.entries(states).map(([tag, node]) => [tag, node.to]))
+    const initial = toTagged(definition.initial)
 
     const transition = (state: S, input: EventInput<Spec["event"]>): Step<S, O> => {
       const node = states[state._tag]
       if (!node) return ignoredStep
-      const event = toEvent(input)
+      const event = toTagged(input)
       const handler = node.on[event._tag]
       if (!handler) return ignoredStep
       return runCollected(
@@ -167,52 +212,56 @@ export const machine =
         event._tag,
         (emit) => handler(state, event, emit),
         (next) =>
-          Boolean(node.restart?.includes(event._tag)) ||
+          matchesResetOn(node.invoke?.resetOn, event._tag) ||
           keyChanged(node.invoke?.key, state, next) ||
+          matchesResetOn(node.effect?.resetOn, event._tag) ||
+          keyChanged(node.effect?.key, state, next) ||
+          matchesResetOn(node.after?.resetOn, event._tag) ||
           keyChanged(node.after?.key, state, next),
       )
     }
 
     const done = (state: S, result: unknown): Step<S, O> => {
       const node = states[state._tag]
-      return node?.invoke
-        ? runCollected(
-            node,
-            state,
-            "done",
-            (emit) => node.invoke!.done(state, result, emit),
-            () => true,
-          )
-        : ignoredStep
+      if (!node?.invoke) return ignoredStep
+      const handler = node.invoke.done
+      return runCollected(
+        node,
+        state,
+        "done",
+        (emit) => (typeof handler === "string" ? handler : handler(state, result, emit)),
+        () => true,
+      )
     }
 
     const fail = (state: S, error: unknown): Step<S, O> => {
       const node = states[state._tag]
-      return node?.invoke
-        ? runCollected(
-            node,
-            state,
-            "fail",
-            (emit) => node.invoke!.fail(state, error, emit),
-            () => true,
-          )
-        : ignoredStep
+      if (!node?.invoke) return ignoredStep
+      const handler = node.invoke.fail
+      return runCollected(
+        node,
+        state,
+        "fail",
+        (emit) => (typeof handler === "string" ? handler : handler(state, error, emit)),
+        () => true,
+      )
     }
 
     const after = (state: S): Step<S, O> => {
       const node = states[state._tag]
       if (!node?.after || resolveDelay(node.after, state) === undefined) return ignoredStep
+      const handler = node.after.to
       return runCollected(
         node,
         state,
         "after",
-        (emit) => node.after!.to(state, emit),
+        (emit) => (typeof handler === "string" ? handler : handler(state, emit)),
         () => true,
       )
     }
 
     return {
-      initial: definition.initial,
+      initial,
       // `fromEntries` drops the keys, which are exactly the tags `G` maps.
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       graph: graph as never,
@@ -228,12 +277,12 @@ export const machine =
       fail: fail as never,
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       after: after as never,
-      run: (state: S, scope: Scope<E, R>) => {
+      effect: (state: S, scope: Scope<E, R>) => {
         const node = states[state._tag]
-        if (!node?.run) return Promise.resolve()
+        if (!node?.effect) return Promise.resolve()
         return runActivity(
-          node.run,
-          node.catch,
+          node.effect.start,
+          node.effect.catch,
           state,
           scope as {
             readonly deps?: R
@@ -243,6 +292,6 @@ export const machine =
         )
       },
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      [compiledSymbol]: { states, scopedRuns } as unknown as CompiledMachine,
+      [compiledSymbol]: { states, scopedEffects } as unknown as CompiledMachine,
     }
   }

@@ -142,7 +142,7 @@ test("supports `from` to verify starting from a non-initial state", () => {
       // The guard says no to `pay` while the cart is empty, and the sample adds nothing.
       cart: {
         to: ["pending"],
-        on: { pay: (state) => (state.items === 0 ? state : { _tag: "pending", paid: false }) },
+        on: { pay: (state) => (state.items === 0 ? undefined : { _tag: "pending", paid: false }) },
       },
       // A new object with the same content is no change either.
       pending: { to: ["done"], on: { confirm: (state) => ({ ...state }) } },
@@ -185,7 +185,7 @@ test("supports state-dependent `events` function", () => {
       pending: {
         to: ["done"],
         on: {
-          confirm: (state, event) => (event.token === state.token ? { _tag: "done" } : state),
+          confirm: (state, event) => (event.token === state.token ? "done" : undefined),
         },
       },
       done: { to: [] },
@@ -242,10 +242,10 @@ test("`transitions` catches violations on ignored, refused, and back-edge steps,
         on: {
           push: (state, _, emit) => {
             if (state.locked) {
-              emit({ _tag: "warn" })
-              return state
+              emit("warn")
+              return
             }
-            return { _tag: "open" }
+            return "open"
           },
           lock: (state) => ({ ...state, locked: !state.locked }),
         },
@@ -491,4 +491,219 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
     states: { loop: { to: [] } },
   })
   expect(() => verify(cyclicMachine, { events: [] })).toThrow(TypeError)
+})
+
+test("`goal` verifies when every reachable state has a path to a goal state (including via cross-edges and final frontier back-edges)", () => {
+  type Flow =
+    | { readonly _tag: "a" }
+    | { readonly _tag: "b" }
+    | { readonly _tag: "c" }
+    | { readonly _tag: "d" }
+  type FlowEvent = { readonly _tag: "go" } | { readonly _tag: "alt" } | { readonly _tag: "back" }
+
+  // a -> b -> c (goal); a -> d -> b (cross-edge to already-seen b, reaching c).
+  const m = machine<{ state: Flow; event: FlowEvent }>()({
+    initial: "a",
+    states: {
+      a: { to: ["b", "d"], on: { go: "b", alt: "d" } },
+      b: { to: "c", on: { go: "c" } },
+      d: { to: "b", on: { back: "b" } },
+      c: {},
+    },
+  })
+
+  expect(verify(m, { events: ["go", "alt", "back"], goal: (s) => s._tag === "c" })).toEqual({
+    _tag: "verified",
+    states: 4,
+  })
+
+  // Depth 2 reaches `d` at depth 1 and `c` at depth 2; check frontier back-edge at exact depth 1 from `d`:
+  type Cycle = { readonly _tag: "start" } | { readonly _tag: "mid" } | { readonly _tag: "end" }
+  const backEdgeMachine = machine<{
+    state: Cycle
+    event: { readonly _tag: "next" } | { readonly _tag: "finish" } | { readonly _tag: "return" }
+  }>()({
+    initial: "start",
+    states: {
+      start: { to: ["mid", "end"], on: { next: "mid", finish: "end" } },
+      mid: { to: "start", on: { return: "start" } },
+      end: {},
+    },
+  })
+  // At `depth: 1`, `mid` and `end` are on the final frontier; `mid`'s back-edge to `start` lets it reach `end`.
+  expect(
+    verify(backEdgeMachine, {
+      events: ["next", "finish", "return"],
+      from: "start",
+      depth: 1,
+      goal: (s) => s._tag === "end",
+    }),
+  ).toEqual({
+    _tag: "verified",
+    states: 3,
+  })
+})
+
+test("`goal` reports `stranded` with shortest traces for trap states, livelock cycles, and unreachable goals", () => {
+  // 1. Non-goal final state and livelock cycle (all tags reached, none stuck, yet stranded from goal).
+  type Pay =
+    | { readonly _tag: "idle" }
+    | { readonly _tag: "paid" }
+    | { readonly _tag: "retrying" }
+    | { readonly _tag: "backoff" }
+    | { readonly _tag: "abandoned" }
+  type PayEvent =
+    | { readonly _tag: "pay" }
+    | { readonly _tag: "fail" }
+    | { readonly _tag: "tick" }
+    | { readonly _tag: "abandon" }
+
+  const m = machine<{ state: Pay; event: PayEvent }>()({
+    initial: "idle",
+    states: {
+      idle: {
+        to: ["paid", "retrying", "abandoned"],
+        on: { pay: "paid", fail: "retrying", abandon: "abandoned" },
+      },
+      paid: {},
+      retrying: { to: "backoff", on: { tick: "backoff" } },
+      backoff: { to: "retrying", on: { tick: "retrying" } },
+      abandoned: {},
+    },
+  })
+
+  const report = verify(m, {
+    events: ["pay", "fail", "tick", "abandon"],
+    goal: (s) => s._tag === "paid",
+  })
+
+  expect(report).toEqual({
+    _tag: "stranded",
+    states: 5,
+    initial: { _tag: "idle" },
+    stranded: [
+      {
+        state: { _tag: "retrying" },
+        trace: [
+          { trigger: { _tag: "event", event: { _tag: "fail" } }, state: { _tag: "retrying" } },
+        ],
+      },
+      {
+        state: { _tag: "abandoned" },
+        trace: [
+          { trigger: { _tag: "event", event: { _tag: "abandon" } }, state: { _tag: "abandoned" } },
+        ],
+      },
+      {
+        state: { _tag: "backoff" },
+        trace: [
+          { trigger: { _tag: "event", event: { _tag: "fail" } }, state: { _tag: "retrying" } },
+          { trigger: { _tag: "event", event: { _tag: "tick" } }, state: { _tag: "backoff" } },
+        ],
+      },
+    ],
+  })
+
+  // 2. Missing sample events report `incomplete` before `stranded`, so incomplete exploration does
+  //    not masquerade as a liveness bug.
+  expect(
+    verify(m, {
+      events: [],
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({
+    _tag: "incomplete",
+    states: 1,
+    unreached: ["paid", "retrying", "backoff", "abandoned"],
+    stuck: ["idle"],
+  })
+
+  expect(
+    verify(m, {
+      events: ["fail", "tick"],
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({
+    _tag: "incomplete",
+    states: 3,
+    unreached: ["paid", "abandoned"],
+    stuck: [],
+  })
+
+  // 3. When all tags are reached and none are stuck, an unreachable goal reports `initial` stranded.
+  type LoopOnly = { readonly _tag: "a"; readonly ok: boolean } | { readonly _tag: "b" }
+  const noGoalMachine = machine<{ state: LoopOnly; event: { readonly _tag: "step" } }>()({
+    initial: { _tag: "a", ok: false },
+    states: {
+      a: { to: "b", on: { step: "b" } },
+      b: { to: "a", on: { step: () => ({ _tag: "a", ok: false }) } },
+    },
+  })
+  expect(
+    verify(noGoalMachine, {
+      events: ["step"],
+      goal: (s) => s._tag === "a" && s.ok,
+    }),
+  ).toMatchObject({
+    _tag: "stranded",
+    states: 2,
+    initial: { _tag: "a", ok: false },
+    stranded: [
+      { state: { _tag: "a", ok: false }, trace: [] },
+      { state: { _tag: "b" }, trace: [{ state: { _tag: "b" } }] },
+    ],
+  })
+
+  // 4. With `from`, earlier states are naturally unreached, so `goal` still reports `stranded`
+  //    (unless a state reachable from `from` is `stuck`).
+  expect(
+    verify(m, {
+      from: "retrying",
+      events: ["tick"],
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({
+    _tag: "stranded",
+    states: 2,
+    initial: { _tag: "retrying" },
+    stranded: [
+      { state: { _tag: "retrying" }, trace: [] },
+      {
+        state: { _tag: "backoff" },
+        trace: [
+          { trigger: { _tag: "event", event: { _tag: "tick" } }, state: { _tag: "backoff" } },
+        ],
+      },
+    ],
+  })
+
+  expect(
+    verify(m, {
+      from: "retrying",
+      events: [],
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({
+    _tag: "incomplete",
+    states: 1,
+    unreached: ["idle", "paid", "backoff", "abandoned"],
+    stuck: ["retrying"],
+  })
+
+  // 5. `partial` and `broken` take precedence over `stranded`.
+  expect(
+    verify(m, {
+      events: ["pay", "fail", "tick", "abandon"],
+      depth: 1,
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toEqual({ _tag: "partial", states: 4, reason: "depth", limit: 1 })
+
+  expect(
+    verify(m, {
+      events: ["pay", "fail", "tick", "abandon"],
+      invariants: { "no backoff": (s) => s._tag !== "backoff" },
+      goal: (s) => s._tag === "paid",
+    }),
+  ).toMatchObject({ _tag: "broken", invariant: "no backoff" })
 })

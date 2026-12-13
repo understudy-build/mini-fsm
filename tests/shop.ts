@@ -15,13 +15,13 @@ export type CartOutput =
   | { readonly _tag: "toast"; readonly message: string }
   | { readonly _tag: "track"; readonly event: string }
 
-// Static pure machine: one-shot effects are typed outputs, and `paying.run` can be wired or static.
+// Static pure machine: one-shot effects are typed outputs, and `paying.effect` can be wired or static.
 export const shop = (charge: () => void = () => {}) =>
   machine<{ state: Cart; event: CartEvent; output: CartOutput }>()({
     initial: { _tag: "cart", items: 0 },
     states: {
       cart: {
-        to: ["paying"],
+        to: "paying",
         on: {
           add: (state, _, emit) => {
             emit({ _tag: "toast", message: "Added" })
@@ -30,7 +30,7 @@ export const shop = (charge: () => void = () => {}) =>
           pay: (state, _, emit) => {
             if (state.items === 0) {
               emit({ _tag: "toast", message: "Your cart is empty" })
-              return state
+              return
             }
             emit({ _tag: "toast", message: "Paying" })
             emit({ _tag: "track", event: "pay" })
@@ -39,11 +39,11 @@ export const shop = (charge: () => void = () => {}) =>
         },
       },
       paying: {
-        to: ["paid"],
-        on: { confirm: () => ({ _tag: "paid" }) },
-        run: () => charge(),
+        to: "paid",
+        on: { confirm: "paid" },
+        effect: () => charge(),
       },
-      paid: { to: [] },
+      paid: {},
     },
   })
 
