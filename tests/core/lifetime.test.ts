@@ -426,6 +426,26 @@ test("A failed keyed deadline rolls back detached startup and can be scheduled a
   expect(reported).toEqual([])
 })
 
+test("Activation rollback preserves an AggregateError thrown by a single observer", () => {
+  const failure = new AggregateError([new Error("offline")], "Cannot connect")
+  const m = machine<{ state: { _tag: "ready" }; event: { _tag: "begin" } }>()({
+    initial: "ready",
+    states: { ready: { on: { begin: (s) => s }, effect: (_, { send }) => send("begin") } },
+  })
+  const running = actor(m, {
+    onStep: () => {
+      throw failure
+    },
+  })
+  let caught: unknown
+  try {
+    running.start()
+  } catch (error) {
+    caught = error
+  }
+  expect(caught).toBe(failure)
+})
+
 test("Activation rollback preserves sibling and cleanup errors in a single aggregate", () => {
   const m = machine<{ state: { _tag: "ready"; started: boolean }; event: { _tag: "begin" } }>()({
     initial: { _tag: "ready", started: false },

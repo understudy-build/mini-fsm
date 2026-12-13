@@ -388,10 +388,9 @@ export const createActor = <
 
   // Startup shares the same drain as normal transitions. A synchronous send waits
   // until the activity has handed back its cleanup and all siblings have started.
-  const drain = () => {
+  const drain = (errors: unknown[]) => {
     if (draining || stopped) return
     draining = true
-    const errors: unknown[] = []
     let steps = 0
     const charge = (trigger: string) => {
       if (++steps > maxSteps) throw new StepLimit(maxSteps, { state: state._tag, trigger })
@@ -423,13 +422,15 @@ export const createActor = <
       draining = false
       queue.length = 0
     }
-    raise(errors)
   }
 
   const enqueue = (trigger: Trigger<E>, stale?: () => boolean) => {
     if (stopped) return
     queue.push(stale ? { trigger, stale } : { trigger })
-    drain()
+    if (draining) return
+    const errors: unknown[] = []
+    drain(errors)
+    raise(errors)
   }
 
   const send = (input: EventInput<Public>) => {
@@ -439,18 +440,18 @@ export const createActor = <
 
   const activate = (undo: () => void, initial?: (state: S) => void) => {
     const wasActive = effectsActive
-    try {
+    // Collect rollback failures before aggregating. An observer's own
+    // AggregateError is one failure and must keep its identity.
+    const errors: unknown[] = []
+    attempt(errors, () => {
       restore()
       initial?.(state)
-      drain()
-    } catch (error) {
-      undo()
-      if (wasActive || observed() || !effectsActive) throw error
-      const errors: unknown[] =
-        error instanceof AggregateError && error.errors.length ? [...error.errors] : [error]
-      teardownAll(errors)
-      raise(errors)
-    }
+    })
+    if (!errors.length) drain(errors)
+    if (!errors.length) return
+    undo()
+    if (!wasActive && !observed() && effectsActive) teardownAll(errors)
+    raise(errors)
   }
 
   const subscribe = (listener: (state: S) => void) => {
