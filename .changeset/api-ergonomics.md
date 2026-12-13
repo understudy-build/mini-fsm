@@ -2,19 +2,15 @@
 "@understudy-build/mini-fsm": minor
 ---
 
-Streamline machine, actor, framework adapter, and `/verify` ergonomics while keeping plain `_tag` discriminated unions, strict compile-time graph checks, and zero runtime dependencies.
+Return `undefined` to refuse a transition. Returning the current state now accepts the event and can restart an activity. Replace `return state` guards with a bare `return` in local and shared handlers, timer targets and invoke completion handlers.
 
-Breaking changes:
+**Other breaking changes**
 
-- Return `undefined` to refuse a transition in a local or shared handler, the `to` callback of `f.after`, or the `done` or `fail` callback of `f.invoke`. Returning `state` itself is now an accepted same-tag step (`stayed`, or `entered` when matched by `resetOn`) instead of a refusal. Replace `return state` guards with `return` / `return undefined`.
-- Import the core with `import * as f from "@understudy-build/mini-fsm"`. Replace state-level `run` with `use: f.effect(start)` and shared subscriptions with `use: f.effects({ session: { from, start } })`. Rename `machine.run` to `machine.effect` and `ScopedRunMap` to `f.ScopedEffectMap`.
-- Move state-level `catch` into `use: f.effect({ start, catch: onError })`. Replace `restart` with `resetOn` on each `f.after`, `f.effect` or `f.invoke` that should restart.
-- Change `actor.waitFor` to match states by tag (`waitFor("saved")`), tag array (`waitFor(["saved", "failed"])`), or state predicate (`waitFor((s) => ...)`), checking `actor.get()` immediately and resolving with the narrowed state. Move the lower-level `f.StepRecord` waiter to `actor.waitForStep(predicate, { signal? })`.
-- Unify React, Vue, and Solid adapter returns with Svelte as objects: `useMachine` / `createMachine` now return `{ state, send, can, actor }` and `useActor` / `createActor` return `{ state, send, can }` (or `{ state, send }` when given a `select` function) instead of positional tuples.
+- With `import * as f from "@understudy-build/mini-fsm"`, replace state-level `run` with `use: f.effect(start)` and shared `run` with `use: f.effects({ session: { from, start } })`. Rename `machine.run` to `machine.effect` and `f.ScopedRunMap` to `f.ScopedEffectMap`.
+- Move state-level `catch` into `use: f.effect({ start, catch: onError })`. Replace `restart` with `resetOn` on each timer, effect or invoke that should restart. Pass an event tag, a tag array or `"*"`. Use `key` on state or shared effects to restart when the key changes.
+- Use `actor.waitForStep(predicate)` for the next matching step record. `actor.waitFor` checks the current state first and resolves with the narrowed state. Pass a tag, a tag array or a state predicate.
+- React, Vue and Solid now return objects like Svelte. Destructure `{ state, send, can, actor }` from `useMachine` or `createMachine` and `{ state, send, can }` from `useActor` or `createActor`. With a `select` function, the latter return `{ state, send }` and skip updates when `Object.is` reports the same selection.
 
-New features:
+Use bare tags for payloadless initial states, handler results, outputs and the `from` option in `/verify`. A single destination can use `to: "paid"`. Omit `to` for final states, as in `paid: {}`.
 
-- Bare-tag ergonomics for payloadless states and outputs: `initial` (and `verify`'s `from`), single-tag or omitted `to` (`paid: {}` marks a final state), static handler targets (`cancel: "idle"`, `to: "idle"`, `done: "saved"`, `fail: "idle"`), handler return values (`() => "idle"`), `emit("saved")`, and `catch: () => "fail"` in `f.effect`.
-- Support `key` on `f.effect` and `f.effects`, plus `resetOn` (`"*"`, single event tag, or tag array) on `f.after`, `f.effect`, and `f.invoke` (debouncing identical edits without synthetic revision fields).
-- Add an optional `select` argument to `useActor` / `createActor` across React, Vue, Solid, and Svelte with memoized `Object.is` snapshot caching to skip unrelated updates, and stabilize React `can` with `useCallback`.
-- Add optional `goal?: (state: S) => boolean` reachability checking to `/verify`, reporting `{ _tag: "stranded", states, initial, stranded }` via reverse BFS over the explored graph once coverage checks pass.
+Pass a `goal` predicate to `/verify` to get a `stranded` report listing snapshots with no path to the goal.

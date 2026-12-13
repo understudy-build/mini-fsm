@@ -2,16 +2,29 @@
 "@understudy-build/mini-fsm": minor
 ---
 
-Derive concurrent requests, subscriptions, child actors and timers from state with keyed `f.work`. Separate `internal` messages from public inputs. Add `actor.start()`, `onError` and a synchronous step limit.
+Declare activities in `use` so bundlers can drop unused requests, timers, subscriptions and keyed work independently. The event-driven core measures 2,730 bytes after Rolldown minification and gzip compression.
 
-Use `manualClock` and `replay` from `/verify` to reproduce schedules and compare outputs. Check whether each reachable snapshot has a path to an `eventually` goal. Verification flags trapped same-tag loops in `stuck` and returns exploration errors in `broken` reports.
+```diff
+ import * as f from "@understudy-build/mini-fsm"
 
-Breaking changes
+-  invoke: (task) => task({ run, done, fail }),
+-  after: { ms: 10_000, to: "expired" },
++  use: [f.invoke({ run, done, fail }), f.after(10_000, "expired")],
+```
 
-- Use `import * as f from "@understudy-build/mini-fsm"` and declare activities in `use`. Replace a state's `invoke: (task) => task(config)` and `after: { ms, to }` with `use: [f.invoke(config), f.after(ms, to)]`. A single activity needs no array. Use `f.effect` for a state subscription and `f.effects` for subscriptions shared across states. Declare keyed jobs with `use: f.work(describe)` on the machine. Bundlers can omit unused activities.
-- `transition()` narrows the possible results of known handlers. Remove impossible branches.
-- `actor.stop()` is terminal. A later subscription receives the final snapshot once. Unsubscribe to pause or create a fresh actor to restart. Pending and future `waitFor()` and `waitForStep()` calls reject with `ActorStopped`.
-- Replace invoke-level `abortOnUnsubscribe: false` with state-level `detached: true`. All work in a detached state survives unmount, including chains of detached states.
-- Synchronous sends queue during startup. Observer failures no longer skip sibling callbacks. Multiple failures throw `AggregateError`. A `StepLimit` bounds synchronous chains, and subscribers added mid-step receive one initial snapshot.
-- Replace `persist(key, schema, { version })` with `persist(key, { schema, version, migrate?, encode? })`. Each writer needs its own slot. Incompatible snapshots throw `IncompatibleSnapshot`. Return `skip` or `clear` from `encode` to preserve or remove a checkpoint. React and Svelte defer slot access until activation.
-- Verification traces include `step`. Supply a custom key for opaque values.
+A single activity needs no array, as in `use: f.after(10_000, "expired")`. Pass the request configuration directly to `f.invoke`. The `InvokeBuilder` type is gone.
+
+For parallel work, declare `use: f.work((state, { run, task, after }) => …)` on the machine. The actor keeps unchanged jobs running and cancels removed jobs. It drops late and already queued messages from cancelled jobs, even if a replacement reuses the key. Inspect keyed timers with `machine.alarms(state)`.
+
+**Breaking changes**
+
+- `machine.transition()` narrows known handler results. Remove unreachable branches. Declare worker messages under `internal` to exclude them from public `send` and `can` calls in TypeScript.
+- `actor.stop()` permanently cancels work and rejects pending and future `waitFor()` and `waitForStep()` calls with `f.ActorStopped`. Later subscriptions receive the final snapshot once. Unsubscribe to pause or create a new actor to restart.
+- Replace invoke-level `abortOnUnsubscribe: false` with `detached: true` on the state. Once active, all work survives the last unsubscribe through consecutive detached states. Use `actor.start()` to run without subscribers until stopped.
+- Sends during startup now queue. A failing observer or cleanup no longer skips its siblings. Multiple synchronous failures throw `AggregateError`. Handle background failures with `onError`. Synchronous chains exceeding `maxSteps` (default 10,000) throw `f.StepLimit`.
+- In `/persist`, replace `persist(key, schema, { version })` with `persist(key, { schema, version })`. The two-argument `persist(key, schema)` still works. Provide `migrate` or handle `IncompatibleSnapshot` when versions differ. Return `skip` or `clear` from `encode` to keep or remove a checkpoint.
+- Use one slot per writer. If the stored bytes changed since the last load or save, the slot skips the write and reports `conflict` through `onDiscard`.
+- React and Svelte skip storage during server rendering and restore on first subscription or an earlier `start()`, `send()` or `waitFor()`.
+- In `/verify`, trace entries in `broken` reports include `step`. Supply a custom `key` for opaque values. Exploration exceptions now produce a `broken` report with the original error. `stuck` includes non-final tags trapped in same-tag loops.
+
+Use `manualClock` and `replay` from `/verify` to reproduce schedules and compare outputs. Each `eventually` check asks whether every reachable snapshot has at least one path to its goal.
