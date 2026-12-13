@@ -5,7 +5,9 @@ import { afterEach, expect, test } from "vitest"
 
 import { useMachine } from "../../src/adapters/react.ts"
 import { manualClock } from "../../src/verify.ts"
-import { actor, machine, type DepsOf } from "../../src/work.ts"
+import { actor, withWork, after, work, type DepsOf } from "../../src/work.ts"
+
+const machine = withWork({ after, work })
 
 afterEach(cleanup)
 

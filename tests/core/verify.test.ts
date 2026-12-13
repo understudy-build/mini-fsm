@@ -1,8 +1,10 @@
 import { expect, test } from "vitest"
 
 import { replay, verify } from "../../src/verify.ts"
-import { machine } from "../../src/work.ts"
+import { withWork, after as stateTimer, work } from "../../src/work.ts"
 import { searchMachine } from "../search.ts"
+
+const machine = withWork({ after: stateTimer, work })
 
 type Job =
   | { readonly _tag: "queued" }

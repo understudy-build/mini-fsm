@@ -4,11 +4,16 @@ import { verify } from "../../src/verify.ts"
 import {
   actor,
   IllegalTransition,
-  machine,
+  withWork,
+  after,
+  effect,
+  invoke,
   match,
   matches,
   type StepRecord,
 } from "../../src/work.ts"
+
+const machine = withWork({ after, effect, invoke })
 
 afterEach(() => {
   vi.useRealTimers()

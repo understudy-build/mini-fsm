@@ -1,5 +1,7 @@
 import { replay, verify } from "../../src/verify.ts"
-import { machine, type StepRecord } from "../../src/work.ts"
+import { withWork, invoke, type StepRecord } from "../../src/work.ts"
+
+const machine = withWork({ invoke })
 
 type Balance = { _tag: "ready"; amount: number } | { _tag: "loading" }
 type Request = { _tag: "load" } | { _tag: "debit"; amount: number }

@@ -1,11 +1,13 @@
 import { expect, test } from "vitest"
 
 import { manualClock } from "../../src/verify.ts"
-import { actor, machine, type Work } from "../../src/work.ts"
+import { actor, withWork, after as stateTimer, work, type Work } from "../../src/work.ts"
+
+const machine = withWork({ after: stateTimer, work })
 
 type Event = { _tag: "tick" } | { _tag: "replace" } | { _tag: "add"; value: number }
 type Counter = { _tag: "count"; n: number; generation: number }
-const counter = (work: (s: Counter, plan: Work<Event>) => undefined) =>
+const counter = (describe: (s: Counter, plan: Work<Event>) => undefined) =>
   machine<{ state: Counter; event: Event }>()({
     initial: { _tag: "count", n: 0, generation: 1 },
     states: {
@@ -18,7 +20,7 @@ const counter = (work: (s: Counter, plan: Work<Event>) => undefined) =>
         },
       },
     },
-    work,
+    work: describe,
   })
 
 test("A pinned actor shares a single lifetime with later subscribers and stops permanently", () => {

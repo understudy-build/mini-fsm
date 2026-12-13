@@ -10,13 +10,15 @@ import { afterEach, expect, test, vi } from "vitest"
 
 import { createActor, createMachine } from "../../src/adapters/svelte.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
-import { actor, machine } from "../../src/work.ts"
+import { actor, withWork, after, invoke } from "../../src/work.ts"
 import { cartMachine, shop } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 import Badge from "./Badge.svelte"
 import Cart from "./Cart.svelte"
 import Search from "./Search.svelte"
 import Shop from "./Shop.svelte"
+
+const machine = withWork({ after, invoke })
 
 afterEach(() => {
   vi.unstubAllGlobals()

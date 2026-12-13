@@ -2,7 +2,7 @@
 
 Run `pnpm test:corpus` to exercise 62 named schedules from 18 of the 200 cases in _Implicit state machines_. The tests are self-contained. They encode the inputs, completion order and relevant observations from the Markdown cases. They do not execute the applications or require the corpus checkout. Some tests group related schedules, and others check extra failure paths. The test count and schedule count differ.
 
-The [dispatch examples](../tests/corpus/dispatch.test.ts) use the core. Machines that own requests, timers or subscriptions import `machine` from `@understudy-build/mini-fsm/work`. Both use the same actor.
+The [dispatch examples](../tests/corpus/dispatch.test.ts) use the core. Machines that own requests, timers or subscriptions select their [features](../README.md#which-kind-of-work-fits) with `withWork`. Both use the same actor.
 
 ## Who owns the callback?
 

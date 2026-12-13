@@ -1,5 +1,5 @@
 import { compiledSymbol, dispatchOutput, attempt, raise, toTagged } from "./internal.ts"
-import type { Bind, Plan } from "./lifetime.ts"
+import type { Bind } from "./lifetime.ts"
 import { match, type Tagged } from "./match.ts"
 import {
   ActorStopped,
@@ -118,7 +118,6 @@ export const createActor = <
   }
 
   const runStep = (trigger: Trigger<E>, errors: unknown[]) => {
-    if (trigger._tag === "after") lifetime?.fired()
     const pendingWaiters = [...waiters]
     const prev = state
     const result = match(trigger, {
@@ -128,11 +127,11 @@ export const createActor = <
       after: () => fsm.after(prev),
     })
     const record: StepRecord<S, E, O> = { prev, trigger, step: result }
-    let plan: Plan | undefined
+    let prepared: number | undefined
     let pending: Array<(state: S) => void> = []
     if ("state" in result) {
       const next = result.state
-      plan = lifetime?.commit(next, { trigger, errors })
+      prepared = lifetime?.commit(next, { trigger, errors })
       if (stopped) return
 
       state = next
@@ -151,7 +150,7 @@ export const createActor = <
       }
     }
     if (!stopped) notifyWaiters(pendingWaiters, record)
-    if (!stopped) lifetime?.start(errors, plan)
+    if (!stopped) lifetime?.start(errors, prepared)
   }
 
   // Startup shares the same drain as normal transitions. A synchronous send waits

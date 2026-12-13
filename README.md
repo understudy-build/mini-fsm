@@ -9,7 +9,7 @@
 
 mini-fsm runs finite state machines in TypeScript. Each state has a `_tag` and its own data. A **machine** describes how events change state and which outputs they produce. An **actor** holds the current state and delivers those outputs.
 
-The core is **2.8 kB gzipped** with no runtime dependencies. Use [`/work`](#timed-notices) when the machine also owns timers, requests or subscriptions.
+The core is **2.8 kB gzipped** with no runtime dependencies. Use [`withWork`](#timed-notices) to add timers, requests or subscriptions. [Bundle sizes](#bundle-size) depend on which features you select.
 
 [Payment](#payment) · [Parallel work](#parallel-work) · [Frameworks](#frameworks) · [Persistence](#persisting-state-persist) · [Verification](#verifying-verify) · [Corpus replays](docs/corpus.md) · [Upgrading](#upgrading-from-09)
 
@@ -50,7 +50,7 @@ The core includes guards, shared handlers, outputs, subscriptions, state waits a
 
 ### Timed notices
 
-To dismiss notices automatically, import `machine` from `@understudy-build/mini-fsm/work`. It adds `invoke`, `effect`, `after`, `detached` and keyed `work`. It also exports the same `actor` as the core, so you can keep both imports together.
+Use `withWork({ work })` for a changing set of notices. It returns a machine builder that supports keyed jobs. The `after` inside the `work` callback schedules one timer per key. A single timer tied to a state uses [`withWork({ after })`](#which-kind-of-work-fits) instead.
 
 Each notice gets five seconds on screen. Showing B two seconds after A leaves A’s deadline unchanged.
 
@@ -66,8 +66,9 @@ At two seconds, `work` lists both timers. The actor recognizes A by its **key**,
 
 ```ts
 import { manualClock } from "@understudy-build/mini-fsm/verify"
-import { actor, machine } from "@understudy-build/mini-fsm/work"
+import { actor, withWork, work } from "@understudy-build/mini-fsm/work"
 
+const machine = withWork({ work })
 const notices = machine<{
   state: { _tag: "open"; ids: readonly string[] }
   event: { _tag: "show"; id: string } | { _tag: "dismiss"; id: string }
@@ -104,20 +105,31 @@ Omit `clock` for real time. Here `start()` keeps the actor running until `stop()
 
 ### Which kind of work fits?
 
-| What needs to run?                                  | Use           | Example                                                                               |
-| --------------------------------------------------- | ------------- | ------------------------------------------------------------------------------------- |
-| One request in a state                              | `invoke`      | [Confirm a payment](#payment)                                                         |
-| One timer in a state                                | State `after` | [Save after the user stops typing](#debounced-auto-save-queue)                        |
-| One subscription across a fixed group of states     | `effect`      | [Keep a session open while editing and saving](tests/core/invoke.test.ts#L1118-L1137) |
-| A changing set of timers, requests or subscriptions | `work`        | [Watch one stream per visible game](#parallel-work)                                   |
-| A one-time consequence of a transition              | `emit`        | [Redirect to the bank](#payment)                                                      |
+Import only the features you need from `@understudy-build/mini-fsm/work`. Pass them to `withWork` once and reuse the returned builder. Bundlers can drop unused implementations. A builder rejects an unselected feature at definition time in both TypeScript and JavaScript.
+
+| What needs to run?                                  | Use                    | Example                                                                               |
+| --------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------- |
+| One request in a state                              | `withWork({ invoke })` | [Confirm a payment](#payment)                                                         |
+| One timer in a state                                | `withWork({ after })`  | [Save after the user stops typing](#debounced-auto-save-queue)                        |
+| One subscription across a fixed group of states     | `withWork({ effect })` | [Keep a session open while editing and saving](tests/core/invoke.test.ts#L1123-L1140) |
+| A changing set of timers, requests or subscriptions | `withWork({ work })`   | [Watch one stream per visible game](#parallel-work)                                   |
+| A one-time consequence of a transition              | `emit`                 | [Redirect to the bank](#payment)                                                      |
 
 ## Payment
 
-The payment machine shares cancellation across two states. Each request owns its success and failure handlers. A redirect is a one-shot output.
+The payment machine uses `invoke` for requests and `after` for the redirect timeout. It shares cancellation across two states. Each request owns its success and failure handlers. A redirect is a one-shot output.
 
 ```ts
-import { actor, machine, matches, type OutputHandler } from "@understudy-build/mini-fsm/work"
+import {
+  actor,
+  withWork,
+  after,
+  invoke,
+  matches,
+  type OutputHandler,
+} from "@understudy-build/mini-fsm/work"
+
+const machine = withWork({ after, invoke })
 
 type Payment =
   | { readonly _tag: "idle" }
@@ -298,9 +310,9 @@ match(payment, {
 
 ## Parallel work
 
-In the [scoreboard example](tests/corpus/ownership.test.ts#L96-L104), the dashboard shows A and B. Hide B, then show it again before the first stream finishes closing. The new stream reports 12. The old one reports 8. Checking whether B is visible would accept both scores.
+In the [scoreboard example](tests/corpus/ownership.test.ts#L98-L106), the dashboard shows A and B. Hide B, then show it again before the first stream finishes closing. The new stream reports 12. The old one reports 8. Checking whether B is visible would accept both scores.
 
-Declare one stream per visible game in `work`. The actor keeps A running, aborts the first B stream when its key disappears and gives the replacement a fresh `send` function. Only the replacement can update B, so the score stays at 12. This also covers [events already in the queue](tests/core/work.test.ts#L45-L56).
+Declare one stream per visible game in `work`. The actor keeps A running, aborts the first B stream when its key disappears and gives the replacement a fresh `send` function. Only the replacement can update B, so the score stays at 12. This also covers [events already in the queue](tests/core/work.test.ts#L47-L58).
 
 The actor compares the complete set of keys each time the active state changes. That costs a pass over the declared work. The [corpus guide](docs/corpus.md#who-owns-the-callback) compares this with managing subscriptions by hand.
 
@@ -368,6 +380,10 @@ Neither method subscribes or starts work. `waitFor` restores a deferred slot bef
 Each edit resets the debounce timer. While a save runs, later edits replace the queued draft. A detached `saving` state lets the active and queued saves finish after the editor unmounts.
 
 ```ts
+import { after, invoke, withWork } from "@understudy-build/mini-fsm/work"
+
+const machine = withWork({ after, invoke })
+
 type AutoSave =
   | { readonly _tag: "idle" }
   | { readonly _tag: "editing"; readonly draft: string }
@@ -618,7 +634,7 @@ Use `invariants` to check snapshots and `transitions` to inspect every attempted
 
 Each `eventually` predicate asks whether **every reachable state has at least one path to the goal**. From `confirming`, cancellation leads to `idle`, so cancellation counts as leaving checkout. This check says nothing about whether payment succeeds. Even an endless retry loop passes if an exit remains possible.
 
-A non-final tag appears in `stuck` if any reachable snapshot with that tag has no path to a different tag. In the [scanner example](tests/core/verify.test.ts#L797-L838), only page 0 accepts `submit`. After `next`, the scanner cycles between pages 1 and 2. Adding `reset` to the sample events gives both pages a path back to page 0. A tag with `to: []` counts as final for this check.
+A non-final tag appears in `stuck` if any reachable snapshot with that tag has no path to a different tag. In the [scanner example](tests/core/verify.test.ts#L799-L840), only page 0 accepts `submit`. After `next`, the scanner cycles between pages 1 and 2. Adding `reset` to the sample events gives both pages a path back to page 0. A tag with `to: []` counts as final for this check.
 
 After a complete search, the verifier follows incoming edges backwards from each goal and from tag exits. Each pass costs O(states + edges). A search cut short by either limit returns `partial` before drawing conclusions about reachability.
 
@@ -672,11 +688,12 @@ If a timer fails to start during activation, the actor rolls back that activatio
 
 ## Upgrading from 0.9
 
-If a machine uses `invoke`, `after`, `effect`, `work` or `detached`, change its import. Event-only machines can keep the original import. The core rejects work declarations when you define a machine, including in JavaScript.
+Keep the original import for event-only machines. For machines that own work, select the [features](#which-kind-of-work-fits) you use. For example, a request with a timeout needs `invoke` and `after`. The same actor and framework adapters work with both builders.
 
 ```diff
 -import { actor, machine } from "@understudy-build/mini-fsm"
-+import { actor, machine } from "@understudy-build/mini-fsm/work"
++import { actor, after, invoke, withWork } from "@understudy-build/mini-fsm/work"
++const machine = withWork({ after, invoke })
 ```
 
 | In 0.9                                             | Now                                                                                                                        |
@@ -701,7 +718,7 @@ Use one [storage slot](#upgrading-snapshots) per writer and handle `Incompatible
 | API                                                                | Contract                                                                                                                                             |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `machine<{ state, event, internal?, output?, deps? }>()(def)`      | `{ initial, graph, transition, can, done, fail, after, alarms, effect }`                                                                             |
-| `/work` `machine`                                                  | Adds `invoke`, `after`, `effect`, `detached` and keyed `work` to the definition.                                                                     |
+| `/work` `withWork({ after?, invoke?, effect?, work? })`            | Returns a machine builder for the selected features. All selections support `detached`.                                                              |
 | `work(state, { run, task, after })`                                | Declare the current set of [keyed subscriptions, requests and timers](#parallel-work).                                                               |
 | `machine.alarms(state)`                                            | Collect keyed timers without starting them or reading the clock.                                                                                     |
 | `actor(machine, options?)`                                         | `{ initial, stopped, start(), get(), send(event), can(event, at?), subscribe(listener), waitFor(matcher, opts?), waitForStep(pred, opts?), stop() }` |
@@ -728,12 +745,19 @@ Use one [storage slot](#upgrading-snapshots) per writer and handle `Incompatible
 
 ## Bundle size
 
-| Entry point                                       | Minified | Gzipped |
-| ------------------------------------------------- | -------: | ------: |
-| `@understudy-build/mini-fsm`                      |  6,074 B | 2,788 B |
-| `@understudy-build/mini-fsm/work` (includes core) | 12,213 B | 5,108 B |
+The default import includes the event-driven machine and actor. Each feature row includes `actor`, `withWork`, and the selected imports. Each total counts shared code once.
 
-Run `pnpm build && pnpm size` to reproduce these totals. [The size check](scripts/size.mjs) bundles every export of each entry with Rolldown, including shared chunks, then applies Node’s default gzip compression. `pnpm check` fails if the core reaches 3,000 gzipped bytes. Persistence, verification and framework adapters are separate imports.
+| Imports                                                | Minified | Gzipped |
+| ------------------------------------------------------ | -------: | ------: |
+| All core exports                                       |  6,029 B | 2,769 B |
+| `invoke`                                               |  8,789 B | 3,806 B |
+| `after`                                                |  9,036 B | 3,956 B |
+| `effect`                                               |  9,666 B | 4,112 B |
+| `after` and `invoke`                                   |  9,764 B | 4,202 B |
+| Keyed `work` (includes `run`, `task` and keyed timers) | 10,916 B | 4,630 B |
+| All `/work` exports, including core                    | 13,746 B | 5,583 B |
+
+Run `pnpm build && pnpm size` to reproduce the measurements. [The size check](scripts/size.mjs) bundles the built package with Rolldown, minifies it and applies Node’s default gzip compression. It also checks which feature implementations remain in each bundle. `pnpm check` fails if the core reaches 3,000 gzipped bytes. Application code, persistence, verification and framework adapters are separate.
 
 ## Licence
 

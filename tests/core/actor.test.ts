@@ -4,12 +4,17 @@ import {
   actor,
   ActorStopped,
   IllegalTransition,
-  machine,
+  withWork,
+  after,
+  effect,
+  invoke,
   type OutputMeta,
   type StepRecord,
 } from "../../src/work.ts"
 import { searchMachine, type Event, type State } from "../search.ts"
 import { fakeFetch } from "../utils.ts"
+
+const machine = withWork({ after, effect, invoke })
 
 afterEach(() => {
   vi.unstubAllGlobals()

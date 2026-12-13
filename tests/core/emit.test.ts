@@ -1,8 +1,10 @@
 import { afterEach, expect, test, vi } from "vitest"
 
 import { verify } from "../../src/verify.ts"
-import { actor, IllegalTransition, machine, type Emit } from "../../src/work.ts"
+import { actor, IllegalTransition, withWork, effect, type Emit } from "../../src/work.ts"
 import { cartMachine, formatOutput, shop, type Cart } from "../shop.ts"
+
+const machine = withWork({ effect })
 
 afterEach(() => {
   vi.unstubAllGlobals()

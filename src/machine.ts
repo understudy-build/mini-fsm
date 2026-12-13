@@ -160,7 +160,7 @@ export type Activities<S extends Tagged, E extends Tagged, O extends Tagged, R> 
   restart: (node: CompiledNode<S, E, O, R>, change: Change<S>) => boolean
 }
 
-/** Define an event-driven machine. Import machine from /work for activities and timers. */
+/** Define an event-driven machine. Use withWork from /work for activities and timers. */
 export const machine = <Spec extends MachineSpec>(): Builder<Spec, EventsOnly<Spec["state"]>> =>
   build<Spec>(({ rawScopedEffects, describe }) => ({
     node: (node, { to, on }) => {
@@ -172,7 +172,7 @@ export const machine = <Spec extends MachineSpec>(): Builder<Spec, EventsOnly<Sp
         node.after ||
         node.detached !== undefined
       ) {
-        throw new TypeError("Import machine from @understudy-build/mini-fsm/work to start work")
+        throw new TypeError("Use withWork from @understudy-build/mini-fsm/work")
       }
       return { to, on }
     },

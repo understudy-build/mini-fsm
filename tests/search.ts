@@ -1,4 +1,6 @@
-import { machine } from "../src/work.ts"
+import { withWork, effect } from "../src/work.ts"
+
+const machine = withWork({ effect })
 
 export type State =
   | { readonly _tag: "idle" }

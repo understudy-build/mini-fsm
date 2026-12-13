@@ -5,7 +5,9 @@ import { createMachine as solid } from "../../src/adapters/solid.ts"
 import { createMachine as svelte } from "../../src/adapters/svelte.ts"
 import { useMachine as vue } from "../../src/adapters/vue.ts"
 import { verify } from "../../src/verify.ts"
-import { actor, machine, type EventOf } from "../../src/work.ts"
+import { actor, withWork, effect, work, type EventOf } from "../../src/work.ts"
+
+const machine = withWork({ effect, work })
 
 type Command = { _tag: "connect" }
 type Message = { _tag: "online"; id: number }

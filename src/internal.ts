@@ -1,3 +1,4 @@
+import type { Features } from "./activities.ts"
 import { isTime } from "./clock.ts"
 import type { Tagged } from "./match.ts"
 import type {
@@ -92,6 +93,7 @@ export type CompiledNode<S extends Tagged, E extends Tagged, O extends Tagged, R
 }
 
 export type CompiledMachine<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+  readonly features: Features
   readonly work: ((state: S, work: Work<E, R>) => void) | undefined
   readonly states: Readonly<Record<string, CompiledNode<S, E, O, R>>>
   readonly scopedEffects: ReadonlyArray<LooseScopedEffect<S, E, R>>

@@ -6,10 +6,12 @@ import { afterEach, expect, test, vi } from "vitest"
 
 import { createActor, createMachine } from "../../src/adapters/solid.ts"
 import { createPersister } from "../../src/persist.ts"
-import { actor, machine } from "../../src/work.ts"
+import { actor, withWork, after, invoke } from "../../src/work.ts"
 import { searchMachine } from "../search.ts"
 import { CartZod, cartMachine } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
+
+const machine = withWork({ after, invoke })
 
 afterEach(() => {
   vi.unstubAllGlobals()

@@ -18,7 +18,10 @@ import { useActor as useVueActor, useMachine as useVue } from "../../src/adapter
 import { verify, type Report, type VerifyOptions } from "../../src/verify.ts"
 import {
   actor,
-  machine,
+  withWork,
+  after,
+  effect,
+  invoke,
   match,
   matches,
   type Actor,
@@ -36,6 +39,8 @@ import {
 } from "../../src/work.ts"
 import { searchMachine, type Event, type State } from "../search.ts"
 import { cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
+
+const machine = withWork({ after, effect, invoke })
 
 type Door = { _tag: "open" } | { _tag: "closed"; locked: boolean } | { _tag: "welded" }
 type Push = { _tag: "push" } | { _tag: "weld" }

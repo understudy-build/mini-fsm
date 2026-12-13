@@ -1,4 +1,6 @@
-import { machine, type Emit } from "../../src/work.ts"
+import { withWork, work, type Emit } from "../../src/work.ts"
+
+const machine = withWork({ work })
 
 // communications/outbox.md. IDs identify local attempts, never remote delivery.
 export type Draft = {

@@ -1,7 +1,9 @@
 import { expect, test } from "vitest"
 
 import { manualClock } from "../../src/verify.ts"
-import { actor, machine, type OutputOf, type StateOf } from "../../src/work.ts"
+import { actor, withWork, invoke, work, type OutputOf, type StateOf } from "../../src/work.ts"
+
+const machine = withWork({ invoke, work })
 
 // autosave/new-document.md and autosave/queued-document.md, one writer per editor.
 // Capture the whole draft at debounce. Resolve create/update only on reaching the queue head.

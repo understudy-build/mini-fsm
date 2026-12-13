@@ -1,7 +1,9 @@
 import { expect, test } from "vitest"
 
 import { manualClock } from "../../src/verify.ts"
-import { actor, machine, type Cleanup, type DepsOf } from "../../src/work.ts"
+import { actor, withWork, after, work, type Cleanup, type DepsOf } from "../../src/work.ts"
+
+const machine = withWork({ after, work })
 
 // original/supervision/watchers.md
 type Board = { readonly game: string; readonly score: number }

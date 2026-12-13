@@ -7,10 +7,12 @@ import { afterEach, expect, test, vi } from "vitest"
 
 import { useActor, useMachine } from "../../src/adapters/react.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
-import { actor, machine, type Actor } from "../../src/work.ts"
+import { actor, withWork, effect, invoke, work, type Actor } from "../../src/work.ts"
 import { searchMachine, type State } from "../search.ts"
 import { CartZod, cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
+
+const machine = withWork({ effect, invoke, work })
 
 afterEach(() => {
   cleanup()

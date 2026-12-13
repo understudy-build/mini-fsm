@@ -1,9 +1,10 @@
-import { isTime, schedule } from "./clock.ts"
-import { inFrom, keyChanged, runActivity, type LooseScopedEffect } from "./internal.ts"
+import { isTime, schedule, systemClock } from "./clock.ts"
+import { toTagged } from "./internal.ts"
+import type { Context, Resource } from "./lifetime.ts"
 import type { Tagged } from "./match.ts"
-import type { Alarm, Cleanup, Clock, InvokeScope, Scope, Start, Work, WorkKey } from "./types.ts"
-
-export type Teardown = { controllers: AbortController[]; cleanups: Cleanup[] }
+import { registry, type Teardown } from "./registry.ts"
+import { sender, requestScope } from "./scope.ts"
+import type { Alarm, Cleanup, InvokeScope, Scope, Start, Work, WorkKey } from "./types.ts"
 
 type Request<E extends Tagged, R> = Parameters<Work<E, R>["task"]>[1]
 
@@ -12,14 +13,9 @@ type Job<E extends Tagged, R> =
   | { readonly kind: "task"; readonly request: Request<E, R> }
   | { readonly kind: "after"; readonly alarm: Alarm<E> }
 
-// Keep only identity and teardown. Retaining past start closures would pin old snapshots.
-type Handle<E extends Tagged> = {
-  identity: "run" | "task" | Alarm<E>
-  readonly controller: AbortController
-  cleanup?: Cleanup
-}
+type Identity<E extends Tagged> = "run" | "task" | Alarm<E>
 
-const retained = <E extends Tagged, R>(previous: Handle<E>["identity"], next: Job<E, R>) =>
+const retained = <E extends Tagged, R>(previous: Identity<E>, next: Job<E, R>) =>
   next.kind === "after"
     ? typeof previous !== "string" && previous.at === next.alarm.at && previous.ms === next.alarm.ms
     : previous === next.kind
@@ -74,80 +70,38 @@ const perform = async <E extends Tagged, R>(
   if (!scope.signal.aborted) send(request.done(value))
 }
 
-// Scoped effects use their compiled entry as a private key. A caller can use the same
-// name for a timer or stream without colliding or exposing scoped effects in alarms().
-export const reconcile = <S extends Tagged, E extends Tagged, R>(
-  {
-    work,
-    scopedEffects,
-  }: {
-    work: ((state: S, work: Work<E, R>) => void) | undefined
-    scopedEffects: readonly LooseScopedEffect<S, E, R>[]
-  },
-  {
-    clock,
-    scope,
-    invoke,
-    send,
-    report,
-  }: {
-    clock: Clock
-    send: (controller: AbortController, event: Alarm<E>["event"]) => void
-    scope: (controller: AbortController) => Scope<E, R>
-    invoke: (controller: AbortController) => InvokeScope<R>
-    report: (error: unknown) => void
-  },
-) => {
-  type Key = WorkKey | LooseScopedEffect<S, E, R>
-  const live = new Map<Key, Handle<E>>()
+const bind = <S extends Tagged, E extends Tagged, O extends Tagged, R>(
+  context: Context<S, E, O, R>,
+): Resource<S> => {
+  const { work, options, report } = context
+  const clock = options.clock ?? systemClock
+  const scope = sender(context)
+  const { live, open, detach, stop: detachAll } = registry<WorkKey, Identity<E>>()
   let planned: S | undefined
   let jobs = new Map<WorkKey, Job<E, R>>()
 
-  const open = (key: Key, identity: Handle<E>["identity"]): Handle<E> => {
-    const handle = { controller: new AbortController(), identity }
-    live.set(key, handle)
-    return handle
-  }
-
-  const detach = (key: Key, release: Teardown) => {
-    const handle = live.get(key)!
-    live.delete(key)
-    release.controllers.push(handle.controller)
-    if (handle.cleanup) release.cleanups.push(handle.cleanup)
-  }
-
-  const plan = (state: S, release: Teardown) => {
-    if (planned === state) return
-    const next = work ? collect(state, work) : jobs
-    for (const [key, handle] of live) {
-      if (typeof key === "object") {
-        if (!inFrom(key.from, state._tag) || (planned && keyChanged(key.key, planned, state)))
-          detach(key, release)
-        continue
+  const plan: Resource<S>["plan"] = (state) => {
+    if (!work || planned === state) return
+    const next = collect(state, work)
+    return (release) => {
+      for (const [key, handle] of live) {
+        const job = next.get(key)
+        if (job && retained(handle.identity, job)) {
+          if (job.kind === "after") handle.identity = job.alarm
+          next.delete(key)
+        } else detach(key, release)
       }
-      const job = next.get(key)
-      if (job && retained(handle.identity, job)) {
-        if (job.kind === "after") handle.identity = job.alarm
-        next.delete(key)
-      } else detach(key, release)
-    }
-    planned = state
-    jobs = next
-  }
-
-  const startScopes = (state: S) => {
-    for (const entry of scopedEffects) {
-      if (planned !== state) return
-      if (live.has(entry) || !inFrom(entry.from, state._tag)) continue
-      const { controller } = open(entry, "run")
-      void runActivity(entry.start, entry.catch, state, scope(controller)).catch(report)
+      planned = state
+      jobs = next
     }
   }
 
-  const start = (errors?: unknown[]) => {
+  const start = (_state: S, errors?: unknown[]) => {
     for (const [key, job] of jobs) {
       const handle = open(key, job.kind === "after" ? job.alarm : job.kind)
       const { controller } = handle
+      const send: Scope<E, R>["send"] = (event) =>
+        context.publish({ _tag: "event", event: toTagged(event) }, () => controller.signal.aborted)
       const attach = (dispose: Cleanup | void) => {
         if (!dispose) return
         if (!controller.signal.aborted) handle.cleanup = dispose
@@ -168,8 +122,8 @@ export const reconcile = <S extends Tagged, E extends Tagged, R>(
           }
           case "task":
             void perform(job.request, {
-              scope: invoke(controller),
-              send: (event) => send(controller, event),
+              scope: requestScope(options.deps, controller),
+              send,
             }).catch(report)
             break
           case "after": {
@@ -180,7 +134,7 @@ export const reconcile = <S extends Tagged, E extends Tagged, R>(
                 ms,
                 fire: () => {
                   if (live.get(key) === handle && typeof handle.identity !== "string")
-                    send(controller, handle.identity.event)
+                    send(handle.identity.event)
                 },
               }),
             )
@@ -189,7 +143,7 @@ export const reconcile = <S extends Tagged, E extends Tagged, R>(
       } catch (error) {
         if (job.kind === "after") {
           // Leave only the failed deadline pending. A same-object update
-          // reuses this plan, including the original scoped effect keys.
+          // reuses this plan without restarting successful siblings.
           live.delete(key)
           if (!errors) throw error
           errors.push(error)
@@ -204,8 +158,22 @@ export const reconcile = <S extends Tagged, E extends Tagged, R>(
   const stop = (release: Teardown) => {
     planned = undefined
     jobs.clear()
-    for (const key of live.keys()) detach(key, release)
+    detachAll(release)
   }
 
-  return { plan, startScopes, start, stop }
+  return { plan, start, stop }
 }
+
+const alarms = <S extends Tagged, E extends Tagged, R>(
+  state: S,
+  describe: (state: S, work: Work<E, R>) => void,
+): ReadonlyMap<WorkKey, Alarm<E>> => {
+  const timers = new Map<WorkKey, Alarm<E>>()
+  for (const [key, job] of collect(state, describe)) {
+    if (job.kind === "after") timers.set(key, job.alarm)
+  }
+  return timers
+}
+
+/** Enable keyed jobs and alarms derived from a snapshot. */
+export const work: { bind: typeof bind; alarms: typeof alarms } = { bind, alarms }
