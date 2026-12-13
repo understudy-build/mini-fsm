@@ -583,7 +583,7 @@ Use `invariants` to check snapshots and `transitions` to inspect every attempted
 
 Each `eventually` predicate asks whether **every reachable state has at least one path to the goal**. From `confirming`, cancellation leads to `idle`, so cancellation counts as leaving checkout. This check says nothing about whether payment succeeds. Even an endless retry loop passes if an exit remains possible.
 
-A non-final tag appears in `stuck` if any reachable snapshot with that tag has no path to a different tag. In the [scanner example](tests/core/verify.test.ts#L859-L900), only page 0 accepts `submit`. After `next`, the scanner cycles between pages 1 and 2. Adding `reset` to the sample events gives both pages a path back to page 0. A tag with `to: []` counts as final for this check.
+A non-final tag appears in `stuck` if any reachable snapshot with that tag has no path to a different tag. In the [scanner example](tests/core/verify.test.ts#L797-L838), only page 0 accepts `submit`. After `next`, the scanner cycles between pages 1 and 2. Adding `reset` to the sample events gives both pages a path back to page 0. A tag with `to: []` counts as final for this check.
 
 After a complete search, the verifier follows incoming edges backwards from each goal and from tag exits. Each pass costs O(states + edges). A search cut short by either limit returns `partial` before drawing conclusions about reachability.
 
