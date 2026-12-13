@@ -1,0 +1,230 @@
+import { expect, test } from "vitest"
+
+import { actor, ActorStopped, machine } from "../../src/index.ts"
+import { manualClock } from "../../src/verify.ts"
+
+const fail = (where: string) => {
+  throw new Error(where)
+}
+
+test("Idle teardown detaches the old timer, scoped effect and activity before cleanup reactivates them", () => {
+  const clock = manualClock()
+  const signals: AbortSignal[] = []
+  let closed = 0
+  const m = machine<{ state: { _tag: "waiting" } | { _tag: "done" }; event: never }>()({
+    initial: { _tag: "waiting" },
+    states: {
+      waiting: {
+        to: ["done"],
+        effect: (_, { signal }) => {
+          signals.push(signal)
+        },
+        after: { ms: 5, to: () => ({ _tag: "done" }) },
+      },
+      done: { to: [] },
+    },
+    effect: {
+      watch: {
+        from: ["waiting"],
+        start: (_, { signal }) => {
+          signals.push(signal)
+        },
+      },
+    },
+    work: (s, { run }) => {
+      if (s._tag === "waiting")
+        run("watch", ({ signal }) => {
+          signals.push(signal)
+          return () => {
+            if (++closed !== 1) return
+            clock.advance(5)
+            running.start()
+          }
+        })
+    },
+  })
+  const running = actor(m, { clock })
+  running.subscribe(() => {})()
+  expect(running.get()._tag).toBe("waiting")
+  expect(signals.map((s) => s.aborted)).toEqual([true, true, true, false, false, false])
+  expect(clock.pending).toBe(1)
+  clock.advance(5)
+  expect(running.get()._tag).toBe("done")
+  expect(closed).toBe(2)
+  expect(signals.every((s) => s.aborted)).toBe(true)
+})
+
+test("An abort listener can stop a transition before commit or save", async () => {
+  const m = machine<{ state: { _tag: "open" } | { _tag: "done" }; event: { _tag: "close" } }>()({
+    initial: { _tag: "open" },
+    states: {
+      open: {
+        to: ["done"],
+        on: { close: () => ({ _tag: "done" }) },
+        effect: (_, { signal }) => signal.addEventListener("abort", () => running.stop()),
+      },
+      done: { to: [] },
+    },
+  })
+  const saved: string[] = []
+  const running = actor(m, { slot: { load: () => undefined, save: (s) => saved.push(s._tag) } })
+  running.start()
+  const done = running.waitFor("done")
+  running.send("close")
+  expect(running.get()).toEqual(m.initial)
+  expect(saved).toEqual([])
+  await expect(done).rejects.toBeInstanceOf(ActorStopped)
+})
+
+test("Synchronous faults preserve commit order, sibling delivery and the next activity", () => {
+  const seen: string[] = []
+  const m = machine<{
+    state: { _tag: "open" } | { _tag: "done" }
+    event: { _tag: "finish" }
+    output: { _tag: "log" } | { _tag: "notify" }
+  }>()({
+    initial: { _tag: "open" },
+    states: {
+      open: {
+        to: ["done"],
+        on: {
+          finish: (_, __, emit) => {
+            emit({ _tag: "log" })
+            emit({ _tag: "notify" })
+            return { _tag: "done" }
+          },
+        },
+      },
+      done: {
+        to: [],
+        effect: () => {
+          seen.push("run")
+        },
+      },
+    },
+    work: (s, { run }) => {
+      if (s._tag === "open") {
+        run("a", () => () => fail("close a"))
+        run("b", () => () => fail("close b"))
+      }
+    },
+  })
+  const running = actor(m, {
+    slot: { load: () => undefined, save: () => fail("save") },
+    onStep: () => fail("step"),
+    onOutput: (o) => {
+      if (o._tag === "log") fail("log")
+      seen.push(o._tag)
+    },
+  })
+  running.subscribe((s) => {
+    if (s._tag === "done") fail("listener")
+  })
+  running.subscribe((s) => seen.push(s._tag))
+  expect(() => running.send("finish")).toThrow(
+    expect.objectContaining({
+      name: "AggregateError",
+      errors: ["close a", "close b", "save", "step", "listener", "log"].map(
+        (message) => new Error(message),
+      ),
+    }),
+  )
+  expect(seen).toEqual(["open", "done", "notify", "run"])
+})
+
+test("Stopping from a listener cuts off subsequent listeners and outputs", () => {
+  const m = machine<{
+    state: { _tag: "open" }
+    event: { _tag: "tick" }
+    output: { _tag: "ping" }
+  }>()({
+    initial: { _tag: "open" },
+    states: {
+      open: {
+        to: [],
+        on: {
+          tick: (s, _, emit) => {
+            emit({ _tag: "ping" })
+            return { ...s }
+          },
+        },
+      },
+    },
+  })
+  const seen: string[] = []
+  const running = actor(m, { onOutput: () => seen.push("ping") })
+  running.subscribe(() => {
+    if (seen.length) running.stop()
+  })
+  running.subscribe(() => seen.push("listener"))
+  running.send("tick")
+  expect(seen).toEqual(["listener"])
+  expect(running.stopped).toBe(true)
+})
+
+test("A detached chain retains work across unmount, then goes idle until the next activation", () => {
+  const clock = manualClock()
+  const log: string[] = []
+  const m = machine<{
+    state: { _tag: "idle" } | { _tag: "one" } | { _tag: "two" }
+    event: { _tag: "go" } | { _tag: "finish" }
+  }>()({
+    initial: { _tag: "idle" },
+    states: {
+      idle: {
+        to: ["one"],
+        on: { go: () => ({ _tag: "one" }) },
+        effect: () => {
+          log.push("idle")
+        },
+      },
+      one: { to: ["two"], detached: true, after: { ms: 5, to: () => ({ _tag: "two" }) } },
+      two: { to: ["idle"], detached: true, on: { finish: () => ({ _tag: "idle" }) } },
+    },
+    work: (s, { run, after }) => {
+      if (s._tag === "idle") return
+      run("session", () => {
+        log.push("open")
+        return () => {
+          log.push("close")
+        }
+      })
+      if (s._tag === "two") after("finish", { ms: 5, event: "finish" })
+    },
+  })
+  const running = actor(m, { clock })
+  running.send("go")
+  expect(clock.pending).toBe(0)
+  running.subscribe(() => {})()
+  clock.advance(10)
+  expect(running.get()._tag).toBe("idle")
+  running.send("go")
+  expect(clock.pending).toBe(0)
+  expect(log).toEqual(["open", "close"])
+  running.subscribe(() => {})()
+  running.stop()
+  expect(clock.pending).toBe(0)
+  expect(log).toEqual(["open", "close", "open", "close"])
+})
+
+test("A failed activation rolls back detached ownership", () => {
+  const clock = manualClock()
+  const m = machine<{ state: { _tag: "wait"; ms: number }; event: { _tag: "retry" } }>()({
+    initial: { _tag: "wait", ms: -1 },
+    states: {
+      wait: {
+        to: [],
+        detached: true,
+        on: { retry: (s) => ({ ...s, ms: 1 }) },
+        after: { ms: (s) => s.ms, to: (s) => s },
+      },
+    },
+  })
+  const running = actor(m, { clock })
+  expect(() => running.subscribe(() => {})).toThrow(RangeError)
+  expect(() => running.start()).toThrow(RangeError)
+  running.send("retry")
+  expect(clock.pending).toBe(0)
+  running.start()
+  expect(clock.pending).toBe(1)
+})

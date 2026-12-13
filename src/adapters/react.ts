@@ -7,22 +7,18 @@ import {
   useSyncExternalStore,
 } from "react"
 
+import { createActor } from "../actor.ts"
 import {
-  actor,
+  type ActorMachine,
   type Actor,
   type ActorArgs,
-  type Clock,
-  type DepsInput,
   type EventInput,
-  type InitialInput,
-  type OutputHandler,
   type OutputMeta,
-  type Slot,
   type StepRecord,
   type Tagged,
 } from "../index.ts"
 import { dispatchOutput, resolveDeps } from "../internal.ts"
-import type { ActorMachine } from "../types.ts"
+import type { ActorSettings } from "../types.ts"
 
 const makeSelectedReader = <S>(getRaw: () => S, select: (state: S) => unknown): (() => unknown) => {
   let has = false
@@ -128,16 +124,7 @@ export const useMachine = <
   readonly can: (event: EventInput<Public>) => boolean
   readonly actor: Actor<S, E, O, Public>
 } => {
-  type Opts = {
-    readonly initial?: InitialInput<S>
-    readonly slot?: Slot<S>
-    readonly clock?: Clock
-    readonly maxSteps?: number
-    readonly onError?: (error: unknown) => void
-    readonly deps?: DepsInput<R>
-    readonly onStep?: (record: StepRecord<S, E, O>) => void
-    readonly onOutput?: OutputHandler<O>
-  }
+  type Opts = ActorSettings<S, E, O, R>
   const latest = useRef<Opts | undefined>(options)
   // Runs before every layout effect, so a child's layout effect that sends reaches the new callbacks.
   useInsertionEffect(() => {
@@ -145,27 +132,22 @@ export const useMachine = <
   })
   const [running] = useState(() => {
     const initialOpts: Opts | undefined = options
-    const actorOpts = {
-      initial: initialOpts?.initial,
-      slot: initialOpts?.slot,
-      clock: initialOpts?.clock,
-      maxSteps: initialOpts?.maxSteps,
+    return createActor<S, E, O, R, Public>(fsm, {
+      ...initialOpts,
+      restore: "subscribe",
       onError: (error: unknown) => {
         const handler = latest.current?.onError
         if (!handler) throw error
         handler(error)
       },
-      deps: () => resolveDeps(latest.current?.deps),
+      deps: () => resolveDeps(latest.current?.deps)!,
       onStep: (record: StepRecord<S, E, O>) => latest.current?.onStep?.(record),
       onOutput: (output: O, meta: OutputMeta) => {
         const handler = latest.current?.onOutput
         if (!handler) throw new Error(`Unhandled output "${output._tag}"`)
         dispatchOutput(handler, output, meta)
       },
-    }
-    // `ActorArgs` conditional tuple is checked at the public `useMachine` boundary above.
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    return actor(fsm, ...([actorOpts] as unknown as ActorArgs<S, E, O, R>))
+    })
   })
   const { state, send, can } = useActor(running)
   return { state, send, can, actor: running }

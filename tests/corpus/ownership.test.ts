@@ -132,14 +132,14 @@ test("Late startup still releases its resource and one failed teardown does not 
     onError: (error) => errors.push(error),
   }).start()
   running.send(games("A", "B", "C"))
-  running.stop()
+  expect(() => running.stop()).toThrow(failure)
   running.stop()
   startup.resolve(() => {
     closed.push("C")
   })
   await startup.promise
   expect(closed).toEqual(["A", "B", "C"])
-  expect(errors).toEqual([failure])
+  expect(errors).toEqual([])
 })
 
 // original/events/readers.md. Subscriber lifetime supplies the reference count.

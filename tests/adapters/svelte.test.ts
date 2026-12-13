@@ -98,8 +98,8 @@ const renderCartOnServer = async (persist: Persist) => {
 // `recover: false` makes a mismatch that would remount throw instead.
 test("hydrating a server render keeps its nodes and ends on the saved state", async () => {
   localStorage.setItem("cart", JSON.stringify({ version: 0, state: { _tag: "cart", items: 2 } }))
-  // The server has no storage.
-  document.body.innerHTML = await renderCartOnServer(createPersister(undefined))
+  // The server must skip the incompatible checkpoint even when storage is available.
+  document.body.innerHTML = await renderCartOnServer(createPersister(localStorage, { version: 9 }))
   const rendered = screen.getByRole("paragraph")
   expect(rendered.textContent).toBe("cart: 0 items")
 

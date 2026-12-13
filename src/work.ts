@@ -1,9 +1,15 @@
 import { isTime, schedule } from "./clock.ts"
+import { inFrom, keyChanged, runActivity, type LooseScopedEffect } from "./internal.ts"
 import type { Tagged } from "./match.ts"
-import type { Alarm, Cleanup, Clock, Scope, Start, Work, WorkKey } from "./types.ts"
+import type { Alarm, Cleanup, Clock, InvokeScope, Scope, Start, Work, WorkKey } from "./types.ts"
+
+export type Teardown = { controllers: AbortController[]; cleanups: Cleanup[] }
+
+type Request<E extends Tagged, R> = Parameters<Work<E, R>["task"]>[1]
 
 type Job<E extends Tagged, R> =
-  | { readonly kind: "run" | "task"; readonly start: Start<E, R> }
+  | { readonly kind: "run"; readonly start: Start<E, R> }
+  | { readonly kind: "task"; readonly request: Request<E, R> }
   | { readonly kind: "after"; readonly alarm: Alarm<E> }
 
 // Keep only identity and teardown. Retaining past start closures would pin old snapshots.
@@ -44,19 +50,9 @@ export const collect = <S extends Tagged, E extends Tagged, R>(
       run: (key, start) => add(key, { kind: "run", start }),
       after: (key, alarm) => add(key, { kind: "after", alarm }),
       task: (key, request) =>
-        add(key, {
-          kind: "task",
-          start: async (scope) => {
-            let value
-            try {
-              value = await request.run(scope)
-            } catch (error) {
-              if (!scope.signal.aborted) scope.send(request.fail(error))
-              return
-            }
-            if (!scope.signal.aborted) scope.send(request.done(value))
-          },
-        }),
+        // The result type is private to this pair of run and done callbacks.
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+        add(key, { kind: "task", request: request as Request<E, R> }),
     })
   } finally {
     open = false
@@ -64,113 +60,144 @@ export const collect = <S extends Tagged, E extends Tagged, R>(
   return next
 }
 
-// A plan is built in full before any resource is released. Iteration order decides startup
-// order. Handles, never keys alone, own callbacks across removal and reinsertion.
+const perform = async <E extends Tagged, R>(
+  request: Request<E, R>,
+  { scope, send }: { scope: InvokeScope<R>; send: Scope<E, R>["send"] },
+) => {
+  let value
+  try {
+    value = await request.run(scope)
+  } catch (error) {
+    if (!scope.signal.aborted) send(request.fail(error))
+    return
+  }
+  if (!scope.signal.aborted) send(request.done(value))
+}
+
+// Scoped effects use their compiled entry as a private key. A caller can use the same
+// name for a timer or stream without colliding or exposing scoped effects in alarms().
 export const reconcile = <S extends Tagged, E extends Tagged, R>(
-  describe: (state: S, work: Work<E, R>) => void,
+  {
+    work,
+    scopedEffects,
+  }: {
+    work?: (state: S, work: Work<E, R>) => void
+    scopedEffects: readonly LooseScopedEffect<S, E, R>[]
+  },
   {
     clock,
     scope,
+    invoke,
     send,
     report,
   }: {
     clock: Clock
     send: (controller: AbortController, event: Alarm<E>["event"]) => void
     scope: (controller: AbortController) => Scope<E, R>
+    invoke: (controller: AbortController) => InvokeScope<R>
     report: (error: unknown) => void
   },
 ) => {
-  const live = new Map<WorkKey, Handle<E>>()
+  type Key = WorkKey | LooseScopedEffect<S, E, R>
+  const live = new Map<Key, Handle<E>>()
   let planned: S | undefined
   let jobs = new Map<WorkKey, Job<E, R>>()
 
-  const cleanup = (dispose: Cleanup) => {
-    try {
-      const result = dispose()
-      if (result) void result.catch(report)
-    } catch (error) {
-      report(error)
-    }
+  const open = (key: Key, identity: Handle<E>["identity"]): Handle<E> => {
+    const handle = { controller: new AbortController(), identity }
+    live.set(key, handle)
+    return handle
   }
 
-  const release = (removed: Array<Handle<E>>) => {
-    for (const handle of removed) handle.controller.abort()
-    for (const handle of removed) {
-      if (handle.cleanup) cleanup(handle.cleanup)
-    }
+  const detach = (key: Key, release: Teardown) => {
+    const handle = live.get(key)!
+    live.delete(key)
+    release.controllers.push(handle.controller)
+    if (handle.cleanup) release.cleanups.push(handle.cleanup)
   }
 
-  const plan = (state: S) => {
+  const plan = (state: S, release: Teardown) => {
     if (planned === state) return
-    const next = collect(state, describe)
-    const removed: Array<Handle<E>> = []
+    const next = work ? collect(state, work) : jobs
     for (const [key, handle] of live) {
-      const job = next.get(key)
-      if (job && retained(handle.identity, job)) {
-        // Keep the deadline, but deliver the event described by the latest snapshot.
-        if (job.kind === "after") handle.identity = job.alarm
-        next.delete(key)
+      if (typeof key === "object") {
+        if (!inFrom(key.from, state._tag) || (planned && keyChanged(key.key, planned, state)))
+          detach(key, release)
         continue
       }
-      live.delete(key)
-      removed.push(handle)
+      const job = next.get(key)
+      if (job && retained(handle.identity, job)) {
+        if (job.kind === "after") handle.identity = job.alarm
+        next.delete(key)
+      } else detach(key, release)
     }
     planned = state
     jobs = next
-    release(removed)
+  }
+
+  const startScopes = (state: S) => {
+    for (const entry of scopedEffects) {
+      if (planned !== state) return
+      if (live.has(entry) || !inFrom(entry.from, state._tag)) continue
+      const { controller } = open(entry, "run")
+      void runActivity(entry.start, entry.catch, state, scope(controller)).catch(report)
+    }
   }
 
   const start = () => {
-    // A synchronous send can return to the same state object with a different plan.
-    const pending = jobs
-    for (const [key, job] of pending) {
-      if (jobs !== pending) return
-      pending.delete(key)
-      const controller = new AbortController()
-      const handle: Handle<E> = {
-        controller,
-        identity: job.kind === "after" ? job.alarm : job.kind,
-      }
-      live.set(key, handle)
+    for (const [key, job] of jobs) {
+      jobs.delete(key)
+      const handle = open(key, job.kind === "after" ? job.alarm : job.kind)
+      const { controller } = handle
       const attach = (dispose: Cleanup | void) => {
         if (!dispose) return
-        if (controller.signal.aborted) cleanup(dispose)
-        else handle.cleanup = dispose
-      }
-      const fail = (error: unknown) => {
-        if (!controller.signal.aborted) report(error)
+        if (!controller.signal.aborted) handle.cleanup = dispose
+        else void Promise.resolve(dispose()).catch(report)
       }
       try {
-        if (job.kind !== "after") {
-          const result = job.start({ ...scope(controller), clock })
-          if (typeof result === "function") attach(result)
-          else if (result) void result.then(attach, fail)
-        } else {
-          const { alarm } = job
-          const ms = alarm.at === undefined ? alarm.ms : Math.max(0, alarm.at - clock.now())
-          attach(
-            schedule(clock, {
-              ms,
-              fire: () => {
-                if (live.get(key) === handle && typeof handle.identity !== "string")
-                  send(controller, handle.identity.event)
-              },
-            }),
-          )
+        switch (job.kind) {
+          case "run": {
+            const result = job.start({ ...scope(controller), clock })
+            if (typeof result === "function") attach(result)
+            else if (result)
+              void result
+                .then(attach, (error) => {
+                  if (!controller.signal.aborted) report(error)
+                })
+                .catch(report)
+            break
+          }
+          case "task":
+            void perform(job.request, {
+              scope: invoke(controller),
+              send: (event) => send(controller, event),
+            }).catch(report)
+            break
+          case "after": {
+            const { alarm } = job
+            const ms = alarm.at === undefined ? alarm.ms : Math.max(0, alarm.at - clock.now())
+            attach(
+              schedule(clock, {
+                ms,
+                fire: () => {
+                  if (live.get(key) === handle && typeof handle.identity !== "string")
+                    send(controller, handle.identity.event)
+                },
+              }),
+            )
+          }
         }
       } catch (error) {
-        fail(error)
+        report(error)
       }
     }
   }
 
-  const stop = () => {
+  const stop = (release: Teardown) => {
     planned = undefined
     jobs.clear()
-    const removed = [...live.values()]
-    live.clear()
-    release(removed)
+    for (const key of live.keys()) detach(key, release)
   }
 
-  return { plan, start, stop }
+  return { plan, startScopes, start, stop }
 }

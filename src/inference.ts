@@ -1,8 +1,8 @@
 import type { Tagged, Variant } from "./match.ts"
 import type { EventInput, Graph, MachineSpec, Step } from "./types.ts"
 
-type Overlap<Spec extends MachineSpec> = Spec extends { internal: infer I extends Tagged }
-  ? I["_tag"] & Spec["event"]["_tag"]
+type Overlap<Spec extends MachineSpec> = "internal" extends keyof Spec
+  ? Extract<Spec["internal"], Tagged>["_tag"] & Spec["event"]["_tag"]
   : never
 
 export type DistinctEvents<Spec extends MachineSpec> = [Overlap<Spec>] extends [never]
@@ -26,23 +26,32 @@ export type Returns<S extends Tagged, E extends Tagged, Local, Shared> = {
 
 // Only undefined refuses. A same-tag result may restart its timer or effect.
 // Map the return tag back to the domain variant so literal payloads cannot over-narrow it.
+type TagOutcome<
+  S extends Tagged,
+  O,
+  K extends S["_tag"],
+  Tag extends S["_tag"],
+> = Tag extends S["_tag"]
+  ? [K & Tag] extends [never]
+    ? Extract<Step<Variant<S, Tag>, O>, { _tag: "entered" }>
+    : Exclude<Step<Variant<S, Tag>, O>, { _tag: "ignored" | "refused" }>
+  : never
+
 type Outcome<S extends Tagged, O, K extends S["_tag"], Result> = Result extends (
   ...args: never[]
 ) => infer R
   ? Outcome<S, O, K, R>
   : Result extends S["_tag"]
-    ? Outcome<S, O, K, { readonly _tag: Result }>
+    ? TagOutcome<S, O, K, Result>
     : Result extends {
           readonly _tag: infer Tag extends S["_tag"]
         }
-      ? Tag extends K
-        ? Exclude<Step<Variant<S, Tag>, O>, { _tag: "ignored" | "refused" }>
-        : Extract<Step<Variant<S, Tag>, O>, { _tag: "entered" }>
+      ? TagOutcome<S, O, K, Tag>
       : Result extends undefined
         ? Extract<Step<S, O>, { _tag: "refused" }>
         : Step<S, O>
 
-// Dynamic lists and optional handlers cannot establish that a handler is present.
+// S here is bounded by the current node's graph, including for optional or dynamic handlers.
 type SharedOutcome<S extends Tagged, O, K extends S["_tag"], From, Result> = From extends "*"
   ? Outcome<S, O, K, Result>
   : From extends readonly string[]
@@ -56,7 +65,6 @@ type SharedOutcome<S extends Tagged, O, K extends S["_tag"], From, Result> = Fro
 type ForEvent<
   S extends Tagged,
   O,
-  G extends Graph<S>,
   K extends S["_tag"],
   T extends string,
   Local,
@@ -70,7 +78,7 @@ type ForEvent<
     ? Shared extends Record<T, unknown>
       ? SharedOutcome<S, O, K, F[T], Shared[T]>
       : Step<S, O>
-    : Step<Variant<S, K | G[K][number]>, O>
+    : Step<S, O>
 
 export type Inferred<
   S extends Tagged,
@@ -85,6 +93,14 @@ export type Inferred<
     state: Current,
     event: EventInput<E> & (T | { readonly _tag: T }),
   ) => Current extends S
-    ? ForEvent<S, O, G, Current["_tag"], T, Local[Current["_tag"] & keyof Local], Shared, F>
+    ? ForEvent<
+        Variant<S, Current["_tag"] | G[Current["_tag"]][number]>,
+        O,
+        Current["_tag"],
+        T,
+        Local[Current["_tag"] & keyof Local],
+        Shared,
+        F
+      >
     : never
 }

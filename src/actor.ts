@@ -2,15 +2,12 @@ import { schedule, systemClock } from "./clock.ts"
 import {
   compiledSymbol,
   dispatchOutput,
-  inFrom,
   keyChanged,
   matchesResetOn,
   resolveDelay,
   resolveDeps,
-  runActivity,
   toTagged,
   type CompiledMachine,
-  type CompiledScopedEffect,
 } from "./internal.ts"
 import { match, type Tagged } from "./match.ts"
 import {
@@ -20,11 +17,13 @@ import {
   type ActorArgs,
   type EventInput,
   type ActorMachine,
+  type ActorSettings,
+  type InvokeScope,
   type Scope,
   type StepRecord,
   type Trigger,
 } from "./types.ts"
-import { reconcile } from "./work.ts"
+import { reconcile, type Teardown } from "./work.ts"
 
 const reportAsyncError = (error: unknown) => {
   queueMicrotask(() => {
@@ -32,10 +31,20 @@ const reportAsyncError = (error: unknown) => {
   })
 }
 
-type ActivityState =
-  | undefined
-  | "settled"
-  | { readonly controller: AbortController; readonly detach: boolean }
+const attempt = (errors: unknown[], action: () => void) => {
+  try {
+    action()
+  } catch (error) {
+    errors.push(error)
+  }
+}
+
+const raise = (errors: unknown[]) => {
+  if (errors.length === 1) throw errors[0]
+  if (errors.length) throw new AggregateError(errors, "Multiple actor callbacks failed")
+}
+
+const teardown = (): Teardown => ({ controllers: [], cleanups: [] })
 
 type TimerState =
   | undefined
@@ -54,12 +63,7 @@ type Waiter<S extends Tagged, E extends Tagged, O extends Tagged> = {
   readonly cleanup: (() => void) | undefined
 }
 
-/**
- * Unless pinned with start(), the first subscriber starts the current
- * state's work, and the last unsubscribe clears timers and aborts activities (unless an `invoke`
- * sets `abortOnUnsubscribe: false`, in which case that single invoke finishes and commits without
- * starting subsequent work). Actor creation starts no work.
- */
+/** Creation is inert. A start or subscription activates effects. Only stop is terminal. */
 export const actor = <
   S extends Tagged,
   E extends Tagged,
@@ -70,6 +74,21 @@ export const actor = <
   fsm: ActorMachine<S, E, O, R, Public>,
   ...[options]: ActorArgs<S, E, O, R>
 ): Actor<S, E, O, Public> => {
+  return createActor(fsm, { ...options, restore: "now" })
+}
+
+// React and Svelte read the initial snapshot during SSR. Neither subscribes until
+// the client takes over, even in a server environment that also provides window.
+export const createActor = <
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = never,
+  R = never,
+  Public extends E = E,
+>(
+  fsm: ActorMachine<S, E, O, R, Public>,
+  options: ActorSettings<S, E, O, R> & { restore: "now" | "subscribe" },
+): Actor<S, E, O, Public> => {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   const meta = (fsm as unknown as { readonly [compiledSymbol]?: CompiledMachine<S, E, O, R> })[
     compiledSymbol
@@ -77,87 +96,79 @@ export const actor = <
   if (!meta) {
     throw new Error("Expected a Machine created by `machine()`")
   }
-  const clock = options?.clock ?? systemClock
-  const maxSteps = options?.maxSteps ?? 10_000
+  const clock = options.clock ?? systemClock
+  const maxSteps = options.maxSteps ?? 10_000
   if (maxSteps !== Infinity && (!Number.isSafeInteger(maxSteps) || maxSteps < 1)) {
     throw new RangeError("maxSteps must be a positive integer or Infinity")
   }
   const report = (error: unknown) => {
     try {
-      if (options?.onError) options.onError(error)
+      if (options.onError) options.onError(error)
       else reportAsyncError(error)
     } catch (failure) {
       reportAsyncError(failure)
     }
   }
-  const slot = options?.slot
-  const onStep = options?.onStep
-  const onOutput = options?.onOutput
-  const depsInput = options?.deps
+  const slot = options.slot
+  const onStep = options.onStep
+  const onOutput = options.onOutput
+  const depsInput = options.deps
   let resolvedInitial: S | undefined
   const getInitial = (): S => {
     if (resolvedInitial === undefined) {
-      const init = options?.initial
+      const init = options.initial
       resolvedInitial = toTagged<S>(typeof init === "function" ? init() : (init ?? fsm.initial))
     }
     return resolvedInitial
   }
 
-  let state = slot?.load() ?? getInitial()
+  let pendingSlot = options.restore === "subscribe" ? slot : undefined
+  let state = (pendingSlot ? undefined : slot?.load()) ?? getInitial()
+  const restore = () => {
+    if (!pendingSlot || stopped) return
+    state = pendingSlot.load() ?? state
+    pendingSlot = undefined
+  }
   let pinned = false
   // Invalidate all senders together before the first synchronous abort callback.
   let lifetime = 0
-  let activity: ActivityState
-  const scopedEffects = new Map<string, AbortController>()
+  let stopped = false
+  let draining = false
+  let effectsActive = false
+  let activity: AbortController | "settled" | undefined
   let timer: TimerState
   const listeners = new Set<(state: S) => void>()
   const waiters = new Set<Waiter<S, E, O>>()
   const queue: Array<QueueItem<E>> = []
-  let cursor = 0
-
-  const active = () => pinned || listeners.size > 0
   const nodeFor = (s: S) => meta.states[s._tag]
+  const observed = () => pinned || listeners.size > 0
+  const active = (s: S) =>
+    !stopped && (observed() || (effectsActive && nodeFor(s)?.detached === true))
 
-  const clearTimer = () => {
+  const detachTimer = (batch: Teardown) => {
     if (timer && timer !== "fired") {
       timer.token.cancelled = true
-      timer.cancel()
+      batch.cleanups.push(timer.cancel)
     }
     timer = undefined
   }
 
-  const leaveActivity = (force: boolean) => {
-    if (activity === undefined) return
-    if (activity === "settled") {
-      activity = undefined
-      return
-    }
-    if (!force && activity.detach) return
-    const controller = activity.controller
+  const detachActivity = (batch: Teardown) => {
+    if (activity && activity !== "settled") batch.controllers.push(activity)
     activity = undefined
-    controller.abort()
   }
 
-  const leaveScopedEffects = (prev?: S, next?: S) => {
-    const toAbort: Array<AbortController> = []
-    for (const entry of meta.scopedEffects) {
-      const controller = scopedEffects.get(entry.name)
-      if (!controller) continue
-      if (
-        next !== undefined &&
-        inFrom(entry.from, next._tag) &&
-        !(prev !== undefined && keyChanged(entry.key, prev, next))
-      ) {
-        continue
-      }
-      scopedEffects.delete(entry.name)
-      toAbort.push(controller)
-    }
-    for (const controller of toAbort) controller.abort()
+  const release = (batch: Teardown, errors: unknown[]) => {
+    for (const controller of batch.controllers) attempt(errors, () => controller.abort())
+    for (const dispose of batch.cleanups)
+      attempt(errors, () => {
+        const result = dispose()
+        if (result) void result.catch(report)
+      })
   }
 
   const deliver = (controller: AbortController, input: EventInput<E>) => {
-    if (controller.signal.aborted) return
+    if (stopped || controller.signal.aborted) return
     try {
       enqueue({ _tag: "event", event: toTagged(input) }, () => controller.signal.aborted)
     } catch (error) {
@@ -180,30 +191,55 @@ export const actor = <
     ) as Scope<E, R>
   }
 
+  const invokeScope = (controller: AbortController): InvokeScope<R> => {
+    const deps = resolveDeps(depsInput)
+    const { signal } = controller
+    // The dependency type and its presence are checked by ActorArgs.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    return (deps === undefined ? { signal } : { signal, deps }) as InvokeScope<R>
+  }
+
   const work =
-    meta.work &&
-    reconcile(meta.work, {
-      clock,
-      report,
-      send: deliver,
-      scope: (controller) => makeEffectScope(controller, resolveDeps(depsInput)),
-    })
+    meta.work || meta.scopedEffects.length
+      ? reconcile(meta, {
+          clock,
+          report,
+          send: deliver,
+          scope: (controller) => makeEffectScope(controller, resolveDeps(depsInput)),
+          invoke: invokeScope,
+        })
+      : undefined
+
+  // Detach every handle before the first abort, since callbacks may subscribe again.
+  const detachAll = (batch: Teardown) => {
+    effectsActive = false
+    lifetime++
+    detachTimer(batch)
+    detachActivity(batch)
+    work?.stop(batch)
+  }
+
+  const cleanupIdle = () => {
+    if (!effectsActive || active(state)) return
+    const errors: unknown[] = []
+    const batch = teardown()
+    detachAll(batch)
+    release(batch, errors)
+    raise(errors)
+  }
 
   const startActivity = () => {
     const node = nodeFor(state)
     if (!node?.invoke && !node?.effect) return
     const controller = new AbortController()
     const isAborted = () => controller.signal.aborted
-    const deps = resolveDeps(depsInput)
+    activity = controller
     if (node.invoke) {
       const inv = node.invoke
-      const handle = { controller, detach: inv.abortOnUnsubscribe === false }
-      activity = handle
-      const scope =
-        deps !== undefined ? { deps, signal: controller.signal } : { signal: controller.signal }
+      const scope = invokeScope(controller)
       const settle = (trigger: Trigger<E>) => {
-        if (controller.signal.aborted) return
-        if (activity === handle) activity = "settled"
+        if (stopped || controller.signal.aborted) return
+        if (activity === controller) activity = "settled"
         try {
           enqueue(trigger, isAborted)
         } catch (error) {
@@ -222,20 +258,7 @@ export const actor = <
       )
       return
     }
-    activity = { controller, detach: false }
-    void fsm.effect(state, makeEffectScope(controller, deps)).catch(report)
-  }
-
-  const startScopedEffect = (entry: CompiledScopedEffect<S, E, R>) => {
-    const controller = new AbortController()
-    scopedEffects.set(entry.name, controller)
-    const deps = resolveDeps(depsInput)
-    const scope = makeEffectScope(controller, deps) as {
-      readonly deps?: R
-      readonly send: (event: EventInput<E>) => void
-      readonly signal: AbortSignal
-    }
-    void runActivity(entry.start, entry.catch, state, scope).catch(report)
+    void fsm.effect(state, makeEffectScope(controller, resolveDeps(depsInput))).catch(report)
   }
 
   const startTimer = (ms: number) => {
@@ -253,22 +276,29 @@ export const actor = <
     timer = { cancel, token }
   }
 
-  const ensureStarted = () => {
-    if (!active()) return
-    const snapshot = state
-    const after = timer === undefined ? nodeFor(snapshot)?.after : undefined
-    // Validate the entire plan before starting any work.
-    const delay = after ? resolveDelay(after, snapshot) : undefined
-    work?.plan(snapshot)
-    if (activity === undefined) startActivity()
-    for (const entry of meta.scopedEffects) {
-      if (!active() || state !== snapshot) return
-      if (!inFrom(entry.from, snapshot._tag) || scopedEffects.has(entry.name)) continue
-      startScopedEffect(entry)
+  const prepare = (next: S, batch: Teardown) => {
+    const after = nodeFor(next)?.after
+    const delay = after && resolveDelay(after, next)
+    work?.plan(next, batch)
+    return { delay }
+  }
+
+  const ensureStarted = (plan?: ReturnType<typeof prepare>) => {
+    if (!active(state)) return
+    if (!plan) {
+      if (effectsActive) return
+      plan = prepare(state, teardown())
+    } else if (!effectsActive) {
+      // A listener can unsubscribe and subscribe again during the commit.
+      work?.plan(state, teardown())
     }
-    if (!active() || state !== snapshot) return
-    if (timer === undefined && delay !== undefined) startTimer(delay)
-    work?.start()
+    effectsActive = true
+    if (activity === undefined) startActivity()
+    if (!effectsActive) return
+    work?.startScopes(state)
+    if (!effectsActive) return
+    if (timer === undefined && plan.delay !== undefined) startTimer(plan.delay)
+    if (effectsActive) work?.start()
   }
 
   const notifyWaiters = (pending: ReadonlyArray<Waiter<S, E, O>>, record: StepRecord<S, E, O>) => {
@@ -291,32 +321,10 @@ export const actor = <
     }
   }
 
-  const emitOutputs = (outputs: ReadonlyArray<O>) => {
-    if (!onOutput) return
-    for (const output of outputs) {
-      dispatchOutput(onOutput, output, { subscribed: listeners.size > 0 })
-    }
-  }
-
-  const cleanupIdle = () => {
-    if (!active()) {
-      lifetime++
-      work?.stop()
-      clearTimer()
-      leaveActivity(false)
-      leaveScopedEffects()
-    }
-  }
-
-  // Leave, commit, save, observe, notify, run outputs, notify waiters, then start: listeners never
-  // see a state its activity has not settled into, outputs see the committed state, and an activity
-  // never starts for a state listeners have not seen.
-  const runStep = (trigger: Trigger<E>) => {
-    // Until dequeue, an earlier event can still cancel a fired timer by its token.
+  const runStep = (trigger: Trigger<E>, errors: unknown[]) => {
     if (trigger._tag === "after") timer = "fired"
     const pendingWaiters = [...waiters]
     const prev = state
-    const prevNode = nodeFor(prev)
     const result = match(trigger, {
       event: ({ event }) => fsm.transition(prev, event),
       done: ({ result: value }) => fsm.done(prev, value),
@@ -324,102 +332,115 @@ export const actor = <
       after: () => fsm.after(prev),
     })
     const record: StepRecord<S, E, O> = { prev, trigger, step: result }
-    if ("state" in result && active()) {
-      const after = nodeFor(result.state)?.after
-      if (after) resolveDelay(after, result.state)
-      work?.plan(result.state)
-    }
-
-    try {
-      if (result._tag === "ignored") {
-        onStep?.(record)
-        return
-      }
-      if (result._tag === "refused") {
-        onStep?.(record)
-        emitOutputs(result.outputs)
-        return
-      }
-
+    let plan: ReturnType<typeof prepare> | undefined
+    let pending: Array<(state: S) => void> = []
+    if ("state" in result) {
       const next = result.state
-      if (next._tag !== prev._tag || trigger._tag !== "event") {
-        leaveActivity(true)
-        clearTimer()
-      } else {
-        const eventTag = trigger.event._tag
-        if (
-          matchesResetOn(prevNode?.invoke?.resetOn, eventTag) ||
-          keyChanged(prevNode?.invoke?.key, prev, next) ||
-          matchesResetOn(prevNode?.effect?.resetOn, eventTag) ||
-          keyChanged(prevNode?.effect?.key, prev, next)
-        ) {
-          leaveActivity(true)
-        }
-        if (
-          prevNode?.after &&
-          (matchesResetOn(prevNode.after.resetOn, eventTag) ||
-            keyChanged(prevNode.after.key, prev, next) ||
-            resolveDelay(prevNode.after, next) === undefined)
-        ) {
-          clearTimer()
-        }
-      }
-      leaveScopedEffects(prev, next)
+      const batch = teardown()
+      if (active(next)) {
+        const node = nodeFor(prev)
+        const restart = next._tag !== prev._tag || trigger._tag !== "event"
+        const resetActivity =
+          restart ||
+          matchesResetOn(node?.invoke?.resetOn, trigger.event._tag) ||
+          keyChanged(node?.invoke?.key, prev, next) ||
+          matchesResetOn(node?.effect?.resetOn, trigger.event._tag) ||
+          keyChanged(node?.effect?.key, prev, next)
+        const resetTimer =
+          restart ||
+          matchesResetOn(node?.after?.resetOn, trigger.event._tag) ||
+          keyChanged(node?.after?.key, prev, next)
+        plan = prepare(next, batch)
+        if (resetActivity) detachActivity(batch)
+        if (resetTimer || plan.delay === undefined) detachTimer(batch)
+      } else if (effectsActive) detachAll(batch)
+      release(batch, errors)
+      if (stopped) return
 
       state = next
-      // An observer registered mid-dispatch already received its synchronous snapshot.
-      const pending = [...listeners]
-      slot?.save(state)
-      onStep?.(record)
-      for (const listener of pending) if (listeners.has(listener)) listener(state)
-      emitOutputs(result.outputs)
-    } finally {
-      notifyWaiters(pendingWaiters, record)
-      ensureStarted()
+      pending = [...listeners]
+      if (slot) attempt(errors, () => slot.save(next))
     }
+    if (!stopped && onStep) attempt(errors, () => onStep(record))
+    for (const listener of pending) {
+      if (stopped) return
+      if (listeners.has(listener)) attempt(errors, () => listener(state))
+    }
+    if (onOutput && "outputs" in result) {
+      for (const output of result.outputs) {
+        if (stopped) return
+        attempt(errors, () => dispatchOutput(onOutput, output, { subscribed: listeners.size > 0 }))
+      }
+    }
+    if (!stopped) notifyWaiters(pendingWaiters, record)
+    if (!stopped) ensureStarted(plan)
   }
 
-  // Run to completion: a send from inside an activity, listener, or output waits for the current
-  // step. Checks `stale` again on dequeue so late queued work drops.
-  const enqueue = (trigger: Trigger<E>, stale?: () => boolean) => {
-    queue.push(stale ? { trigger, stale } : { trigger })
-    if (queue.length > 1) return
+  // Startup shares the same drain as normal transitions. A synchronous send waits
+  // until the activity has handed back its cleanup and all siblings have started.
+  const drain = () => {
+    if (draining || stopped) return
+    draining = true
+    const errors: unknown[] = []
     try {
+      if (!queue.length) ensureStarted()
       let steps = 0
-      while (cursor < queue.length) {
-        const { trigger: next, stale: dropped } = queue[cursor++]!
-        if (dropped?.()) continue
+      for (let cursor = 0; cursor < queue.length; cursor++) {
+        const { trigger: next, stale } = queue[cursor]!
+        if (stale?.()) continue
         if (++steps > maxSteps) {
           throw new StepLimit(maxSteps, {
             state: state._tag,
             trigger: next._tag === "event" ? next.event._tag : next._tag,
           })
         }
-        runStep(next)
+        runStep(next, errors)
       }
+    } catch (error) {
+      errors.push(error)
     } finally {
-      cursor = 0
+      draining = false
       queue.length = 0
+    }
+    raise(errors)
+  }
+
+  const enqueue = (trigger: Trigger<E>, stale?: () => boolean) => {
+    if (stopped) return
+    queue.push(stale ? { trigger, stale } : { trigger })
+    drain()
+  }
+
+  const send = (input: EventInput<Public>) => {
+    restore()
+    enqueue({ _tag: "event", event: toTagged<Public>(input) })
+  }
+
+  const activate = (undo: () => void, initial?: (state: S) => void) => {
+    const wasActive = effectsActive
+    try {
+      restore()
+      initial?.(state)
+      drain()
+    } catch (error) {
+      undo()
+      const errors = [error]
+      if (!wasActive && !observed() && effectsActive) {
+        const batch = teardown()
+        detachAll(batch)
+        release(batch, errors)
+      }
+      raise(errors)
     }
   }
 
-  const send = (input: EventInput<Public>) =>
-    enqueue({ _tag: "event", event: toTagged<Public>(input) })
-
   const subscribe = (listener: (state: S) => void) => {
+    if (stopped) return () => {}
     const entry = (next: S) => listener(next)
     listeners.add(entry)
-    try {
-      entry(state)
-      if (queue.length === 0) ensureStarted()
-    } catch (error) {
-      listeners.delete(entry)
-      cleanupIdle()
-      throw error
-    }
+    activate(() => listeners.delete(entry), entry)
     return () => {
-      listeners.delete(entry)
-      cleanupIdle()
+      if (listeners.delete(entry)) cleanupIdle()
     }
   }
 
@@ -427,6 +448,7 @@ export const actor = <
     predicate: (record: StepRecord<S, E, O>) => boolean,
     waitOptions?: { readonly signal?: AbortSignal },
   ): Promise<StepRecord<S, E, O>> => {
+    if (stopped) return Promise.reject(new ActorStopped())
     const signal = waitOptions?.signal
     if (signal?.aborted) return Promise.reject(signal.reason)
     return new Promise<StepRecord<S, E, O>>((resolve, reject) => {
@@ -446,28 +468,22 @@ export const actor = <
   }) as Actor<S, E, O, Public>["waitForStep"]
 
   const stop = () => {
+    if (stopped) return
+    stopped = true
     pinned = false
-    lifetime++
     listeners.clear()
-    // Keep the drain lock while dropping queued follow-up steps.
-    queue.length = cursor
-    clearTimer()
-    // Snapshot and clear handles and waiters before invoking any abort/reject callbacks.
-    const toAbort: Array<AbortController> = []
-    if (activity && activity !== "settled") {
-      toAbort.push(activity.controller)
-    }
-    activity = undefined
-    for (const controller of scopedEffects.values()) toAbort.push(controller)
-    scopedEffects.clear()
-    const pendingWaiters = [...waiters]
+    queue.length = 0
+    const pending = [...waiters]
     waiters.clear()
-    work?.stop()
-    for (const controller of toAbort) controller.abort()
-    for (const waiter of pendingWaiters) {
-      waiter.cleanup?.()
+    const batch = teardown()
+    const errors: unknown[] = []
+    detachAll(batch)
+    release(batch, errors)
+    for (const waiter of pending) {
+      if (waiter.cleanup) attempt(errors, waiter.cleanup)
       waiter.reject(new ActorStopped())
     }
+    raise(errors)
   }
 
   // The matcher overloads narrow the state for a tag, a tag list, or a type guard.
@@ -476,6 +492,7 @@ export const actor = <
     matcher: S["_tag"] | ReadonlyArray<S["_tag"]> | ((state: S) => boolean),
     waitOptions?: { readonly signal?: AbortSignal },
   ): Promise<S> => {
+    if (stopped) throw new ActorStopped()
     waitOptions?.signal?.throwIfAborted()
     const check: (s: S) => boolean =
       typeof matcher === "function"
@@ -493,18 +510,15 @@ export const actor = <
   }) as Actor<S, E, O, Public>["waitFor"]
 
   const running: Actor<S, E, O, Public> = {
+    get stopped() {
+      return stopped
+    },
     start: () => {
-      if (!pinned) {
+      if (!stopped && !pinned) {
         pinned = true
-        if (queue.length === 0) {
-          try {
-            ensureStarted()
-          } catch (error) {
-            pinned = false
-            cleanupIdle()
-            throw error
-          }
-        }
+        activate(() => {
+          pinned = false
+        })
       }
       return running
     },
@@ -513,7 +527,7 @@ export const actor = <
     },
     get: () => state,
     send,
-    can: (event, at) => fsm.can(at ?? state, toTagged<Public>(event)),
+    can: (event, at) => !stopped && fsm.can(at ?? state, toTagged<Public>(event)),
     subscribe,
     waitFor,
     waitForStep,

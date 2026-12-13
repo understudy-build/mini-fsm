@@ -287,7 +287,7 @@ test("debounced auto-save queue: `after.resetOn` debounces identical edits witho
   stop()
 })
 
-test("`abortOnUnsubscribe: false` lets an active invoke settle and emit after unmount without starting chained invokes", async () => {
+test("`detached: true` lets an active invoke settle and emit after unmount without starting chained invokes", async () => {
   type Save =
     | { readonly _tag: "idle" }
     | { readonly _tag: "saving"; readonly n: number }
@@ -308,9 +308,9 @@ test("`abortOnUnsubscribe: false` lets an active invoke settle and emit after un
       idle: { to: ["saving"], on: { save: () => ({ _tag: "saving", n: 1 }) } },
       saving: {
         to: "chaining",
+        detached: true,
         invoke: (task) =>
           task({
-            abortOnUnsubscribe: false,
             run: (_, { signal }) => {
               signals.push(signal)
               return first.promise
@@ -363,7 +363,7 @@ test("`abortOnUnsubscribe: false` lets an active invoke settle and emit after un
   expect(chainStarts).toBe(0)
 })
 
-test("`actor.stop()` aborts even `abortOnUnsubscribe: false` invokes", async () => {
+test("`actor.stop()` aborts even `detached: true` invokes", async () => {
   const p = Promise.withResolvers<void>()
   let captured: AbortSignal | undefined
   const m = machine<{
@@ -374,9 +374,9 @@ test("`actor.stop()` aborts even `abortOnUnsubscribe: false` invokes", async () 
     states: {
       saving: {
         to: "done",
+        detached: true,
         invoke: (task) =>
           task({
-            abortOnUnsubscribe: false,
             run: (_, { signal }) => {
               captured = signal
               return p.promise
@@ -1042,7 +1042,7 @@ test("pure `done`/`fail` enforce `to`, `settle` isolates listener throws, and no
   })
 })
 
-test("detached `abortOnUnsubscribe: false` invoke settles `waitFor` and passes `{ subscribed: false }` to `onOutput`", async () => {
+test("detached `detached: true` invoke settles `waitFor` and passes `{ subscribed: false }` to `onOutput`", async () => {
   const deferred = Promise.withResolvers<string>()
   const metas: Array<boolean> = []
   const m = machine<{
@@ -1055,9 +1055,9 @@ test("detached `abortOnUnsubscribe: false` invoke settles `waitFor` and passes `
       idle: { to: ["saving"], on: { save: () => ({ _tag: "saving" }) } },
       saving: {
         to: "saved",
+        detached: true,
         invoke: (task) =>
           task({
-            abortOnUnsubscribe: false,
             run: () => deferred.promise,
             done: (_, id, emit) => {
               emit({ _tag: "done", id })
@@ -1250,7 +1250,7 @@ test("scoped `effect` handles synchronous `send`/`stop` in `start` and shares `c
         from: ["a"],
         start: (_, { send }) => {
           started.push("first")
-          // Synchronously leaves `a` before `second` starts: `second` must NOT start.
+          // The queued event runs after both siblings start.
           send("go")
         },
       },
@@ -1280,7 +1280,7 @@ test("scoped `effect` handles synchronous `send`/`stop` in `start` and shares `c
   const unsub = running.subscribe(() => {})
   const failedState = await failedP
 
-  expect(started).toEqual(["first"])
+  expect(started).toEqual(["first", "second"])
   expect(failedState).toEqual({ _tag: "failed", msg: "scoped boom" })
   expect(running.get()).toEqual({ _tag: "failed", msg: "scoped boom" })
   unsub()

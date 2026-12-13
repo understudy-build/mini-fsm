@@ -11,6 +11,8 @@ export {
   type Clock,
   type ActorArgs,
   type ActorOptions,
+  type ActorMachine,
+  type Start,
   type AfterConfig,
   type BareEventTag,
   type BareTag,

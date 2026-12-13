@@ -729,90 +729,56 @@ test("`waitForStep` still settles when a listener or `onOutput` throws", async (
   expect((await settled).step._tag).toBe("entered")
 })
 
-test("`stop()` preserves drain lock against reentrant `send()`, snapshots waiters before abort callbacks, and resumes on `subscribe`", async () => {
-  type S = { readonly _tag: "a" } | { readonly _tag: "b" } | { readonly _tag: "c" }
-  type E = { readonly _tag: "go" } | { readonly _tag: "more" }
-  type O = { readonly _tag: "o1" } | { readonly _tag: "o2" }
-
-  const m = machine<{ state: S; event: E; output: O }>()({
-    initial: "a",
+test("stopping from an output cancels delivery and rejects all waits, including during abort", async () => {
+  const events: string[] = []
+  const m = machine<{
+    state: { _tag: "live"; n: number }
+    event: { _tag: "tick" }
+    output: { _tag: "first" } | { _tag: "second" }
+  }>()({
+    initial: { _tag: "live", n: 0 },
     states: {
-      a: {
-        to: "b",
+      live: {
+        to: [],
         on: {
-          go: (_, __, emit) => {
-            emit("o1")
-            emit("o2")
-            return "b"
+          tick: (s, _, emit) => {
+            emit({ _tag: "first" })
+            emit({ _tag: "second" })
+            return { ...s, n: s.n + 1 }
           },
         },
-      },
-      b: { to: "c", on: { more: "c" } },
-      c: {},
-    },
-  })
-
-  // 1. Calling `stop()` + `send("more")` inside output 1 must NOT recursively run `b -> c` before output 2 sees `b`.
-  const observedStates: Array<S["_tag"]> = []
-  const running = actor(m, {
-    onOutput: {
-      o1: () => {
-        observedStates.push(running.get()._tag)
-        running.stop()
-        running.send("more")
-      },
-      o2: () => {
-        observedStates.push(running.get()._tag)
-      },
-    },
-  })
-  running.send("go")
-  expect(observedStates).toEqual(["b", "b"])
-  expect(running.get()).toEqual({ _tag: "c" })
-
-  // 2. Abort callbacks run AFTER waiters are snapshotted & cleared, so an abort callback cannot
-  //    settle an old waiter or have a newly registered waiter rejected by the old `stop()`.
-  let starts = 0
-  let freshWaiter: Promise<StepRecord<S, E>> | undefined
-  const m2 = machine<{ state: S; event: E }>()({
-    initial: "a",
-    states: {
-      a: {
-        to: "b",
-        on: { go: "b" },
         effect: (_, { signal }) => {
-          starts += 1
           signal.addEventListener("abort", () => {
-            // Registering a new waiter inside abort must NOT be rejected by the current `stop()`.
-            if (!freshWaiter) {
-              freshWaiter = running2.waitForStep((r) => r.step._tag === "entered")
-            }
+            duringAbort = running.waitForStep(() => true)
           })
         },
       },
-      b: { to: "c", on: { more: "c" } },
-      c: {},
     },
   })
-
-  const running2 = actor(m2)
-  const unsub = running2.subscribe(() => {})
-  expect(starts).toBe(1)
-
-  const oldWaiter = running2.waitForStep(() => true)
-  running2.stop()
-
-  await expect(oldWaiter).rejects.toBeInstanceOf(ActorStopped)
-  expect(freshWaiter).toBeDefined()
-
-  // Restartable: subscribing after `stop()` starts the activity again from current state,
-  // and `freshWaiter` resolves on the next step.
-  const unsub2 = running2.subscribe(() => {})
-  expect(starts).toBe(2)
-  running2.send("go")
-  expect((await freshWaiter!).step._tag).toBe("entered")
-  unsub()
-  unsub2()
+  let duringAbort: Promise<unknown> | undefined
+  const running = actor(m, {
+    onOutput: ({ _tag }) => {
+      events.push(_tag)
+      running.send("tick")
+      running.stop()
+    },
+  })
+  running.start()
+  const pending = running.waitForStep(() => true)
+  running.send("tick")
+  running.start().subscribe(() => events.push("subscriber"))
+  running.send("tick")
+  expect(running.stopped).toBe(true)
+  expect(running.can("tick")).toBe(false)
+  expect(events).toEqual(["first"])
+  expect(running.get().n).toBe(1)
+  await Promise.all(
+    [pending, duringAbort, running.waitForStep(() => true), running.waitFor("live")].map(
+      async (wait) => {
+        await expect(wait).rejects.toBeInstanceOf(ActorStopped)
+      },
+    ),
+  )
 })
 
 test("subscribing inside a `waitForStep` predicate on `ignored` or `refused` starts pending activities via `finally`", async () => {

@@ -21,7 +21,7 @@ const counter = (work: (s: Counter, plan: Work<Event>) => undefined) =>
     work,
   })
 
-test("A pinned actor shares a single lifetime with later subscribers and restarts after stop", () => {
+test("A pinned actor shares a single lifetime with later subscribers and stops permanently", () => {
   const observed: string[] = []
   const m = counter((_, { run }) =>
     run("feed", () => {
@@ -39,7 +39,7 @@ test("A pinned actor shares a single lifetime with later subscribers and restart
   running.stop()
   running.start()
   running.stop()
-  expect(observed).toEqual(["started", "closed", "started", "closed"])
+  expect(observed).toEqual(["started", "closed"])
 })
 
 test("Removing a key drops the event already queued behind its replacement", () => {
@@ -239,7 +239,7 @@ test("An invalid state delay leaves the previous snapshot, its resources and its
   running.stop()
 })
 
-test("Synchronous startup can leave and return to the same snapshot without starting siblings twice", () => {
+test("Synchronous startup can leave and return to the same snapshot with one stream per visit", () => {
   const home = { _tag: "home" } as const
   const calls: string[] = []
   const m = machine<{
@@ -270,7 +270,7 @@ test("Synchronous startup can leave and return to the same snapshot without star
   })
   const running = actor(m).start()
   running.stop()
-  expect(calls).toEqual(["enter", "enter", "start", "stop"])
+  expect(calls).toEqual(["enter", "start", "stop", "enter", "start", "stop"])
 })
 
 test("An already aborted wait rejects even if the actor already has the requested state", async () => {
@@ -291,4 +291,72 @@ test("Timing and drain budgets reject non-progressing numeric inputs", () => {
   expect(() => manualClock().advance(Number.MAX_VALUE)).toThrow(RangeError)
   const m = counter((_, { after }) => after("bad", { ms: Number.MAX_VALUE, event: "tick" }))
   expect(() => actor(m).start()).toThrow(RangeError)
+})
+
+test("Only a live synchronous work projection can declare jobs with finite keys", () => {
+  let late: Work<Event>["run"] | undefined
+  const m = counter((state, { run }) => {
+    late = run
+    if (state.n) run(Infinity, () => {})
+  })
+  const running = actor(m).start()
+  expect(() => late?.("late", () => {})).toThrow(/synchronously/)
+  expect(() => running.send("tick")).toThrow(/finite number/)
+  expect(running.get().n).toBe(0)
+})
+
+test("Tasks receive only the invoke scope, even when the actor owns a clock", async () => {
+  const shape = Promise.withResolvers<string[]>()
+  const m = counter((_, { task }) =>
+    task("one", {
+      run: async (scope) => shape.resolve(Object.keys(scope)),
+      done: () => "tick",
+      fail: () => "replace",
+    }),
+  )
+  const running = actor(m, { clock: manualClock() }).start()
+  expect(await shape.promise).toEqual(["signal"])
+  running.stop()
+})
+
+test("A synchronous send during startup cannot mask a thrown error or outrun cleanup", () => {
+  const calls: string[] = []
+  const error = new Error("bad subscription")
+  const errors: unknown[] = []
+  const m = counter(({ generation }, { run }) => {
+    if (generation === 1) {
+      run("broken", ({ send }) => {
+        send("replace")
+        throw error
+      })
+      run("original", () => () => {
+        calls.push("released")
+      })
+    } else
+      run("replacement", () => {
+        calls.push("replaced")
+      })
+  })
+  const running = actor(m, { onError: (e) => errors.push(e) })
+  const off = running.subscribe(() => {})
+  expect(errors).toEqual([error])
+  expect(calls).toEqual(["released", "replaced"])
+  off()
+})
+
+test("The manual clock rejects recursion and bounds zero-delay feedback without losing due work", () => {
+  const clock = manualClock()
+  clock.schedule(1, () => clock.advance(2))
+  expect(() => clock.advance(3)).toThrow(/own callback/)
+  expect(clock.now()).toBe(1)
+  let count = 0
+  const again = () => {
+    if (++count <= 10_000) clock.schedule(0, again)
+  }
+  clock.schedule(0, again)
+  expect(() => clock.advance(1)).toThrow(/10,000/)
+  expect(count).toBe(10_000)
+  clock.advance(1)
+  expect(count).toBe(10_001)
+  expect(clock.now()).toBe(2)
 })

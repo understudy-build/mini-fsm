@@ -75,3 +75,43 @@ machine<{ state: { _tag: "idle" }; event: Command; internal: Message }>()({
     })
   },
 })
+
+machine<{ state: { _tag: "idle" }; event: Command; internal?: Command }>()(
+  // @ts-expect-error optional internal events must also be disjoint
+  { initial: { _tag: "idle" }, states: { idle: { to: [] } } },
+)
+
+type Route = { _tag: "a" } | { _tag: "b" } | { _tag: "c" }
+type Choose = { _tag: "choose"; stay: boolean }
+const choice = machine<{ state: Route; event: Choose }>()({
+  initial: { _tag: "a" },
+  states: {
+    a: { to: ["b"], on: { choose: (_, e) => ({ _tag: e.stay ? "a" : "b" }) } },
+    b: { to: [] },
+    c: { to: [] },
+  },
+})
+const selected = choice.transition({ _tag: "a" }, { _tag: "choose", stay: true })
+expectTypeOf(selected._tag).toEqualTypeOf<"entered" | "stayed">()
+if (selected._tag === "stayed") expectTypeOf(selected.state._tag).toEqualTypeOf<"a">()
+
+declare const optional: { choose?: (s: { _tag: "a" }, e: Choose) => { _tag: "b" } }
+const maybe = machine<{ state: Route; event: Choose }>()({
+  initial: { _tag: "a" },
+  states: { a: { to: ["b"], on: optional }, b: { to: [] }, c: { to: [] } },
+})
+const attempt = maybe.transition({ _tag: "a" }, { _tag: "choose", stay: true })
+expectTypeOf(attempt._tag).toEqualTypeOf<"ignored" | "stayed" | "entered" | "refused">()
+if ("state" in attempt) expectTypeOf(attempt.state._tag).toEqualTypeOf<"a" | "b">()
+
+declare const handlers: {
+  choose?: { from: readonly ["a"]; handle: (s: { _tag: "a" }, e: Choose) => { _tag: "b" } }
+}
+const shared = machine<{ state: Route; event: Choose }>()({
+  initial: { _tag: "a" },
+  on: handlers,
+  states: { a: { to: ["b"] }, b: { to: [] }, c: { to: [] } },
+})
+const sharedResult = shared.transition({ _tag: "a" }, { _tag: "choose", stay: false })
+expectTypeOf(sharedResult._tag).toEqualTypeOf<"ignored" | "stayed" | "entered" | "refused">()
+if ("state" in sharedResult) expectTypeOf(sharedResult.state._tag).toEqualTypeOf<"a" | "b">()

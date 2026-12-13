@@ -219,7 +219,9 @@ test("the server renders the state before loading, and hydration then shows the 
   localStorage.setItem("cart", JSON.stringify({ version: 0, state: { _tag: "cart", items: 2 } }))
   const container = document.createElement("div")
   // The server's slot has data too, like a cookie slot or Node's own `localStorage`.
-  container.innerHTML = renderToString(<CartView persist={createPersister(localStorage)} />)
+  container.innerHTML = renderToString(
+    <CartView persist={createPersister(localStorage, { version: 9 })} />,
+  )
   document.body.append(container)
   expect(container.textContent).toBe("cart: 0 items")
   const recovered: Array<unknown> = []
@@ -323,9 +325,9 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
       },
       saving: {
         to: "done",
+        detached: true,
         invoke: (task) =>
           task({
-            abortOnUnsubscribe: false,
             run: () => deferred.promise,
             done: (_, __, emit) => {
               emit({ _tag: "notice", kind: "finished" })
@@ -372,13 +374,14 @@ test("`useMachine` returns `actor`, forwards `OutputMeta`, and works under Stric
   expect(screen.getByRole("button", { name: "saving" })).toBeTruthy()
   expect(metas).toEqual([{ tag: "started", subscribed: true }])
 
-  // Unmount while detached invoke is in flight: scoped effect aborts, invoke settles with `subscribed: false`, `waitFor` resolves.
+  // The whole saving state stays active until its invoice settles.
   unmount()
-  expect(scopedSignals[1]!.aborted).toBe(true)
+  expect(scopedSignals[1]!.aborted).toBe(false)
 
   deferred.resolve("ok")
   const finalState = await settled
   expect(finalState).toEqual({ _tag: "done" })
+  expect(scopedSignals[1]!.aborted).toBe(true)
   expect(metas).toEqual([
     { tag: "started", subscribed: true },
     { tag: "finished", subscribed: false },

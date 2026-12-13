@@ -1,6 +1,7 @@
 import { createSubscriber } from "svelte/reactivity"
 
-import { actor, type Actor, type ActorArgs, type EventInput, type Tagged } from "../index.ts"
+import { createActor as bind } from "../actor.ts"
+import { type Actor, type ActorArgs, type EventInput, type Tagged } from "../index.ts"
 import type { ActorMachine } from "../types.ts"
 
 /**
@@ -102,14 +103,14 @@ export const createMachine = <
   Public extends E = E,
 >(
   fsm: ActorMachine<S, E, O, R, Public>,
-  ...args: ActorArgs<S, E, O, R>
+  ...[options]: ActorArgs<S, E, O, R>
 ): {
   readonly state: S
   readonly send: (event: EventInput<Public>) => void
   readonly can: (event: EventInput<Public>) => boolean
   readonly actor: Actor<S, E, O, Public>
 } => {
-  const running = actor(fsm, ...args)
+  const running = bind<S, E, O, R, Public>(fsm, { ...options, restore: "subscribe" })
   // Preserve `get state()` from `createActor` (spreading would eagerly read the getter).
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   return Object.defineProperty(createActor(running), "actor", {

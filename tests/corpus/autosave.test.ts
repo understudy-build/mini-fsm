@@ -205,9 +205,9 @@ const branding = machine<{
     },
     saving: {
       to: ["ready"],
+      detached: true,
       invoke: (task) =>
         task({
-          abortOnUnsubscribe: false,
           run: async ({ preview }, { deps }) => {
             await deps.write(preview)
             return deps.refresh()

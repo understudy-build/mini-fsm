@@ -28,7 +28,6 @@ export type LooseInvoke<S extends Tagged, O extends Tagged, R> = {
   readonly fail: string | ((state: S, error: unknown, emit: Emit<O>) => LooseStateResult<S>)
   readonly key?: (state: S) => unknown
   readonly resetOn?: LooseResetOn
-  readonly abortOnUnsubscribe?: boolean
 }
 
 export type LooseAfter<S extends Tagged, O extends Tagged> = {
@@ -59,6 +58,7 @@ export type LooseEffect<S extends Tagged, E extends Tagged, R> =
   | LooseEffectConfig<S, E, R>
 
 export type LooseNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+  readonly detached?: boolean
   readonly to?: string | ReadonlyArray<string>
   readonly on?: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
   readonly invoke?: (
@@ -80,15 +80,8 @@ export type LooseScopedEffect<S extends Tagged, E extends Tagged, R> = {
   readonly key?: (state: S) => unknown
 }
 
-export type CompiledScopedEffect<S extends Tagged, E extends Tagged, R> = LooseScopedEffect<
-  S,
-  E,
-  R
-> & {
-  readonly name: string
-}
-
 export type CompiledNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+  readonly detached?: boolean
   readonly to: ReadonlyArray<string>
   readonly on: Readonly<
     Record<string, ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined>
@@ -101,7 +94,7 @@ export type CompiledNode<S extends Tagged, E extends Tagged, O extends Tagged, R
 export type CompiledMachine<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
   readonly work?: (state: S, work: Work<E, R>) => void
   readonly states: Readonly<Record<string, CompiledNode<S, E, O, R>>>
-  readonly scopedEffects: ReadonlyArray<CompiledScopedEffect<S, E, R>>
+  readonly scopedEffects: ReadonlyArray<LooseScopedEffect<S, E, R>>
 }
 
 /** Symbol carrying compiled metadata on `Machine` instances (survives shallow `{ ...fsm }` copies). */

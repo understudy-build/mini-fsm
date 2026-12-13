@@ -57,7 +57,7 @@ test("Throw. A subscriber failure propagates after commit and releases the queue
   expect(() => running.send(set(1))).toThrow("failed observer")
   expect(running.get().value).toBe(1)
   running.send(set(2))
-  expect(seen).toEqual([0, 2])
+  expect(seen).toEqual([0, 1, 2])
 })
 
 // original/semantics/layout.md. The current mode feeds back into the measurement.

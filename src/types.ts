@@ -96,7 +96,7 @@ export type InvokesOf<M> = M extends { readonly [machineInvokesBrand]?: () => in
       : EmptyRecord
   : EmptyRecord
 
-/** What a state's `invoke.run` gets. `signal` aborts when leaving the state or on unsubscribe. */
+/** What a state's `invoke.run` gets. `signal` aborts when leaving the state or on idle teardown. */
 export type InvokeScope<R = never> = [R] extends [never]
   ? { readonly signal: AbortSignal }
   : { readonly deps: R; readonly signal: AbortSignal }
@@ -317,8 +317,6 @@ export type InvokeConfig<
   readonly key?: (state: Variant<S, K>) => unknown
   /** Events whose accepted same-tag step aborts and restarts the in-flight invoke (`"*"` for any). */
   readonly resetOn?: ResetOn<E>
-  /** Defaults to `true`. Set to `false` so an in-flight mutation settles even after unmount. */
-  readonly abortOnUnsubscribe?: boolean
 }
 
 export type InvokeDef<A> = {
@@ -402,6 +400,8 @@ type Node<
 > = {
   /** The other states this one may move to. Omit or pass `[]` for a final state. */
   readonly to?: To & ToInput<S, K>
+  /** Keep active work alive without subscribers until the machine leaves detached states. */
+  readonly detached?: boolean
   /**
    * Each handler takes the current state and the event and returns the next state (or bare tag),
    * or `undefined` to refuse. Payloadless targets can be written directly as a bare tag string.
@@ -431,7 +431,7 @@ type Node<
       readonly invoke?: never
       /**
        * Multi-event ongoing activity (such as a stream, upload progress, WebSocket, or observer).
-       * Runs on enter/restore once subscribed, aborts `signal` on exit or last unsubscribe, and
+       * Runs on enter/restore once subscribed, aborts `signal` on exit or idle teardown, and
        * reports events via `send`. Mutually exclusive with per-state `invoke`.
        */
       readonly effect: EffectDef<Variant<S, K>, E, R>
@@ -482,7 +482,7 @@ export type Definition<
   /**
    * Ongoing effects scoped to a subset of states (or `"*"` for all states). Start when entering
    * `from` while subscribed, stay alive across transitions within `from` (unless `key` changes),
-   * and abort when leaving `from`, on last unsubscribe, or on `actor.stop()`. Coexists with
+   * and abort when leaving `from`, on idle teardown, or on `actor.stop()`. Coexists with
    * per-state `invoke` and `effect`.
    */
   readonly effect?: {
@@ -609,7 +609,7 @@ export class StepLimit extends Error {
   }
 }
 
-/** Rejected on pending `actor.waitFor` / `actor.waitForStep` promises when `actor.stop()` is called. */
+/** Rejected by waitFor and waitForStep when the actor stops. */
 export class ActorStopped extends Error {
   readonly _tag = "ActorStopped"
   override readonly name = "ActorStopped"
@@ -670,10 +670,8 @@ export type Actor<
       options?: { readonly signal?: AbortSignal },
     ): Promise<StepRecord<S, E, O>>
   }
-  /**
-   * Aborts all running activities (including `abortOnUnsubscribe: false` invokes) and timers,
-   * drops queued follow-up steps and listeners, and rejects pending `waitFor` / `waitForStep` promises.
-   */
+  readonly stopped: boolean
+  /** Permanently cancel work, drop queued inputs and observers, and reject pending and future waits. */
   readonly stop: () => void
 }
 
@@ -690,7 +688,7 @@ export type Slot<S, Saved = S> = {
 
 export type DepsInput<R> = R | (() => R)
 
-export type ActorOptions<
+export type ActorSettings<
   S extends Tagged,
   E extends Tagged,
   O extends Tagged = never,
@@ -708,12 +706,22 @@ export type ActorOptions<
   readonly slot?: Slot<S>
   /** Runs for every step, including `ignored` and `refused`, for logging or devtools. */
   readonly onStep?: (record: StepRecord<S, E, O>) => void
-} & ([O] extends [never]
-  ? { readonly onOutput?: never }
-  : {
-      /** Runs each one-shot output emitted by a handler, once per step, in queue order. */
-      readonly onOutput: OutputHandler<O>
-    }) &
+  readonly deps?: DepsInput<R>
+  readonly onOutput?: OutputHandler<O>
+}
+
+export type ActorOptions<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = never,
+  R = never,
+> = ActorSettings<S, E, O, R> &
+  ([O] extends [never]
+    ? { readonly onOutput?: never }
+    : {
+        /** Runs each one-shot output emitted by a handler, once per step, in queue order. */
+        readonly onOutput: OutputHandler<O>
+      }) &
   ([R] extends [never]
     ? { readonly deps?: never }
     : {

@@ -9,7 +9,6 @@ import {
   runActivity,
   toTagged,
   type CompiledNode,
-  type CompiledScopedEffect,
   type LooseEffect,
   type LooseEffectConfig,
   type LooseHandler,
@@ -180,20 +179,21 @@ export const machine =
       }
     }
 
-    const scopedEffects: Array<CompiledScopedEffect<S, E, R>> = []
+    const scopedEffects: Array<LooseScopedEffect<S, E, R>> = []
     if (rawScopedEffects) {
       for (const [name, entry] of Object.entries(rawScopedEffects)) {
         if (!entry) continue
         if (entry.from !== "*") {
           for (const tag of entry.from) requireState(tag, `effect.${name}.from`)
         }
-        scopedEffects.push({ ...entry, name })
+        scopedEffects.push({ ...entry })
       }
     }
 
     const states: Record<string, CompiledNode<S, E, O, R>> = Object.create(null)
     for (const [tag, node] of Object.entries(rawStates)) {
-      for (const target of normalizeTo(node.to)) requireState(target, `states.${tag}.to`)
+      const to = Object.freeze([...normalizeTo(node.to)])
+      for (const target of to) requireState(target, `states.${tag}.to`)
       const mergedOn: Record<
         string,
         ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined
@@ -216,7 +216,8 @@ export const machine =
       validateResetOn(tag, "invoke.resetOn", invoke?.resetOn, mergedOn)
       validateResetOn(tag, "effect.resetOn", effect?.resetOn, mergedOn)
       states[tag] = {
-        to: Object.freeze([...normalizeTo(node.to)]),
+        to,
+        ...(node.detached && { detached: true }),
         on: mergedOn,
         invoke,
         after: node.after,
