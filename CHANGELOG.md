@@ -1,5 +1,49 @@
 # @understudy-build/mini-fsm
 
+## 0.10.0
+
+### Minor Changes
+
+- [#24](https://github.com/understudy-build/mini-fsm/pull/24) [`0bd71ba`](https://github.com/understudy-build/mini-fsm/commit/0bd71ba18ce7f141f4af6ba2e060e5d5e68491e3) Thanks [@nicolastoulemont](https://github.com/nicolastoulemont)! - Return `undefined` to refuse a transition. Returning the current state now accepts the event and can restart an activity. Replace `return state` guards with a bare `return` in local and shared handlers, timer targets and invoke completion handlers.
+
+  **Other breaking changes**
+
+  - With `import * as f from "@understudy-build/mini-fsm"`, replace state-level `run` with `use: f.effect(start)` and shared `run` with `use: f.effects({ session: { from, start } })`. Rename `machine.run` to `machine.effect` and `f.ScopedRunMap` to `f.ScopedEffectMap`.
+  - Move state-level `catch` into `use: f.effect({ start, catch: onError })`. Replace `restart` with `resetOn` on each timer, effect or invoke that should restart. Pass an event tag, a tag array or `"*"`. Use `key` on state or shared effects to restart when the key changes.
+  - Use `actor.waitForStep(predicate)` for the next matching step record. `actor.waitFor` checks the current state first and resolves with the narrowed state. Pass a tag, a tag array or a state predicate.
+  - React, Vue and Solid now return objects like Svelte. Destructure `{ state, send, can, actor }` from `useMachine` or `createMachine` and `{ state, send, can }` from `useActor` or `createActor`. With a `select` function, the latter return `{ state, send }` and skip updates when `Object.is` reports the same selection.
+
+  Use bare tags for payloadless initial states, handler results, outputs and the `from` option in `/verify`. A single destination can use `to: "paid"`. Omit `to` for final states, as in `paid: {}`.
+
+  Pass a `goal` predicate to `/verify` to get a `stranded` report listing snapshots with no path to the goal.
+
+- [#22](https://github.com/understudy-build/mini-fsm/pull/22) [`2cfbef3`](https://github.com/understudy-build/mini-fsm/commit/2cfbef3f780d674c16b46c30e6b2df7f4c8681cf) Thanks [@nicolastoulemont](https://github.com/nicolastoulemont)! - Declare activities in `use` so bundlers can drop unused requests, timers, subscriptions and keyed work independently. The event-driven core measures 2,730 bytes after Rolldown minification and gzip compression.
+
+  ```diff
+   import * as f from "@understudy-build/mini-fsm"
+
+  -  invoke: (task) => task({ run, done, fail }),
+  -  after: { ms: 10_000, to: "expired" },
+  +  use: [f.invoke({ run, done, fail }), f.after(10_000, "expired")],
+  ```
+
+  A single activity needs no array, as in `use: f.after(10_000, "expired")`. Pass the request configuration directly to `f.invoke`. The `InvokeBuilder` type is gone.
+
+  For parallel work, declare `use: f.work((state, { run, task, after }) => …)` on the machine. The actor keeps unchanged jobs running and cancels removed jobs. It drops late and already queued messages from cancelled jobs, even if a replacement reuses the key. Inspect keyed timers with `machine.alarms(state)`.
+
+  **Breaking changes**
+
+  - `machine.transition()` narrows known handler results. Remove unreachable branches. Declare worker messages under `internal` to exclude them from public `send` and `can` calls in TypeScript.
+  - `actor.stop()` permanently cancels work and rejects pending and future `waitFor()` and `waitForStep()` calls with `f.ActorStopped`. Later subscriptions receive the final snapshot once. Unsubscribe to pause or create a new actor to restart.
+  - Replace invoke-level `abortOnUnsubscribe: false` with `detached: true` on the state. Once active, all work survives the last unsubscribe through consecutive detached states. Use `actor.start()` to run without subscribers until stopped.
+  - Sends during startup now queue. A failing observer or cleanup no longer skips its siblings. Multiple synchronous failures throw `AggregateError`. Handle background failures with `onError`. Synchronous chains exceeding `maxSteps` (default 10,000) throw `f.StepLimit`.
+  - In `/persist`, replace `persist(key, schema, { version })` with `persist(key, { schema, version })`. The two-argument `persist(key, schema)` still works. Provide `migrate` or handle `IncompatibleSnapshot` when versions differ. Return `skip` or `clear` from `encode` to keep or remove a checkpoint.
+  - Use one slot per writer. If the stored bytes changed since the last load or save, the slot skips the write and reports `conflict` through `onDiscard`.
+  - React and Svelte skip storage during server rendering and restore on first subscription or an earlier `start()`, `send()` or `waitFor()`.
+  - In `/verify`, trace entries in `broken` reports include `step`. Supply a custom `key` for opaque values. Exploration exceptions now produce a `broken` report with the original error. `stuck` includes non-final tags trapped in same-tag loops.
+
+  Use `manualClock` and `replay` from `/verify` to reproduce schedules and compare outputs. Each `eventually` check asks whether every reachable snapshot has at least one path to its goal.
+
 ## 0.9.0
 
 ### Minor Changes
