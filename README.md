@@ -89,7 +89,6 @@ const notices = f.machine<{
   initial: { _tag: "open", ids: [] },
   states: {
     open: {
-      to: [],
       on: {
         show: (s, { id }) => (s.ids.includes(id) ? undefined : { ...s, ids: [...s.ids, id] }),
         dismiss: (s, { id }) =>
@@ -185,11 +184,11 @@ export const paymentMachine = f.machine<{
   output: PaymentOutput
   deps: PaymentDeps
 }>()({
-  initial: { _tag: "idle" },
+  initial: "idle",
   on: {
     cancel: {
       from: ["paying", "confirming"],
-      handle: () => ({ _tag: "idle" }),
+      handle: "idle",
     },
   },
   states: {
@@ -202,10 +201,10 @@ export const paymentMachine = f.machine<{
       use: f.invoke({
         run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
         done: ({ invoice }, result) =>
-          result === "challenged" ? { _tag: "confirming", invoice } : { _tag: "idle" },
+          result === "challenged" ? { _tag: "confirming", invoice } : "idle",
         fail: (_, error, emit) => {
           emit({ _tag: "payFailed", error })
-          return { _tag: "idle" }
+          return "idle"
         },
       }),
     },
@@ -214,13 +213,13 @@ export const paymentMachine = f.machine<{
       use: f.invoke({
         run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
         done: ({ invoice }, result, emit) => {
-          if (result._tag === "paid") return { _tag: "idle" }
+          if (result._tag === "paid") return "idle"
           emit({ _tag: "redirect", url: result.url })
           return { _tag: "redirecting", invoice }
         },
         fail: (_, error, emit) => {
           emit({ _tag: "payFailed", error })
-          return { _tag: "idle" }
+          return "idle"
         },
       }),
     },
@@ -279,13 +278,13 @@ A state's own `on` overrides a scoped handler for the same event. `handle` recei
 
 ### Bare-tag shorthand
 
-Variants with no required fields beyond `_tag` (including optional-only payloads) accept bare tag strings everywhere:
+Use a bare tag when a state, event or output has no required fields beyond `_tag`.
 
 - Events: `send("cancel")`, `can("retry")`, `transition(state, "cancel")`, `catch: () => "fail"` in `f.effect`
 - States: `initial: "idle"`, `f.actor(m, { initial: "idle" })`, static targets (`cancel: "idle"`, `to: "idle"`, `done: "saved"`, `fail: "idle"`), and handler returns (`() => "idle"`)
 - Outputs: `emit("saved")`
 
-Variants with required fields always require an explicit object (`{ _tag, ... }`).
+Pass the full state object as the first argument to `machine.transition`, even for `{ _tag: "idle" }`. For a target with required fields, return an object such as `{ _tag: "paying", invoice }`.
 
 Compile-time checks fail the build when:
 
@@ -413,7 +412,7 @@ export const autoSaveMachine = f.machine<{
   event: { readonly _tag: "edit"; readonly draft: string } | { readonly _tag: "retry" }
   deps: { readonly save: (draft: string, signal: AbortSignal) => Promise<void> }
 }>()({
-  initial: { _tag: "idle" },
+  initial: "idle",
   states: {
     idle: {
       to: "editing",
@@ -434,8 +433,7 @@ export const autoSaveMachine = f.machine<{
       on: { edit: (s, { draft }) => ({ ...s, queued: draft }) },
       use: f.invoke({
         run: ({ current }, { deps, signal }) => deps.save(current, signal),
-        done: (s) =>
-          s.queued !== undefined ? { _tag: "saving", current: s.queued } : { _tag: "idle" },
+        done: (s) => (s.queued !== undefined ? { _tag: "saving", current: s.queued } : "idle"),
         fail: (s) => ({ _tag: "failed", draft: s.queued ?? s.current }),
       }),
     },
@@ -654,7 +652,7 @@ Use `invariants` to check snapshots and `transitions` to inspect every attempted
 
 Each `eventually` predicate asks whether **every reachable state has at least one path to the goal**. From `confirming`, cancellation leads to `idle`, so cancellation counts as leaving checkout. This check says nothing about whether payment succeeds. Even an endless retry loop passes if an exit remains possible.
 
-A non-final tag appears in `stuck` if any reachable snapshot with that tag has no path to a different tag. In the [scanner example](tests/core/verify.test.ts#L797-L838), only page 0 accepts `submit`. After `next`, the scanner cycles between pages 1 and 2. Adding `reset` to the sample events gives both pages a path back to page 0. A tag with `to: []` counts as final for this check.
+A non-final tag appears in `stuck` if any reachable snapshot with that tag has no path to a different tag. In the [scanner example](tests/core/verify.test.ts#L797-L838), only page 0 accepts `submit`. After `next`, the scanner cycles between pages 1 and 2. Adding `reset` to the sample events gives both pages a path back to page 0. Omitting `to` marks a state as final for this check.
 
 After a complete search, the verifier follows incoming edges backwards from each goal and from tag exits. Each pass costs O(states + edges). A search cut short by either limit returns `partial` before drawing conclusions about reachability.
 
