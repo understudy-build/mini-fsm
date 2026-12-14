@@ -194,7 +194,7 @@ export const paymentMachine = f.machine<{
   },
   states: {
     idle: {
-      to: ["paying"],
+      to: "paying",
       on: { pay: (_, { invoice }) => ({ _tag: "paying", invoice }) },
     },
     paying: {
@@ -225,7 +225,7 @@ export const paymentMachine = f.machine<{
       }),
     },
     redirecting: {
-      to: ["idle"],
+      to: "idle",
       use: f.after(10_000, "idle"),
     },
   },
@@ -257,7 +257,7 @@ const invoice: string = step.state.invoice // step._tag is "entered"
 
 ## Transitions, guards, and scoped `on`
 
-Each state's `to` lists the other states it may move to: a single tag (`to: "paying"`), a list (`to: ["idle", "confirming"]`), or omitted (`paid: {}`, equivalent to `to: []`) for a final state. Same-tag updates are always allowed.
+Use a single tag for one destination (`to: "paying"`) and an array for several (`to: ["idle", "confirming"]`). If the destination needs data, the handler supplies it. Omit `to` for a final state (`paid: {}`, equivalent to `to: []`). Same-tag updates are always allowed.
 
 Return `undefined` to refuse a transition in `on`, a shared handler, the `to` callback of `f.after`, or the `done` or `fail` callback of `f.invoke`. Returning the current state accepts the event. The step is `stayed` unless a resource restarts. A bare `return` works in a guard. For a handler that always refuses, write `return undefined` so TypeScript 5.9 infers the expected return type.
 
@@ -326,7 +326,7 @@ f.match(payment.get(), {
 })
 ```
 
-`machine.graph` exposes the normalized `to` map at runtime (`readonly []` for final states, so `graph[state._tag].length === 0` identifies final states). Effect's `Schema.TaggedStruct` and `Data.TaggedEnum` produce `_tag` directly.
+`machine.graph` always exposes arrays. For example, `to: "paying"` gives `paymentMachine.graph.idle` the value `["paying"]`. An empty array identifies a final state. Effect's `Schema.TaggedStruct` and `Data.TaggedEnum` produce `_tag` directly.
 
 ## Parallel work
 
@@ -416,11 +416,11 @@ export const autoSaveMachine = f.machine<{
   initial: { _tag: "idle" },
   states: {
     idle: {
-      to: ["editing"],
+      to: "editing",
       on: { edit: (_, { draft }) => ({ _tag: "editing", draft }) },
     },
     editing: {
-      to: ["saving"],
+      to: "saving",
       on: { edit: (_, { draft }) => ({ _tag: "editing", draft }) },
       use: f.after({
         ms: 1_500,
