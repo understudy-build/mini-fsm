@@ -19,5 +19,6 @@
     "types": ["node"],
     "jsx": "react-jsx"
   },
-  "include": ["src", "tests", "*.config.ts"]
+  "include": ["src", "tests", "*.config.ts"],
+  "exclude": ["tests/consumer"]
 }

@@ -1,12 +1,19 @@
+export { after, effect, effects, invoke, work, type Activity } from "./use.ts"
 export { actor } from "./actor.ts"
 export { machine } from "./machine.ts"
 export { match, matches, type Tagged, type Variant } from "./match.ts"
 export {
   ActorStopped,
   IllegalTransition,
+  StepLimit,
   type Actor,
+  type Alarm,
+  type Cleanup,
+  type Clock,
   type ActorArgs,
   type ActorOptions,
+  type ActorMachine,
+  type Start,
   type AfterConfig,
   type BareEventTag,
   type BareTag,
@@ -22,7 +29,6 @@ export {
   type Graph,
   type GraphInput,
   type InitialInput,
-  type InvokeBuilder,
   type InvokeConfig,
   type InvokeDef,
   type InvokeScope,
@@ -44,4 +50,7 @@ export {
   type StepRecord,
   type ToInput,
   type Trigger,
+  type Work,
+  type WorkKey,
 } from "./types.ts"
+export type { Transition } from "./inference.ts"

@@ -1,7 +1,7 @@
 import { Schema } from "effect"
 import { z } from "zod"
 
-import { machine } from "../src/index.ts"
+import * as f from "../src/index.ts"
 
 export type Cart =
   | { readonly _tag: "cart"; readonly items: number }
@@ -17,7 +17,7 @@ export type CartOutput =
 
 // Static pure machine: one-shot effects are typed outputs, and `paying.effect` can be wired or static.
 export const shop = (charge: () => void = () => {}) =>
-  machine<{ state: Cart; event: CartEvent; output: CartOutput }>()({
+  f.machine<{ state: Cart; event: CartEvent; output: CartOutput }>()({
     initial: { _tag: "cart", items: 0 },
     states: {
       cart: {
@@ -41,7 +41,7 @@ export const shop = (charge: () => void = () => {}) =>
       paying: {
         to: "paid",
         on: { confirm: "paid" },
-        effect: () => charge(),
+        use: f.effect(() => charge()),
       },
       paid: {},
     },

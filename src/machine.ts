@@ -1,27 +1,20 @@
+import type { Activities, Uses } from "./activities.ts"
+import type { DistinctEvents, Transition, Returns } from "./inference.ts"
 import {
   compiledSymbol,
   ignoredStep,
   inFrom,
-  keyChanged,
-  matchesResetOn,
-  resolveDelay,
-  runActivity,
   toTagged,
-  type CompiledMachine,
   type CompiledNode,
-  type CompiledScopedEffect,
-  type LooseEffect,
-  type LooseEffectConfig,
   type LooseHandler,
   type LooseNode,
-  type LooseResetOn,
   type LooseScoped,
-  type LooseScopedEffect,
   type LooseStateResult,
 } from "./internal.ts"
 import type { Tagged } from "./match.ts"
 import {
   IllegalTransition,
+  type SpecEvents,
   type Definition,
   type Emit,
   type EmptyRecord,
@@ -31,54 +24,27 @@ import {
   type Machine,
   type MachineSpec,
   type NormalizeGraph,
-  type Scope,
-  type ScopedEffectMap,
   type ScopedMap,
   type SpecDeps,
   type SpecOutput,
   type Step,
 } from "./types.ts"
 
-const normalizeTo = (to: string | ReadonlyArray<string> | undefined): ReadonlyArray<string> => {
-  if (to === undefined) return []
-  return typeof to === "string" ? [to] : to
-}
+const ignore = () => ignoredStep
 
-const normalizeHandler = <S extends Tagged, E extends Tagged, O extends Tagged>(
-  handler: LooseHandler<S, E, O>,
-): ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) =>
-  typeof handler === "string" ? () => handler : handler
-
-const normalizeEffect = <S extends Tagged, E extends Tagged, R>(
-  effect: LooseEffect<S, E, R> | undefined,
-): LooseEffectConfig<S, E, R> | undefined => {
-  if (effect === undefined) return undefined
-  return typeof effect === "function" ? { start: effect } : effect
-}
-
-const validateResetOn = (
-  tag: string,
-  field: string,
-  resetOn: LooseResetOn | undefined,
-  mergedOn: Readonly<Record<string, unknown>>,
-) => {
-  if (resetOn === undefined || resetOn === "*") return
-  const events = typeof resetOn === "string" ? [resetOn] : resetOn
-  for (const eventTag of events) {
-    if (!mergedOn[eventTag]) {
-      throw new Error(
-        `State "${tag}" lists "${eventTag}" in \`${field}\`, but has no handler for it`,
-      )
-    }
-  }
-}
-
-const runCollected = <S extends Tagged, O extends Tagged>(
+export const runCollected = <S extends Tagged, O extends Tagged>(
   node: { readonly to: ReadonlyArray<string> },
-  prev: S,
-  trigger: string,
-  compute: (emit: Emit<O>) => LooseStateResult<S>,
-  restartActivity: (next: S) => boolean,
+  {
+    prev,
+    trigger,
+    compute,
+    restart,
+  }: {
+    prev: S
+    trigger: string
+    compute: (emit: Emit<O>) => LooseStateResult<S>
+    restart?: (next: S) => boolean
+  },
 ): Step<S, O> => {
   const outputs: Array<O> = []
   let open = true
@@ -102,7 +68,7 @@ const runCollected = <S extends Tagged, O extends Tagged>(
     return { _tag: "entered", state: next, outputs }
   }
   return {
-    _tag: restartActivity(next) ? "entered" : "stayed",
+    _tag: !restart || restart(next) ? "entered" : "stayed",
     state: next,
     outputs,
   }
@@ -111,157 +77,128 @@ const runCollected = <S extends Tagged, O extends Tagged>(
 /**
  * Curried with named type arguments so `state`, `event`, optional `output`, and optional `deps`
  * are explicit while the `graph`, scoped `on` lists, and `invoke` result types are inferred:
- * `machine<{ state: S; event: E; output?: O; deps?: R }>()({ ... })`.
+ * `f.machine<{ state: S; event: E; output?: O; deps?: R }>()({ ... })`.
  */
-export const machine =
-  <Spec extends MachineSpec>(): (<
-    const G extends GraphInput<Spec["state"]>,
-    const F extends ScopedMap<Spec["state"], Spec["event"]> = EmptyRecord,
-    const Inv extends { readonly [K in Spec["state"]["_tag"]]?: unknown } = EmptyRecord,
-    const A extends ScopedEffectMap<Spec["state"]> = EmptyRecord,
-  >(
-    definition: Definition<
-      Spec["state"],
-      Spec["event"],
-      SpecOutput<Spec>,
-      SpecDeps<Spec>,
-      G,
-      F,
-      Inv,
-      A
-    >,
-  ) => Machine<
+type Builder<Spec extends MachineSpec> = <
+  const H,
+  const Shared,
+  const Overrides,
+  const G extends GraphInput<Spec["state"]>,
+  const Inv extends GraphInput<Spec["state"]>,
+  const F extends ScopedMap<Spec["state"], SpecEvents<Spec>> = EmptyRecord,
+>(
+  definition: DistinctEvents<Spec> &
+    Returns<Spec["state"], SpecEvents<Spec>, H, Shared, Overrides> &
+    Definition<Spec["state"], SpecEvents<Spec>, SpecOutput<Spec>, SpecDeps<Spec>, G, F, Inv, Spec>,
+) => {
+  readonly transition: Transition<
     Spec["state"],
-    Spec["event"],
+    SpecEvents<Spec>,
     SpecOutput<Spec>,
-    SpecDeps<Spec>,
     NormalizeGraph<Spec["state"], G>,
-    ExtractInvokes<Spec["state"], Inv>
-  >) =>
+    H,
+    Shared,
+    Overrides
+  >
+} & Machine<
+  Spec["state"],
+  SpecEvents<Spec>,
+  SpecOutput<Spec>,
+  SpecDeps<Spec>,
+  NormalizeGraph<Spec["state"], G>,
+  ExtractInvokes<Spec["state"], Inv>,
+  Spec["event"]
+>
+
+/** Define a machine. Each `use` declaration brings its own runtime. */
+export const machine =
+  <Spec extends MachineSpec>(): Builder<Spec> =>
   (definition) => {
     type S = Spec["state"]
-    type E = Spec["event"]
+    type E = SpecEvents<Spec>
     type O = SpecOutput<Spec>
     type R = SpecDeps<Spec>
 
     // Lookup by `_tag` guarantees each handler only sees the variants it was typed for.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    const rawStates = definition.states as unknown as Readonly<
-      Record<string, LooseNode<S, E, O, R>>
-    >
+    const rawStates = definition.states as unknown as Readonly<Record<string, LooseNode<S, E, O>>>
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     const scopedOn = definition.on as unknown as
       | Readonly<Record<string, LooseScoped<S, E, O> | undefined>>
       | undefined
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-    const rawScopedEffects = definition.effect as unknown as
-      | Readonly<Record<string, LooseScopedEffect<S, E, R> | undefined>>
-      | undefined
-
-    const scopedEffects: Array<CompiledScopedEffect<S, E, R>> = []
-    if (rawScopedEffects) {
-      for (const [name, entry] of Object.entries(rawScopedEffects)) {
-        if (entry) scopedEffects.push({ ...entry, name })
+    const initial = toTagged(definition.initial)
+    const requireState = (tag: string, context: string) => {
+      if (!Object.hasOwn(rawStates, tag)) {
+        throw new Error(`Unknown state "${tag}" in ${context}`)
+      }
+    }
+    requireState(initial._tag, "initial")
+    const shared = Object.entries(scopedOn ?? {})
+    for (const [event, entry] of shared) {
+      if (entry && entry.from !== "*") {
+        for (const tag of entry.from) requireState(tag, `on.${event}.from`)
       }
     }
 
-    const states: Record<string, CompiledNode<S, E, O, R>> = {}
+    const states: Record<string, CompiledNode<S, E, O, R>> = Object.create(null)
+    let work: Activities<S, E, O, R> | undefined
+    const add = (owner: { readonly use?: unknown }, tag?: string) => {
+      // Reject misplaced activity fields in JavaScript before any work can be lost.
+      if ("invoke" in owner || "after" in owner || "effect" in owner) {
+        throw new TypeError("Declare activities in use")
+      }
+      // The public declaration hides each activity's implementation and config.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+      const use = owner.use as Uses<S, E, O, R> | undefined
+      if (use === undefined) return
+      const items = Array.isArray(use) ? use : [use]
+      if (!items.length || items.some((item) => typeof item?.configure !== "function"))
+        throw new TypeError("Invalid use")
+      for (const item of items) {
+        work ??= item.configure({ states, requireState })
+        work.add(item, tag)
+      }
+    }
+    add(definition)
     for (const [tag, node] of Object.entries(rawStates)) {
-      const mergedOn: Record<
-        string,
-        ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined
-      > = {}
-      if (scopedOn) {
-        for (const [eventTag, scoped] of Object.entries(scopedOn)) {
-          if (scoped && inFrom(scoped.from, tag)) {
-            mergedOn[eventTag] = normalizeHandler(scoped.handle)
-          }
+      const to = Object.freeze(typeof node.to === "string" ? [node.to] : [...(node.to ?? [])])
+      for (const target of to) requireState(target, `states.${tag}.to`)
+      const mergedOn: Record<string, LooseHandler<S, E, O> | undefined> = Object.create(null)
+      for (const [eventTag, scoped] of shared) {
+        if (scoped && inFrom(scoped.from, tag)) {
+          mergedOn[eventTag] = scoped.handle
         }
       }
       if (node.on) {
         for (const [eventTag, handler] of Object.entries(node.on)) {
-          if (handler !== undefined) mergedOn[eventTag] = normalizeHandler(handler)
+          if (handler !== undefined) mergedOn[eventTag] = handler
         }
       }
-      const invoke = node.invoke ? node.invoke((cfg) => cfg) : undefined
-      const effect = normalizeEffect(node.effect)
-      validateResetOn(tag, "after.resetOn", node.after?.resetOn, mergedOn)
-      validateResetOn(tag, "invoke.resetOn", invoke?.resetOn, mergedOn)
-      validateResetOn(tag, "effect.resetOn", effect?.resetOn, mergedOn)
-      states[tag] = {
-        to: normalizeTo(node.to),
-        on: mergedOn,
-        invoke,
-        after: node.after,
-        effect,
-      }
+      states[tag] = { to, on: mergedOn, detached: node.detached }
+      add(node, tag)
     }
 
-    const graph = Object.fromEntries(Object.entries(states).map(([tag, node]) => [tag, node.to]))
-    const initial = toTagged(definition.initial)
+    const graph = Object.freeze(
+      Object.fromEntries(Object.entries(states).map(([tag, node]) => [tag, node.to])),
+    )
 
-    const transition = (state: S, input: EventInput<Spec["event"]>): Step<S, O> => {
+    const transition = (state: S, input: EventInput<E>): Step<S, O> => {
       const node = states[state._tag]
       if (!node) return ignoredStep
-      const event = toTagged(input)
+      const event = toTagged<E>(input)
       const handler = node.on[event._tag]
-      if (!handler) return ignoredStep
-      return runCollected(
-        node,
-        state,
-        event._tag,
-        (emit) => handler(state, event, emit),
-        (next) =>
-          matchesResetOn(node.invoke?.resetOn, event._tag) ||
-          keyChanged(node.invoke?.key, state, next) ||
-          matchesResetOn(node.effect?.resetOn, event._tag) ||
-          keyChanged(node.effect?.key, state, next) ||
-          matchesResetOn(node.after?.resetOn, event._tag) ||
-          keyChanged(node.after?.key, state, next),
-      )
-    }
-
-    const done = (state: S, result: unknown): Step<S, O> => {
-      const node = states[state._tag]
-      if (!node?.invoke) return ignoredStep
-      const handler = node.invoke.done
-      return runCollected(
-        node,
-        state,
-        "done",
-        (emit) => (typeof handler === "string" ? handler : handler(state, result, emit)),
-        () => true,
-      )
-    }
-
-    const fail = (state: S, error: unknown): Step<S, O> => {
-      const node = states[state._tag]
-      if (!node?.invoke) return ignoredStep
-      const handler = node.invoke.fail
-      return runCollected(
-        node,
-        state,
-        "fail",
-        (emit) => (typeof handler === "string" ? handler : handler(state, error, emit)),
-        () => true,
-      )
-    }
-
-    const after = (state: S): Step<S, O> => {
-      const node = states[state._tag]
-      if (!node?.after || resolveDelay(node.after, state) === undefined) return ignoredStep
-      const handler = node.after.to
-      return runCollected(
-        node,
-        state,
-        "after",
-        (emit) => (typeof handler === "string" ? handler : handler(state, emit)),
-        () => true,
-      )
+      if (handler === undefined) return ignoredStep
+      return runCollected(node, {
+        prev: state,
+        trigger: event._tag,
+        compute: (emit) => (typeof handler === "string" ? handler : handler(state, event, emit)),
+        restart: (next) => work?.restart(node, { prev: state, next, event: event._tag }) ?? false,
+      })
     }
 
     return {
       initial,
+      alarms: work?.alarms ?? (() => new Map()),
       // `fromEntries` drops the keys, which are exactly the tags `G` maps.
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
       graph: graph as never,
@@ -272,26 +209,12 @@ export const machine =
       // `stayed` or `entered`.
       can: (state, event) => "state" in transition(state, event),
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      done: done as never,
+      done: (work?.done ?? ignore) as never,
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      fail: fail as never,
+      fail: (work?.fail ?? ignore) as never,
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      after: after as never,
-      effect: (state: S, scope: Scope<E, R>) => {
-        const node = states[state._tag]
-        if (!node?.effect) return Promise.resolve()
-        return runActivity(
-          node.effect.start,
-          node.effect.catch,
-          state,
-          scope as {
-            readonly deps?: R
-            readonly send: (event: EventInput<E>) => void
-            readonly signal: AbortSignal
-          },
-        )
-      },
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion
-      [compiledSymbol]: { states, scopedEffects } as unknown as CompiledMachine,
+      after: (work?.after ?? ignore) as never,
+      effect: work?.effect ?? (() => Promise.resolve()),
+      [compiledSymbol]: work?.bind ?? null,
     }
   }

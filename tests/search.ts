@@ -1,4 +1,4 @@
-import { machine } from "../src/index.ts"
+import * as f from "../src/index.ts"
 
 export type State =
   | { readonly _tag: "idle" }
@@ -16,7 +16,7 @@ const parseItems = (json: unknown): ReadonlyArray<string> => {
   throw new Error("Malformed response")
 }
 
-export const searchMachine = machine<{ state: State; event: Event }>()({
+export const searchMachine = f.machine<{ state: State; event: Event }>()({
   initial: "idle",
   on: {
     search: {
@@ -33,14 +33,14 @@ export const searchMachine = machine<{ state: State; event: Event }>()({
         reject: (state, event) => ({ _tag: "failure", query: state.query, error: event.error }),
       },
       // A new query restarts the request; leaving `loading` aborts it and drops its error.
-      effect: {
+      use: f.effect({
         resetOn: "search",
         start: async (state, { send, signal }) => {
           const response = await fetch(`/search?q=${encodeURIComponent(state.query)}`, { signal })
           send({ _tag: "resolve", items: parseItems(await response.json()) })
         },
         catch: (error) => ({ _tag: "reject", error: String(error) }),
-      },
+      }),
     },
     success: { to: "loading" },
     failure: { to: "loading" },

@@ -1,4 +1,5 @@
 import type { Tagged, Variant } from "./match.ts"
+import type { MachineUse, StateUse } from "./use.ts"
 
 /** Tags whose union member requires no properties other than `_tag`. */
 export type BareTag<U extends Tagged> = {
@@ -27,13 +28,19 @@ type DepsObject = object & {
   readonly bind?: never
 }
 
-/** Named type parameters for `machine<Spec>()`: `state` and `event` are required; `output` and `deps` are optional. */
+/** Named type parameters for `f.machine<Spec>()`: `state` and `event` are required. */
 export type MachineSpec = {
   readonly state: Tagged
   readonly event: Tagged
+  /** Events accepted by the machine and its work, hidden from actor and UI inputs. */
+  readonly internal?: Tagged
   readonly output?: Tagged
   readonly deps?: DepsObject
 }
+
+export type SpecEvents<Spec extends MachineSpec> =
+  | Spec["event"]
+  | ("internal" extends keyof Spec ? Extract<Spec["internal"], Tagged> : never)
 
 export type SpecOutput<Spec extends MachineSpec> = "output" extends keyof Spec
   ? Exclude<Spec["output"], undefined> extends infer O extends Tagged
@@ -72,6 +79,7 @@ export type OutputOf<M> = M extends {
 
 declare const invokeResultBrand: unique symbol
 declare const machineInvokesBrand: unique symbol
+declare const publicEvents: unique symbol
 declare const machineDepsBrand: unique symbol
 
 /** Extracts the `Deps` type from a `Machine` (`never` when the machine declares no deps). */
@@ -89,7 +97,7 @@ export type InvokesOf<M> = M extends { readonly [machineInvokesBrand]?: () => in
       : EmptyRecord
   : EmptyRecord
 
-/** What a state's `invoke.run` gets. `signal` aborts when leaving the state or on unsubscribe. */
+/** What a state's `invoke.run` gets. `signal` aborts when leaving the state or on idle teardown. */
 export type InvokeScope<R = never> = [R] extends [never]
   ? { readonly signal: AbortSignal }
   : { readonly deps: R; readonly signal: AbortSignal }
@@ -108,9 +116,42 @@ export type ToInput<S extends Tagged, K extends S["_tag"]> =
   | Exclude<S["_tag"], K>
   | ReadonlyArray<Exclude<S["_tag"], K>>
 
-/** Per-state raw `to` map inferred by `machine()`. States that omit `to` default to `unknown` (final). */
+/** Per-state raw `to` map inferred by `f.machine()`. States that omit `to` default to `unknown` (final). */
 export type GraphInput<S extends Tagged> = {
   readonly [K in S["_tag"]]: unknown
+}
+
+/** Scheduler used by both state timers and keyed deadlines. Callbacks run after schedule returns. */
+export type Clock = {
+  readonly now: () => number
+  readonly schedule: (ms: number, fire: () => void) => () => void
+}
+
+export type WorkKey = string | number
+export type Cleanup = () => void | Promise<void>
+export type Start<E extends Tagged, R> = (
+  scope: Scope<E, R> & { readonly clock: Clock },
+) => void | Cleanup | Promise<void | Cleanup>
+
+export type Alarm<E extends Tagged> = { readonly event: EventInput<E> } & (
+  | { readonly ms: number; readonly at?: never }
+  | { readonly at: number; readonly ms?: never }
+)
+
+/** Describe live resources from a snapshot. Equal keys keep their original closure and signal. */
+export type Work<E extends Tagged, R = never> = {
+  readonly run: (key: WorkKey, start: Start<E, R>) => undefined
+  /** One request per key. Map its outcome into an event only while this attempt is live. */
+  readonly task: <A>(
+    key: WorkKey,
+    request: {
+      readonly run: (scope: InvokeScope<R>) => Promise<A>
+      readonly done: (value: NoInfer<A>) => EventInput<E>
+      readonly fail: (error: unknown) => EventInput<E>
+    },
+  ) => undefined
+  /** One-shot. A new delay or absolute deadline replaces the previous timer. */
+  readonly after: (key: WorkKey, timer: Alarm<E>) => undefined
 }
 
 /** For each state tag, the other states it may move to. Staying in the same tag is always allowed. */
@@ -192,7 +233,7 @@ export type OutputHandler<O extends Tagged> =
   | ((output: O, meta: OutputMeta) => void)
   | { readonly [K in O["_tag"]]: (output: Variant<O, K>, meta: OutputMeta) => void }
 
-type AllowedReturn<S extends Tagged, Allowed extends S["_tag"]> =
+export type AllowedReturn<S extends Tagged, Allowed extends S["_tag"]> =
   | Variant<S, Allowed>
   | (BareTag<S> & Allowed)
   | undefined
@@ -210,16 +251,16 @@ type StateHandler<
       ? (state: Variant<S, K>, event: Variant<E, T>) => AllowedReturn<S, Allowed>
       : (state: Variant<S, K>, event: Variant<E, T>, emit: Emit<O>) => AllowedReturn<S, Allowed>)
 
-type AfterHandler<
+// Keep the handler's actual destination for checking against the owning state's graph.
+type ActivityHandler<
   S extends Tagged,
-  O extends Tagged,
   K extends S["_tag"],
-  Allowed extends S["_tag"],
+  O extends Tagged,
+  Args extends unknown[],
+  T,
 > =
-  | (BareTag<S> & Allowed)
-  | ([O] extends [never]
-      ? (state: Variant<S, K>) => AllowedReturn<S, Allowed>
-      : (state: Variant<S, K>, emit: Emit<O>) => AllowedReturn<S, Allowed>)
+  | (T & BareTag<S>)
+  | ((state: Variant<S, K>, ...args: [O] extends [never] ? Args : [...Args, emit: Emit<O>]) => T)
 
 export type AfterConfig<
   S extends Tagged,
@@ -227,39 +268,17 @@ export type AfterConfig<
   O extends Tagged,
   K extends S["_tag"],
   Allowed extends S["_tag"],
+  To extends AllowedReturn<S, Allowed> = AllowedReturn<S, Allowed>,
 > = {
   /** Delay in milliseconds, static (`undefined` / `Infinity` skips) or derived from the entered state. */
   readonly ms: number | undefined | ((state: Variant<S, K>) => number | undefined)
   /** Transition (or bare target tag) to run when the timer fires. */
-  readonly to: AfterHandler<S, O, K, Allowed>
+  readonly to: ActivityHandler<S, K, O, [], To>
   /** When `key` changes on a same-tag update, the timer resets. */
   readonly key?: (state: Variant<S, K>) => unknown
   /** Events whose accepted same-tag step resets the timer (`"*"` for any same-tag event). */
   readonly resetOn?: ResetOn<E>
 }
-
-type InvokeDone<
-  S extends Tagged,
-  K extends S["_tag"],
-  Allowed extends S["_tag"],
-  O extends Tagged,
-  A,
-> =
-  | (BareTag<S> & Allowed)
-  | ([O] extends [never]
-      ? (state: Variant<S, K>, result: NoInfer<A>) => AllowedReturn<S, Allowed>
-      : (state: Variant<S, K>, result: NoInfer<A>, emit: Emit<O>) => AllowedReturn<S, Allowed>)
-
-type InvokeFail<
-  S extends Tagged,
-  K extends S["_tag"],
-  Allowed extends S["_tag"],
-  O extends Tagged,
-> =
-  | (BareTag<S> & Allowed)
-  | ([O] extends [never]
-      ? (state: Variant<S, K>, error: unknown) => AllowedReturn<S, Allowed>
-      : (state: Variant<S, K>, error: unknown, emit: Emit<O>) => AllowedReturn<S, Allowed>)
 
 export type InvokeConfig<
   S extends Tagged,
@@ -269,30 +288,21 @@ export type InvokeConfig<
   O extends Tagged,
   R,
   A,
+  Done extends AllowedReturn<S, Allowed> = AllowedReturn<S, Allowed>,
+  Fail extends AllowedReturn<S, Allowed> = AllowedReturn<S, Allowed>,
 > = {
   readonly run: (state: Variant<S, K>, scope: InvokeScope<R>) => Promise<A>
-  readonly done: InvokeDone<S, K, Allowed, O, A>
-  readonly fail: InvokeFail<S, K, Allowed, O>
+  readonly done: ActivityHandler<S, K, O, [result: NoInfer<A>], Done>
+  readonly fail: ActivityHandler<S, K, O, [error: unknown], Fail>
   /** When `key` changes on a same-tag `on` update, the in-flight invoke aborts and restarts. */
   readonly key?: (state: Variant<S, K>) => unknown
   /** Events whose accepted same-tag step aborts and restarts the in-flight invoke (`"*"` for any). */
   readonly resetOn?: ResetOn<E>
-  /** Defaults to `true`. Set to `false` so an in-flight mutation settles even after unmount. */
-  readonly abortOnUnsubscribe?: boolean
 }
 
 export type InvokeDef<A> = {
   readonly [invokeResultBrand]: () => A
 }
-
-export type InvokeBuilder<
-  S extends Tagged,
-  K extends S["_tag"],
-  Allowed extends S["_tag"],
-  E extends Tagged,
-  O extends Tagged,
-  R,
-> = <A>(config: InvokeConfig<S, K, Allowed, E, O, R, A>) => InvokeDef<A>
 
 export type EffectFn<S extends Tagged, E extends Tagged, R = never> = (
   state: S,
@@ -351,17 +361,11 @@ export type ScopedMap<S extends Tagged, E extends Tagged> = {
 
 export type ScopedEffectMap<S extends Tagged> = Readonly<Record<string, ScopedFrom<S>>>
 
-type Node<
-  S extends Tagged,
-  E extends Tagged,
-  O extends Tagged,
-  R,
-  K extends S["_tag"],
-  To,
-  InvBox,
-> = {
+type Node<S extends Tagged, E extends Tagged, O extends Tagged, K extends S["_tag"], To> = {
   /** The other states this one may move to. Omit or pass `[]` for a final state. */
   readonly to?: To & ToInput<S, K>
+  /** Keep active work alive without subscribers until the machine leaves detached states. */
+  readonly detached?: boolean
   /**
    * Each handler takes the current state and the event and returns the next state (or bare tag),
    * or `undefined` to refuse. Payloadless targets can be written directly as a bare tag string.
@@ -371,32 +375,7 @@ type Node<
   readonly on?: {
     readonly [T in E["_tag"]]?: StateHandler<S, E, O, K, K | ToTags<NoInfer<To>>, T>
   }
-  /** Optional declarative timer scoped to being in this state. Can coexist with `invoke` or `effect`. */
-  readonly after?: AfterConfig<S, E, O, K, K | ToTags<NoInfer<To>>>
-} & (
-  | {
-      readonly invoke?: never
-      readonly effect?: never
-    }
-  | {
-      /**
-       * Single-shot async work scoped to this state. Settling runs `done` or `fail` through the
-       * state that started it, dropping late settlements once the state is exited. Mutually
-       * exclusive with per-state `effect`.
-       */
-      readonly invoke: (task: InvokeBuilder<S, K, K | ToTags<NoInfer<To>>, E, O, R>) => InvBox
-      readonly effect?: never
-    }
-  | {
-      readonly invoke?: never
-      /**
-       * Multi-event ongoing activity (such as a stream, upload progress, WebSocket, or observer).
-       * Runs on enter/restore once subscribed, aborts `signal` on exit or last unsubscribe, and
-       * reports events via `send`. Mutually exclusive with per-state `invoke`.
-       */
-      readonly effect: EffectDef<Variant<S, K>, E, R>
-    }
-)
+}
 
 // Presence-based extraction: only keys whose inferred value is an `InvokeDef<A>` are kept,
 // so `Promise<any>`, `Promise<unknown>`, `Promise<void>`, and `Promise<never>` are all preserved accurately.
@@ -404,13 +383,15 @@ export type ExtractInvokes<S extends Tagged, Inv> = {
   readonly [
     K in keyof Inv & S["_tag"] as 0 extends 1 & Inv[K]
       ? never
-      : [Inv[K]] extends [InvokeDef<infer _>]
-        ? K
-        : never
+      : [Inv[K]] extends [never]
+        ? never
+        : [Inv[K]] extends [InvokeDef<infer _>]
+          ? K
+          : never
   ]: Inv[K] extends InvokeDef<infer A> ? A : never
 }
 
-type FromTags<S extends Tagged, Entry> = Entry extends "*"
+export type FromTags<S extends Tagged, Entry> = Entry extends "*"
   ? S["_tag"]
   : Entry extends ReadonlyArray<S["_tag"]>
     ? Entry[number]
@@ -424,9 +405,11 @@ export type Definition<
   G extends GraphInput<S>,
   F extends ScopedMap<S, E>,
   Inv extends { readonly [K in S["_tag"]]?: unknown },
-  A extends ScopedEffectMap<S> = EmptyRecord,
+  Spec = { state: S; event: E; output: O; deps: R },
 > = {
   readonly initial: StateInput<S>
+  /** Keyed work or shared effects, or a pair containing one of each. */
+  readonly use?: MachineUse<Spec>
   /**
    * Shared handlers scoped to an explicit `from` list of state tags (or `"*"` for all states).
    * A state's own `on` overrides a scoped handler for the same event. Return `undefined` to refuse.
@@ -437,40 +420,13 @@ export type Definition<
       readonly handle: ScopedHandle<S, E, O, NormalizeGraph<S, G>, FromTags<S, F[T]>, T>
     }
   }
-  /**
-   * Ongoing effects scoped to a subset of states (or `"*"` for all states). Start when entering
-   * `from` while subscribed, stay alive across transitions within `from` (unless `key` changes),
-   * and abort when leaving `from`, on last unsubscribe, or on `actor.stop()`. Coexists with
-   * per-state `invoke` and `effect`.
-   */
-  readonly effect?: {
-    readonly [Name in keyof A]: {
-      readonly from: A[Name]
-      readonly start: EffectFn<Variant<S, FromTags<S, NoInfer<A[Name]>>>, E, R>
-      readonly catch?: (error: unknown) => EventInput<E>
-      /** When `key` changes across transitions inside `from`, the scoped effect aborts and restarts. */
-      readonly key?: (state: Variant<S, FromTags<S, NoInfer<A[Name]>>>) => unknown
-    }
-  }
   /** Every state tag must appear, so adding a state to the union fails the build until it is handled. */
   readonly states: {
-    readonly [K in keyof G & S["_tag"]]: Node<
-      S,
-      E,
-      O,
-      R,
-      K,
-      G[K],
-      // oxlint-disable-next-line typescript/no-explicit-any
-      K extends keyof Inv
-        ? Inv[K] extends InvokeDef<any>
-          ? Inv[K]
-          : InvokeDef<any>
-        : InvokeDef<any>
-    >
+    readonly [K in keyof G & S["_tag"]]: Node<S, E, O, K, G[K]>
   } & {
-    readonly [K in keyof Inv & S["_tag"]]?: {
-      readonly invoke?: (...args: ReadonlyArray<never>) => Inv[K]
+    readonly [K in keyof Inv & S["_tag"]]: {
+      /** A timer, a request or a stream. Pair a timer with either of the other two. */
+      readonly use?: StateUse<Spec, K, K | ToTags<NoInfer<G[K]>>, Inv[K]>
     }
   }
 }
@@ -500,9 +456,13 @@ export type Machine<
   // (contravariant `done` parameter) while concrete machines carry exact `ExtractInvokes`.
   // oxlint-disable-next-line typescript/no-explicit-any
   Inv extends Record<string, unknown> = any,
+  Public extends E = NoInfer<E>,
 > = {
+  readonly [publicEvents]?: () => Public
   readonly initial: S
   readonly graph: G
+  /** Collect keyed alarms without starting any work or reading a clock. */
+  readonly alarms: (state: S) => ReadonlyMap<WorkKey, Alarm<E>>
   /**
    * Pure: collects what handlers queue with `emit` into `step.outputs` and runs none of it.
    * Throws `IllegalTransition` when a handler returns a state its `to` does not list.
@@ -537,7 +497,33 @@ export type Machine<
   readonly [machineDepsBrand]?: () => R
 }
 
-/** Rejected on pending `actor.waitFor` / `actor.waitForStep` promises when `actor.stop()` is called. */
+/** Machine input for actors and UI bindings. Retains the public event union. */
+// oxlint-disable-next-line typescript/no-explicit-any
+export type ActorMachine<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged,
+  R,
+  Public extends E,
+> = Machine<S, E, O, R, Graph<S>, any, Public>
+
+/** A synchronous chain of sends failed to stabilize within the actor's budget. */
+export class StepLimit extends Error {
+  readonly _tag = "StepLimit"
+  override readonly name = "StepLimit"
+  readonly limit: number
+  readonly state: string
+  readonly trigger: string
+
+  constructor(limit: number, { state, trigger }: { state: string; trigger: string }) {
+    super(`Actor exceeded ${limit} synchronous steps in "${state}" before "${trigger}"`)
+    this.limit = limit
+    this.state = state
+    this.trigger = trigger
+  }
+}
+
+/** Rejected by waitFor and waitForStep when the actor stops. */
 export class ActorStopped extends Error {
   readonly _tag = "ActorStopped"
   override readonly name = "ActorStopped"
@@ -547,14 +533,21 @@ export class ActorStopped extends Error {
   }
 }
 
-export type Actor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged> = {
+export type Actor<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = Tagged,
+  Public extends E = E,
+> = {
   /** Pre-load initial state, used by SSR/hydration before client storage takes over. */
   readonly initial: S
   readonly get: () => S
-  readonly send: (event: EventInput<E>) => void
+  /** Keep the actor active independently of subscriptions, until stop(). Idempotent. */
+  readonly start: () => Actor<S, E, O, Public>
+  readonly send: (event: EventInput<Public>) => void
   /** `machine.can` against the current state (or `at`, when checking a rendered snapshot). */
-  readonly can: (event: EventInput<E>, at?: S) => boolean
-  /** Svelte store contract: calls `listener` now, then on every change. */
+  readonly can: (event: EventInput<Public>, at?: S) => boolean
+  /** Calls the listener now and on every change. After stop, delivers only the final snapshot. */
   readonly subscribe: (listener: (state: S) => void) => () => void
   /**
    * Resolves with the first state matching a tag, list of tags, or predicate. Checks `actor.get()`
@@ -591,10 +584,8 @@ export type Actor<S extends Tagged, E extends Tagged, O extends Tagged = Tagged>
       options?: { readonly signal?: AbortSignal },
     ): Promise<StepRecord<S, E, O>>
   }
-  /**
-   * Aborts all running activities (including `abortOnUnsubscribe: false` invokes) and timers,
-   * drops queued follow-up steps and listeners, and rejects pending `waitFor` / `waitForStep` promises.
-   */
+  readonly stopped: boolean
+  /** Permanently cancel work, drop queued inputs and observers, and reject pending and future waits. */
   readonly stop: () => void
 }
 
@@ -611,7 +602,7 @@ export type Slot<S, Saved = S> = {
 
 export type DepsInput<R> = R | (() => R)
 
-export type ActorOptions<
+export type ActorSettings<
   S extends Tagged,
   E extends Tagged,
   O extends Tagged = never,
@@ -619,16 +610,32 @@ export type ActorOptions<
 > = {
   /** Starting state (or bare tag) or lazy initializer (also the fallback when `slot` is empty or discards saved data). */
   readonly initial?: InitialInput<S>
+  /** Clock for all timers. Defaults to Date.now and setTimeout. */
+  readonly clock?: Clock
+  /** Maximum synchronous steps in one drain. Defaults to 10,000. */
+  readonly maxSteps?: number
+  /** Reports uncaught background errors. Defaults to throwing on a microtask. */
+  readonly onError?: (error: unknown) => void
   /** Persistence slot loaded once at creation and saved on each committing step. */
   readonly slot?: Slot<S>
   /** Runs for every step, including `ignored` and `refused`, for logging or devtools. */
   readonly onStep?: (record: StepRecord<S, E, O>) => void
-} & ([O] extends [never]
-  ? { readonly onOutput?: never }
-  : {
-      /** Runs each one-shot output emitted by a handler, once per step, in queue order. */
-      readonly onOutput: OutputHandler<O>
-    }) &
+  readonly deps?: DepsInput<R>
+  readonly onOutput?: OutputHandler<O>
+}
+
+export type ActorOptions<
+  S extends Tagged,
+  E extends Tagged,
+  O extends Tagged = never,
+  R = never,
+> = ActorSettings<S, E, O, R> &
+  ([O] extends [never]
+    ? { readonly onOutput?: never }
+    : {
+        /** Runs each one-shot output emitted by a handler, once per step, in queue order. */
+        readonly onOutput: OutputHandler<O>
+      }) &
   ([R] extends [never]
     ? { readonly deps?: never }
     : {

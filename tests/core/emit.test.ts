@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest"
 
-import { actor, IllegalTransition, machine, type Emit } from "../../src/index.ts"
+import * as f from "../../src/index.ts"
 import { verify } from "../../src/verify.ts"
 import { cartMachine, formatOutput, shop, type Cart } from "../shop.ts"
 
@@ -10,7 +10,7 @@ afterEach(() => {
 
 test("an output runs once per send, however many listen", () => {
   const lines: Array<string> = []
-  const running = actor(cartMachine, { onOutput: (output) => lines.push(formatOutput(output)) })
+  const running = f.actor(cartMachine, { onOutput: (output) => lines.push(formatOutput(output)) })
   running.subscribe(() => {})
   running.subscribe(() => {})
 
@@ -22,7 +22,7 @@ test("an output runs once per send, however many listen", () => {
 
 test("a refused step runs its outputs and notifies no listener", () => {
   const lines: Array<string> = []
-  const running = actor(cartMachine, { onOutput: (output) => lines.push(formatOutput(output)) })
+  const running = f.actor(cartMachine, { onOutput: (output) => lines.push(formatOutput(output)) })
   const seen: Array<Cart> = []
   running.subscribe((state) => seen.push(state))
 
@@ -35,26 +35,26 @@ test("a refused step runs its outputs and notifies no listener", () => {
 test("a refused step leaves the running activity running", () => {
   const signals: Array<AbortSignal> = []
   type Door = { _tag: "closed"; locked: boolean }
-  const door = machine<{ state: Door; event: { _tag: "open" }; output: { _tag: "locked" } }>()({
+  const door = f.machine<{ state: Door; event: { _tag: "open" }; output: { _tag: "locked" } }>()({
     initial: { _tag: "closed", locked: true },
     states: {
       closed: {
         on: {
           open: (_, __, emit) => {
             emit("locked")
-            return
+            return undefined
           },
         },
-        effect: {
+        use: f.effect({
           resetOn: "open",
           start: (_, { signal }) => {
             signals.push(signal)
           },
-        },
+        }),
       },
     },
   })
-  const running = actor(door, { onOutput: () => {} })
+  const running = f.actor(door, { onOutput: () => {} })
   running.subscribe(() => {})
 
   running.send({ _tag: "open" })
@@ -64,7 +64,7 @@ test("a refused step leaves the running activity running", () => {
 
 test("listeners see the new state before outputs run, and outputs run before `run`", () => {
   const lines: Array<string> = []
-  const running = actor(
+  const running = f.actor(
     shop(() => lines.push("charge")),
     { onOutput: (output) => lines.push(formatOutput(output)) },
   )
@@ -86,7 +86,7 @@ test("listeners see the new state before outputs run, and outputs run before `ru
 
 test("a send from `onOutput` waits for the current step, including its `run`", () => {
   const lines: Array<string> = []
-  const running = actor(
+  const running = f.actor(
     shop(() => lines.push("charge")),
     {
       initial: { _tag: "cart", items: 1 },
@@ -113,7 +113,7 @@ test("a send from `onOutput` waits for the current step, including its `run`", (
 
 test("a step that leaves the graph drops its outputs", () => {
   const lines: Array<string> = []
-  const door = machine<{
+  const door = f.machine<{
     state: { _tag: "open" } | { _tag: "closed" }
     event: { _tag: "push" }
     output: { _tag: "toast"; message: string }
@@ -124,7 +124,7 @@ test("a step that leaves the graph drops its outputs", () => {
         to: [],
         // The cast stands in for JavaScript callers and `any` data.
         on: {
-          push: ((_: unknown, __: unknown, emit: Emit<{ _tag: "toast"; message: string }>) => {
+          push: ((_: unknown, __: unknown, emit: f.Emit<{ _tag: "toast"; message: string }>) => {
             emit({ _tag: "toast", message: "Closed" })
             return { _tag: "closed" }
           }) as never,
@@ -133,10 +133,10 @@ test("a step that leaves the graph drops its outputs", () => {
       closed: { to: [] },
     },
   })
-  const running = actor(door, { onOutput: (out) => lines.push(`${out._tag}: ${out.message}`) })
+  const running = f.actor(door, { onOutput: (out) => lines.push(`${out._tag}: ${out.message}`) })
   running.subscribe(() => {})
 
-  expect(() => running.send({ _tag: "push" })).toThrow(IllegalTransition)
+  expect(() => running.send({ _tag: "push" })).toThrow(f.IllegalTransition)
   expect(lines).toEqual([])
   expect(running.get()).toEqual({ _tag: "open" })
 })
@@ -145,17 +145,17 @@ test("restoring, subscribing, `verify` and `can` run no outputs", () => {
   const lines: Array<string> = []
   const onOutput = (output: Parameters<typeof formatOutput>[0]) => lines.push(formatOutput(output))
 
-  actor(cartMachine, { initial: { _tag: "cart", items: 2 }, onOutput }).subscribe(() => {})
+  f.actor(cartMachine, { initial: { _tag: "cart", items: 2 }, onOutput }).subscribe(() => {})
   verify(cartMachine, { events: [{ _tag: "add" }, { _tag: "pay" }, { _tag: "confirm" }], depth: 3 })
   cartMachine.can({ _tag: "cart", items: 0 }, { _tag: "pay" })
-  actor(cartMachine, { onOutput }).can({ _tag: "add" })
+  f.actor(cartMachine, { onOutput }).can({ _tag: "add" })
 
   expect(lines).toEqual([])
 })
 
 test("calling `emit` once its handler has returned throws", () => {
-  let late: Emit<{ _tag: "late" }> | undefined
-  const counter = machine<{
+  let late: f.Emit<{ _tag: "late" }> | undefined
+  const counter = f.machine<{
     state: { _tag: "count"; n: number }
     event: { _tag: "add" }
     output: { _tag: "late" }
@@ -179,10 +179,10 @@ test("calling `emit` once its handler has returned throws", () => {
   expect(() => late?.({ _tag: "late" })).toThrow("`emit` was called once its handler returned")
 })
 
-test("a throwing `onOutput` stops the outputs left and leaves `send` once `run` has started", () => {
+test("a throwing output leaves sibling outputs and startup intact", () => {
   const lines: Array<string> = []
   const toast = new Error("toast")
-  const running = actor(
+  const running = f.actor(
     shop(() => lines.push("charge")),
     {
       initial: { _tag: "cart", items: 1 },
@@ -196,14 +196,14 @@ test("a throwing `onOutput` stops the outputs left and leaves `send` once `run` 
   running.subscribe(() => {})
 
   expect(() => running.send({ _tag: "pay" })).toThrow(toast)
-  expect(lines).toEqual(["charge"])
+  expect(lines).toEqual(["track: pay", "charge"])
   expect(running.get()).toEqual({ _tag: "paying", items: 1 })
 })
 
 test("an `onOutput` that throws during an activity's send is reported, not turned into the activity's failure", async () => {
   type Upload = { _tag: "uploading" } | { _tag: "done" } | { _tag: "failed" }
   const toast = new Error("toast")
-  const upload = machine<{
+  const upload = f.machine<{
     state: Upload
     event: { _tag: "finish" } | { _tag: "fail" }
     output: { _tag: "done" }
@@ -219,13 +219,13 @@ test("an `onOutput` that throws during an activity's send is reported, not turne
           },
           fail: "failed",
         },
-        effect: {
+        use: f.effect({
           start: async (_, { send }) => {
             await Promise.resolve()
             send("finish")
           },
           catch: () => "fail",
-        },
+        }),
       },
       done: {},
       failed: {},
@@ -233,7 +233,7 @@ test("an `onOutput` that throws during an activity's send is reported, not turne
   })
   const reported: Array<() => void> = []
   vi.stubGlobal("queueMicrotask", (task: () => void) => reported.push(task))
-  const running = actor(upload, {
+  const running = f.actor(upload, {
     onOutput: () => {
       throw toast
     },

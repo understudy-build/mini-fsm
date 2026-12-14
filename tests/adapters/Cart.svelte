@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { createMachine } from '../../src/adapters/svelte.ts'
   import type { Persist } from '../../src/persist.ts'
   import { CartZod, cartMachine } from '../shop.ts'
 
   const { persist }: { persist: Persist } = $props()
   const cart = createMachine(cartMachine, {
-    slot: persist('cart', CartZod),
+    slot: untrack(() => persist('cart', CartZod)),
     onOutput: () => {},
   })
   const items = $derived(cart.state._tag === 'paid' ? 0 : cart.state.items)

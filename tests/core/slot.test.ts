@@ -123,6 +123,5 @@ test("a save that throws comes out of `send`, and the state stays committed and 
   expect(() => running.send({ _tag: "pay" })).toThrow(full)
 
   expect(running.get()).toEqual({ _tag: "paying", items: 1 })
-  // Like a throwing listener, it stops the listeners and outputs left.
-  expect(lines).toEqual(["charge"])
+  expect(lines).toEqual(["toast: Paying", "track: pay", "charge"])
 })

@@ -15,24 +15,7 @@ import {
   createMachine as createSvelte,
 } from "../../src/adapters/svelte.ts"
 import { useActor as useVueActor, useMachine as useVue } from "../../src/adapters/vue.ts"
-import {
-  actor,
-  machine,
-  match,
-  matches,
-  type Actor,
-  type Definition,
-  type DepsOf,
-  type EventOf,
-  type InvokesOf,
-  type Machine,
-  type OutputMeta,
-  type OutputOf,
-  type StateOf,
-  type StepRecord,
-  type Tagged,
-  type Variant,
-} from "../../src/index.ts"
+import * as f from "../../src/index.ts"
 import { verify, type Report, type VerifyOptions } from "../../src/verify.ts"
 import { searchMachine, type Event, type State } from "../search.ts"
 import { cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop.ts"
@@ -40,41 +23,43 @@ import { cartMachine, type Cart, type CartEvent, type CartOutput } from "../shop
 type Door = { _tag: "open" } | { _tag: "closed"; locked: boolean } | { _tag: "welded" }
 type Push = { _tag: "push" } | { _tag: "weld" }
 
-const door = machine<{ state: Door; event: Push }>()
+const door = f.machine<{ state: Door; event: Push }>()
 
 // An actor is a Svelte readable store, so `$search` works in markup.
-expectTypeOf(actor(searchMachine)).toExtend<Readable<State>>()
+expectTypeOf(f.actor(searchMachine)).toExtend<Readable<State>>()
 
 // The graph keeps each state's normalized literal exits (including single-tag `to` and omitted `to`).
 expectTypeOf(searchMachine.graph.idle).toEqualTypeOf<readonly ["loading"]>()
 expectTypeOf(cartMachine.graph.paid).toEqualTypeOf<readonly []>()
 
 // Exported type helpers extract unions from machines and actors.
-expectTypeOf<StateOf<typeof searchMachine>>().toEqualTypeOf<State>()
-expectTypeOf<EventOf<typeof searchMachine>>().toEqualTypeOf<Event>()
-expectTypeOf<OutputOf<typeof searchMachine>>().toEqualTypeOf<never>()
-expectTypeOf<DepsOf<typeof searchMachine>>().toEqualTypeOf<never>()
-expectTypeOf<OutputOf<typeof cartMachine>>().toEqualTypeOf<CartOutput>()
-expectTypeOf<StateOf<ReturnType<typeof actor<Cart, CartEvent, CartOutput>>>>().toEqualTypeOf<Cart>()
+expectTypeOf<f.StateOf<typeof searchMachine>>().toEqualTypeOf<State>()
+expectTypeOf<f.EventOf<typeof searchMachine>>().toEqualTypeOf<Event>()
+expectTypeOf<f.OutputOf<typeof searchMachine>>().toEqualTypeOf<never>()
+expectTypeOf<f.DepsOf<typeof searchMachine>>().toEqualTypeOf<never>()
+expectTypeOf<f.OutputOf<typeof cartMachine>>().toEqualTypeOf<CartOutput>()
 expectTypeOf<
-  EventOf<ReturnType<typeof actor<Cart, CartEvent, CartOutput>>>
+  f.StateOf<ReturnType<typeof f.actor<Cart, CartEvent, CartOutput>>>
+>().toEqualTypeOf<Cart>()
+expectTypeOf<
+  f.EventOf<ReturnType<typeof f.actor<Cart, CartEvent, CartOutput>>>
 >().toEqualTypeOf<CartEvent>()
-expectTypeOf<Variant<State, "loading">>().toEqualTypeOf<{
+expectTypeOf<f.Variant<State, "loading">>().toEqualTypeOf<{
   readonly _tag: "loading"
   readonly query: string
 }>()
 
 // `matches` narrows a tagged union to the listed variants, and `match` returns the union of all arm results.
 const checkMatches = (s: State) => {
-  if (matches(s, "loading", "failure")) {
-    expectTypeOf(s).toEqualTypeOf<Variant<State, "loading" | "failure">>()
-    const subset = match(s, {
+  if (f.matches(s, "loading", "failure")) {
+    expectTypeOf(s).toEqualTypeOf<f.Variant<State, "loading" | "failure">>()
+    const subset = f.match(s, {
       loading: ({ query }) => query,
       failure: ({ error }) => error.length,
     })
     expectTypeOf(subset).toEqualTypeOf<string | number>()
   }
-  const mixed = match(s, {
+  const mixed = f.match(s, {
     idle: () => null,
     loading: ({ query }) => query,
     success: ({ items }) => items.length,
@@ -85,16 +70,16 @@ const checkMatches = (s: State) => {
   expectTypeOf(mixed).toEqualTypeOf<string | number | null>()
 
   // @ts-expect-error `matches` requires at least one tag
-  matches(s)
+  f.matches(s)
 
   // @ts-expect-error missing `failure` arm
-  match(s, {
+  f.match(s, {
     idle: () => 0,
     loading: () => 1,
     success: () => 2,
   })
 
-  match(s, {
+  f.match(s, {
     idle: () => 0,
     loading: () => 1,
     success: () => 2,
@@ -107,40 +92,39 @@ void checkMatches
 
 // Narrowed `transition` return type from a narrowed state.
 const idleStep = searchMachine.transition({ _tag: "idle" }, { _tag: "search", query: "ts" })
-if (idleStep._tag === "entered" || idleStep._tag === "stayed") {
-  expectTypeOf(idleStep.state).toEqualTypeOf<Variant<State, "idle" | "loading">>()
-}
+expectTypeOf(idleStep._tag).toEqualTypeOf<"entered">()
+expectTypeOf(idleStep.state).toEqualTypeOf<f.Variant<State, "loading">>()
 
 // Specific machines still assign to wide `Machine<S, E>`.
 const acceptWide = <S extends { readonly _tag: string }, E extends { readonly _tag: string }>(
-  _m: Machine<S, E>,
+  _m: f.Machine<S, E>,
 ) => {}
 acceptWide(searchMachine)
 
 // `onOutput` is required when `output` is declared, accepts a function or exhaustive map, and is disallowed when omitted.
 // @ts-expect-error cartMachine declares CartOutput so `options.onOutput` is required
-actor(cartMachine)
+f.actor(cartMachine)
 // @ts-expect-error cartMachine requires `onOutput` in options
-actor(cartMachine, {})
-actor(cartMachine, { onOutput: (output) => expectTypeOf(output).toEqualTypeOf<CartOutput>() })
-actor(cartMachine, {
+f.actor(cartMachine, {})
+f.actor(cartMachine, { onOutput: (output) => expectTypeOf(output).toEqualTypeOf<CartOutput>() })
+f.actor(cartMachine, {
   onOutput: {
     toast: ({ message }) => expectTypeOf(message).toEqualTypeOf<string>(),
     track: ({ event }) => expectTypeOf(event).toEqualTypeOf<string>(),
   },
 })
-actor(cartMachine, {
+f.actor(cartMachine, {
   // @ts-expect-error exhaustive map requires `track`
   onOutput: {
     toast: () => {},
   },
 })
 // @ts-expect-error searchMachine emits no outputs so `onOutput` is disallowed
-actor(searchMachine, { onOutput: () => {} })
+f.actor(searchMachine, { onOutput: () => {} })
 // @ts-expect-error searchMachine declares no deps so `deps` is disallowed
-actor(searchMachine, { deps: {} })
+f.actor(searchMachine, { deps: {} })
 
-// `deps` + plain-object `invoke` + `after` + scoped `on` + bare-tag shorthands: full inference checks.
+// `deps` + inline `invoke` + `after` + scoped `on` + bare-tag shorthands: full inference checks.
 type Payment =
   | { readonly _tag: "idle" }
   | { readonly _tag: "paying"; readonly invoice: string }
@@ -162,7 +146,7 @@ type PaymentDeps = {
   ) => Promise<{ readonly _tag: "paid" } | { readonly _tag: "redirect"; readonly url: string }>
 }
 
-const paymentMachine = machine<{
+const paymentMachine = f.machine<{
   state: Payment
   event: PaymentEvent
   output: PaymentOutput
@@ -186,52 +170,47 @@ const paymentMachine = machine<{
     },
     paying: {
       to: ["idle", "confirming"],
-      invoke: (task) =>
-        task({
-          run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
-          done: ({ invoice }, result, emit) => {
-            expectTypeOf(result).toEqualTypeOf<"paid" | "challenged">()
-            if (result === "challenged") return { _tag: "confirming", invoice }
-            emit("settled")
-            return "idle"
-          },
-          fail: (_, error, emit) => {
-            emit({ _tag: "payFailed", error })
-            return "idle"
-          },
-        }),
+      use: f.invoke({
+        run: ({ invoice }, { deps, signal }) => deps.pay(invoice, { signal }),
+        done: ({ invoice }, result, emit) => {
+          expectTypeOf(result).toEqualTypeOf<"paid" | "challenged">()
+          if (result === "challenged") return { _tag: "confirming", invoice }
+          emit("settled")
+          return "idle"
+        },
+        fail: (_, error, emit) => {
+          emit({ _tag: "payFailed", error })
+          return "idle"
+        },
+      }),
     },
     confirming: {
       to: ["idle", "redirecting"],
-      invoke: (task) =>
-        task({
-          run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
-          done: ({ invoice }, result, emit) => {
-            if (result._tag === "paid") {
-              emit("settled")
-              return "idle"
-            }
-            emit({ _tag: "redirect", url: result.url })
-            return { _tag: "redirecting", invoice }
-          },
-          fail: (_, error, emit) => {
-            emit({ _tag: "payFailed", error })
+      use: f.invoke({
+        run: ({ invoice }, { deps, signal }) => deps.confirm(invoice, { signal }),
+        done: ({ invoice }, result, emit) => {
+          if (result._tag === "paid") {
+            emit("settled")
             return "idle"
-          },
-        }),
+          }
+          emit({ _tag: "redirect", url: result.url })
+          return { _tag: "redirecting", invoice }
+        },
+        fail: (_, error, emit) => {
+          emit({ _tag: "payFailed", error })
+          return "idle"
+        },
+      }),
     },
     redirecting: {
       to: "idle",
-      after: {
-        ms: (state) => state.invoice.length * 1000,
-        to: "idle",
-      },
+      use: f.after((state) => state.invoice.length * 1000, "idle"),
     },
   },
 })
 
-expectTypeOf<DepsOf<typeof paymentMachine>>().toEqualTypeOf<PaymentDeps>()
-expectTypeOf<InvokesOf<typeof paymentMachine>>().toEqualTypeOf<{
+expectTypeOf<f.DepsOf<typeof paymentMachine>>().toEqualTypeOf<PaymentDeps>()
+expectTypeOf<f.InvokesOf<typeof paymentMachine>>().toEqualTypeOf<{
   readonly paying: "paid" | "challenged"
   readonly confirming:
     | { readonly _tag: "paid" }
@@ -250,34 +229,41 @@ const paymentOutputs = {
 
 // `deps` and `onOutput` are both required on `actor` and every framework adapter.
 // @ts-expect-error deps is required
-actor(paymentMachine, { onOutput: paymentOutputs })
+f.actor(paymentMachine, { onOutput: paymentOutputs })
 // @ts-expect-error onOutput is required
-actor(paymentMachine, { deps: fakePaymentDeps })
-const paymentActor = actor(paymentMachine, {
+f.actor(paymentMachine, { deps: fakePaymentDeps })
+const paymentActor = f.actor(paymentMachine, {
   initial: () => "idle",
   deps: fakePaymentDeps,
   onOutput: paymentOutputs,
 })
-actor(paymentMachine, {
+f.actor(paymentMachine, {
   initial: "idle",
   deps: fakePaymentDeps,
   onOutput: paymentOutputs,
 })
 // @ts-expect-error `paying` has required `invoice` field, so bare string `initial` is disallowed
-actor(paymentMachine, { initial: "paying", deps: fakePaymentDeps, onOutput: paymentOutputs })
+f.actor(paymentMachine, { initial: "paying", deps: fakePaymentDeps, onOutput: paymentOutputs })
 
 // String shorthand works for bare events (`cancel`), and is rejected for payloaded events (`pay`).
 paymentActor.send("cancel")
 paymentActor.can("cancel")
-paymentMachine.transition({ _tag: "paying", invoice: "1" }, "cancel")
+const paying = paymentMachine.transition({ _tag: "idle" }, { _tag: "pay", invoice: "1" })
+expectTypeOf(paying.state).toEqualTypeOf<f.Variant<Payment, "paying">>()
+const cancelled = paymentMachine.transition(paying.state, "cancel")
+expectTypeOf(cancelled._tag).toEqualTypeOf<"entered" | "refused">()
+if (cancelled._tag === "entered")
+  expectTypeOf(cancelled.state).toEqualTypeOf<f.Variant<Payment, "idle">>()
+// @ts-expect-error a payment has no amount field
+paymentMachine.transition({ _tag: "idle" }, { _tag: "pay", invoice: "1", amount: 10 })
 // @ts-expect-error `pay` requires `{ invoice: string }`
 paymentActor.send("pay")
 // @ts-expect-error `pay` requires `{ invoice: string }`
 paymentActor.can("pay")
-expectTypeOf<EventOf<typeof paymentMachine>>().toEqualTypeOf<PaymentEvent>()
-expectTypeOf<EventOf<typeof paymentActor>>().toEqualTypeOf<PaymentEvent>()
+expectTypeOf<f.EventOf<typeof paymentMachine>>().toEqualTypeOf<PaymentEvent>()
+expectTypeOf<f.EventOf<typeof paymentActor>>().toEqualTypeOf<PaymentEvent>()
 
-actor(paymentMachine, { deps: () => fakePaymentDeps, onOutput: paymentOutputs })
+f.actor(paymentMachine, { deps: () => fakePaymentDeps, onOutput: paymentOutputs })
 useReact(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 useVue(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSolid(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
@@ -285,12 +271,12 @@ createSvelte(paymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs }
 
 // `MachineSpec["deps"]` rejects callable types and unions containing functions.
 // @ts-expect-error bare function deps is disallowed
-machine<{ state: Door; event: Push; deps: () => void }>()
+f.machine<{ state: Door; event: Push; deps: () => void }>()
 // @ts-expect-error union containing a callable is disallowed
-machine<{ state: Door; event: Push; deps: { readonly x: number } | (() => void) }>()
+f.machine<{ state: Door; event: Push; deps: { readonly x: number } | (() => void) }>()
 
 // Scoped `on` prevents spreading `state` into an illegal or malformed variant, and accepts bare target tags.
-machine<{ state: Payment; event: PaymentEvent }>()({
+f.machine<{ state: Payment; event: PaymentEvent }>()({
   initial: "idle",
   on: {
     cancel: { from: ["paying", "confirming"], handle: "idle" },
@@ -303,7 +289,7 @@ machine<{ state: Payment; event: PaymentEvent }>()({
   },
 })
 
-machine<{ state: Payment; event: PaymentEvent }>()({
+f.machine<{ state: Payment; event: PaymentEvent }>()({
   initial: "idle",
   on: {
     cancel: {
@@ -325,18 +311,17 @@ type FetchState =
   | { readonly _tag: "loading" }
   | { readonly _tag: "done" }
   | { readonly _tag: "err" }
-const fetchAny = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+const fetchAny = f.machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
   initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          // oxlint-disable-next-line typescript/no-explicit-any
-          run: async (): Promise<any> => ({ ok: true }),
-          done: "done",
-          fail: "err",
-        }),
+      use: f.invoke({
+        // oxlint-disable-next-line typescript/no-explicit-any
+        run: async (): Promise<any> => ({ ok: true }),
+        done: "done",
+        fail: "err",
+      }),
     },
     done: {},
     err: {},
@@ -349,23 +334,22 @@ verify(fetchAny, {
 })
 verify(fetchAny, { events: [], invokes: { loading: { done: [{ ok: true }] } } })
 
-const fetchUnknown = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+const fetchUnknown = f.machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
   initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          run: async (): Promise<unknown> => "raw",
-          done: "done",
-          fail: "err",
-        }),
+      use: f.invoke({
+        run: async (): Promise<unknown> => "raw",
+        done: "done",
+        fail: "err",
+      }),
     },
     done: {},
     err: {},
   },
 })
-expectTypeOf<InvokesOf<typeof fetchUnknown>>().toEqualTypeOf<{ readonly loading: unknown }>()
+expectTypeOf<f.InvokesOf<typeof fetchUnknown>>().toEqualTypeOf<{ readonly loading: unknown }>()
 verify(fetchUnknown, {
   events: [],
   // @ts-expect-error `Promise<unknown>` requires explicit `done` samples
@@ -373,20 +357,19 @@ verify(fetchUnknown, {
 })
 verify(fetchUnknown, { events: [], invokes: { loading: { done: ["raw"] } } })
 
-const fetchMaybeVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+const fetchMaybeVoid = f.machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
   initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          run: async (): Promise<string | void> => undefined,
-          done: (_, result) => {
-            expectTypeOf(result).toEqualTypeOf<string | void>()
-            return "done"
-          },
-          fail: "err",
-        }),
+      use: f.invoke({
+        run: async (): Promise<string | void> => undefined,
+        done: (_, result) => {
+          expectTypeOf(result).toEqualTypeOf<string | void>()
+          return "done"
+        },
+        fail: "err",
+      }),
     },
     done: {},
     err: {},
@@ -398,17 +381,16 @@ verify(fetchMaybeVoid, {
   invokes: { loading: {} },
 })
 
-const fetchVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+const fetchVoid = f.machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
   initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          run: async () => {},
-          done: "done",
-          fail: "err",
-        }),
+      use: f.invoke({
+        run: async () => {},
+        done: "done",
+        fail: "err",
+      }),
     },
     done: {},
     err: {},
@@ -417,18 +399,17 @@ const fetchVoid = machine<{ state: FetchState; event: { readonly _tag: "go" } }>
 verify(fetchVoid, { events: [], invokes: { loading: {} } })
 
 // Non-Promise `invoke.run` reports its compile error directly on `run`.
-machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
+f.machine<{ state: FetchState; event: { readonly _tag: "go" } }>()({
   initial: "loading",
   states: {
     loading: {
       to: ["done", "err"],
-      invoke: (task) =>
-        task({
-          // @ts-expect-error `invoke.run` must return a Promise
-          run: () => 42,
-          done: "done",
-          fail: "err",
-        }),
+      use: f.invoke({
+        // @ts-expect-error `invoke.run` must return a Promise
+        run: () => 42,
+        done: "done",
+        fail: "err",
+      }),
     },
     done: {},
     err: {},
@@ -506,7 +487,7 @@ door({
 })
 
 // Bare `emit` rejects outputs with required fields.
-machine<{
+f.machine<{
   state: { readonly _tag: "a" }
   event: { readonly _tag: "go" }
   output: { readonly _tag: "ping" } | { readonly _tag: "msg"; readonly text: string }
@@ -612,12 +593,13 @@ door({
   initial: "open",
   states: {
     open: {
-      after: {
+      to: ["closed", "welded"],
+      use: f.after({
         ms: 100,
         to: "open",
         // @ts-expect-error `resetOn` only names events: `pull` is not one
         resetOn: ["pull"],
-      },
+      }),
     },
     closed: {},
     welded: {},
@@ -662,7 +644,7 @@ door({
     open: {
       to: "closed",
       // @ts-expect-error `after.to` cannot move to `welded`
-      after: { ms: 100, to: "welded" },
+      use: f.after(100, "welded"),
     },
     closed: {},
     welded: {},
@@ -677,11 +659,11 @@ type BareTestEvent =
   | { readonly _tag: "multi"; readonly x: number }
   | { readonly _tag: "multi"; readonly y: string }
 
-const bareMachine = machine<{ state: { readonly _tag: "a" }; event: BareTestEvent }>()({
+const bareMachine = f.machine<{ state: { readonly _tag: "a" }; event: BareTestEvent }>()({
   initial: "a",
   states: { a: {} },
 })
-const bareActor = actor(bareMachine)
+const bareActor = f.actor(bareMachine)
 bareActor.send("opt")
 bareActor.can("opt")
 bareMachine.transition({ _tag: "a" }, "opt")
@@ -700,10 +682,7 @@ door({
   states: {
     open: {
       to: "closed",
-      after: {
-        ms: undefined as number | undefined,
-        to: () => undefined,
-      },
+      use: f.after(undefined as number | undefined, () => undefined),
     },
     closed: {},
     welded: {},
@@ -714,7 +693,9 @@ door({
 // and narrows return `Step` via `G` for `done`/`fail`/`after`.
 const payingDone = paymentMachine.done({ _tag: "paying", invoice: "inv-1" }, "paid")
 if (payingDone._tag === "entered" || payingDone._tag === "stayed") {
-  expectTypeOf(payingDone.state).toEqualTypeOf<Variant<Payment, "paying" | "idle" | "confirming">>()
+  expectTypeOf(payingDone.state).toEqualTypeOf<
+    f.Variant<Payment, "paying" | "idle" | "confirming">
+  >()
 }
 // @ts-expect-error wrong invoke result for `paying`
 paymentMachine.done({ _tag: "paying", invoice: "inv-1" }, "wrong")
@@ -729,92 +710,94 @@ void checkWideDone
 
 const payingFail = paymentMachine.fail({ _tag: "paying", invoice: "inv-1" }, new Error("boom"))
 if (payingFail._tag === "entered" || payingFail._tag === "stayed") {
-  expectTypeOf(payingFail.state).toEqualTypeOf<Variant<Payment, "paying" | "idle" | "confirming">>()
+  expectTypeOf(payingFail.state).toEqualTypeOf<
+    f.Variant<Payment, "paying" | "idle" | "confirming">
+  >()
 }
 const redirAfter = paymentMachine.after({ _tag: "redirecting", invoice: "inv-1" })
 if (redirAfter._tag === "entered" || redirAfter._tag === "stayed") {
-  expectTypeOf(redirAfter.state).toEqualTypeOf<Variant<Payment, "redirecting" | "idle">>()
+  expectTypeOf(redirAfter.state).toEqualTypeOf<f.Variant<Payment, "redirecting" | "idle">>()
 }
 
 // Concrete invoking machines assign to wide `Machine<S, E, O, R>` and pass to `actor`, `verify`, and adapters.
 acceptWide(fetchVoid)
 // Intentionally verifying that `InvokesOf<Machine<S, E>>` resolves to the empty invoke map, not `any`.
 // oxlint-disable-next-line typescript/no-generated-empty-object-type
-expectTypeOf<keyof InvokesOf<Machine<Door, Push>>>().toEqualTypeOf<never>()
-const widePaymentMachine: Machine<Payment, PaymentEvent, PaymentOutput, PaymentDeps> =
+expectTypeOf<keyof f.InvokesOf<f.Machine<Door, Push>>>().toEqualTypeOf<never>()
+const widePaymentMachine: f.Machine<Payment, PaymentEvent, PaymentOutput, PaymentDeps> =
   paymentMachine
-actor(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
+f.actor(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 useReact(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 useVue(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSolid(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 createSvelte(widePaymentMachine, { deps: fakePaymentDeps, onOutput: paymentOutputs })
 
 // `Actor<S, E, O = Tagged>` compatibility and `OutputOf` extraction.
-const cartActor = actor(cartMachine, {
+const cartActor = f.actor(cartMachine, {
   onOutput: (output, meta) => {
     expectTypeOf(output).toEqualTypeOf<CartOutput>()
-    expectTypeOf(meta).toEqualTypeOf<OutputMeta>()
+    expectTypeOf(meta).toEqualTypeOf<f.OutputMeta>()
   },
 })
-const wideCartActor: Actor<Cart, CartEvent> = cartActor
+const wideCartActor: f.Actor<Cart, CartEvent> = cartActor
 useReactActor(wideCartActor)
 useVueActor(wideCartActor)
 createSolidActor(wideCartActor)
 createSvelteActor(wideCartActor)
 
-expectTypeOf<OutputOf<typeof cartActor>>().toEqualTypeOf<CartOutput>()
-expectTypeOf<OutputOf<ReturnType<typeof actor<State, Event>>>>().toEqualTypeOf<never>()
-expectTypeOf<OutputOf<Actor<Cart, CartEvent>>>().toEqualTypeOf<Tagged>()
-expectTypeOf<OutputOf<{}>>().toEqualTypeOf<never>()
-expectTypeOf<StateOf<typeof cartActor>>().toEqualTypeOf<Cart>()
-expectTypeOf<EventOf<typeof cartActor>>().toEqualTypeOf<CartEvent>()
+expectTypeOf<f.OutputOf<typeof cartActor>>().toEqualTypeOf<CartOutput>()
+expectTypeOf<f.OutputOf<ReturnType<typeof f.actor<State, Event>>>>().toEqualTypeOf<never>()
+expectTypeOf<f.OutputOf<f.Actor<Cart, CartEvent>>>().toEqualTypeOf<f.Tagged>()
+expectTypeOf<f.OutputOf<{}>>().toEqualTypeOf<never>()
+expectTypeOf<f.StateOf<typeof cartActor>>().toEqualTypeOf<Cart>()
+expectTypeOf<f.EventOf<typeof cartActor>>().toEqualTypeOf<CartEvent>()
 
 // `waitFor` narrows by tag, tag list, or state guard; `waitForStep` narrows `StepRecord`.
-expectTypeOf(cartActor.waitFor("paid")).toEqualTypeOf<Promise<Variant<Cart, "paid">>>()
+expectTypeOf(cartActor.waitFor("paid")).toEqualTypeOf<Promise<f.Variant<Cart, "paid">>>()
 expectTypeOf(cartActor.waitFor(["cart", "paying"])).toEqualTypeOf<
-  Promise<Variant<Cart, "cart" | "paying">>
+  Promise<f.Variant<Cart, "cart" | "paying">>
 >()
 expectTypeOf(cartActor.waitFor((s) => s._tag === "cart" && s.items > 2)).toEqualTypeOf<
   Promise<Cart>
 >()
-const isPaying = (s: Cart): s is Variant<Cart, "paying"> => s._tag === "paying"
-expectTypeOf(cartActor.waitFor(isPaying)).toEqualTypeOf<Promise<Variant<Cart, "paying">>>()
+const isPaying = (s: Cart): s is f.Variant<Cart, "paying"> => s._tag === "paying"
+expectTypeOf(cartActor.waitFor(isPaying)).toEqualTypeOf<Promise<f.Variant<Cart, "paying">>>()
 // @ts-expect-error empty tag list is disallowed in `waitFor`
 void cartActor.waitFor([])
 // @ts-expect-error unknown state tag in `waitFor`
 void cartActor.waitFor("unknown")
 
 const waitStepPred = cartActor.waitForStep((record) => {
-  expectTypeOf(record).toEqualTypeOf<StepRecord<Cart, CartEvent, CartOutput>>()
+  expectTypeOf(record).toEqualTypeOf<f.StepRecord<Cart, CartEvent, CartOutput>>()
   return record.step._tag === "entered"
 })
-expectTypeOf(waitStepPred).toEqualTypeOf<Promise<StepRecord<Cart, CartEvent, CartOutput>>>()
+expectTypeOf(waitStepPred).toEqualTypeOf<Promise<f.StepRecord<Cart, CartEvent, CartOutput>>>()
 
-type EnteredPaid = StepRecord<Cart, CartEvent, CartOutput> & {
-  readonly step: { readonly _tag: "entered"; readonly state: Variant<Cart, "paid"> }
+type EnteredPaid = f.StepRecord<Cart, CartEvent, CartOutput> & {
+  readonly step: { readonly _tag: "entered"; readonly state: f.Variant<Cart, "paid"> }
 }
-const isEnteredPaid = (r: StepRecord<Cart, CartEvent, CartOutput>): r is EnteredPaid =>
+const isEnteredPaid = (r: f.StepRecord<Cart, CartEvent, CartOutput>): r is EnteredPaid =>
   r.step._tag === "entered" && r.step.state._tag === "paid"
 const waitStepGuard = cartActor.waitForStep(isEnteredPaid)
 expectTypeOf(waitStepGuard).toEqualTypeOf<Promise<EnteredPaid>>()
 
-// Top-level scoped `effect`: narrows `state` to `from`, supports `key`, rejects unknown tags and malformed entries;
+// Machine-level `effects`: narrows `state` to `from`, supports `key`, rejects unknown tags and malformed entries;
 // per-state `invoke` + `effect` remains rejected.
-const scopedEffectMachine = machine<{
+const scopedEffectMachine = f.machine<{
   state: Payment
   event: PaymentEvent
   deps: PaymentDeps
 }>()({
   initial: "idle",
-  effect: {
+  use: f.effects({
     active: {
       from: ["paying", "confirming"],
       key: (state) => {
-        expectTypeOf(state).toEqualTypeOf<Variant<Payment, "paying" | "confirming">>()
+        expectTypeOf(state).toEqualTypeOf<f.Variant<Payment, "paying" | "confirming">>()
         return state.invoice
       },
       start: (state, scope) => {
-        expectTypeOf(state).toEqualTypeOf<Variant<Payment, "paying" | "confirming">>()
+        expectTypeOf(state).toEqualTypeOf<f.Variant<Payment, "paying" | "confirming">>()
         expectTypeOf(scope.deps).toEqualTypeOf<PaymentDeps>()
       },
       catch: () => "cancel",
@@ -825,7 +808,7 @@ const scopedEffectMachine = machine<{
         expectTypeOf(state).toEqualTypeOf<Payment>()
       },
     },
-  },
+  }),
   states: {
     idle: { to: "paying" },
     paying: { to: ["idle", "confirming"] },
@@ -837,42 +820,42 @@ void scopedEffectMachine
 
 door({
   initial: "open",
-  effect: {
-    // @ts-expect-error unknown state tag in `effect.from`
+  use: f.effects({
+    // @ts-expect-error unknown state tag in a shared effect’s `from`
     bad: { from: ["ajar"], start: () => {} },
-  },
+  }),
   states: { open: {}, closed: {}, welded: {} },
 })
 
 door({
   initial: "open",
-  effect: {
-    // @ts-expect-error `undefined` entry in `effect` is disallowed
+  use: f.effects({
+    // @ts-expect-error `undefined` entry in `effects` is disallowed
     watch: undefined,
-  },
+  }),
   states: { open: {}, closed: {}, welded: {} },
 })
 
 door({
   initial: "open",
-  effect: {
+  use: f.effects({
     // @ts-expect-error `from: undefined` is disallowed
     watch: { from: undefined, start: () => {} },
-  },
+  }),
   states: { open: {}, closed: {}, welded: {} },
 })
 
 door({
   initial: "open",
-  // @ts-expect-error numeric key missing `start` is disallowed
-  effect: {
+  use: f.effects({
+    // @ts-expect-error numeric key missing `start` is disallowed
     123: { from: ["open"] },
-  },
+  }),
   states: { open: {}, closed: {}, welded: {} },
 })
 
 // 7-argument Definition annotation remains valid.
-type SevenArgDef = Definition<
+type SevenArgDef = f.Definition<
   Door,
   Push,
   never,
@@ -888,16 +871,17 @@ void sevenArgCheck
 door({
   initial: "open",
   states: {
-    // @ts-expect-error per-state `invoke` and `effect` cannot coexist
     open: {
       to: "closed",
-      invoke: (task) =>
-        task({
+      use: [
+        f.invoke({
           run: async () => 1,
           done: () => ({ _tag: "closed", locked: false }),
           fail: "open",
         }),
-      effect: () => {},
+        // @ts-expect-error per-state `invoke` and `effect` cannot coexist
+        f.effect(() => {}),
+      ],
     },
     closed: {},
     welded: {},
@@ -933,7 +917,7 @@ type LargeState =
   | { readonly _tag: "s25"; readonly id: string }
   | { readonly _tag: "s26"; readonly count: number }
 
-const largeMachine = machine<{
+const largeMachine = f.machine<{
   state: LargeState
   event: { readonly _tag: "go" }
   deps: { readonly load: (id: string) => Promise<"ok" | "retry"> }
@@ -966,22 +950,21 @@ const largeMachine = machine<{
     s24: {},
     s25: {
       to: ["s01", "s26"],
-      invoke: (task) =>
-        task({
-          run: ({ id }, { deps }) => deps.load(id),
-          done: (_, result) => {
-            expectTypeOf(result).toEqualTypeOf<"ok" | "retry">()
-            return result === "ok" ? "s01" : { _tag: "s26", count: 1 }
-          },
-          fail: "s01",
-        }),
+      use: f.invoke({
+        run: ({ id }, { deps }) => deps.load(id),
+        done: (_, result) => {
+          expectTypeOf(result).toEqualTypeOf<"ok" | "retry">()
+          return result === "ok" ? "s01" : { _tag: "s26", count: 1 }
+        },
+        fail: "s01",
+      }),
     },
     s26: {
       to: "s01",
       on: { go: "s01" },
-      effect: (s) => {
+      use: f.effect((s) => {
         expectTypeOf(s.count).toEqualTypeOf<number>()
-      },
+      }),
     },
   },
 })
@@ -989,14 +972,14 @@ const largeMachine = machine<{
 expectTypeOf(largeMachine.graph.s24).toEqualTypeOf<readonly []>()
 expectTypeOf(largeMachine.graph.s25).toEqualTypeOf<readonly ["s01", "s26"]>()
 expectTypeOf(largeMachine.graph.s26).toEqualTypeOf<readonly ["s01"]>()
-expectTypeOf<InvokesOf<typeof largeMachine>>().toEqualTypeOf<{ readonly s25: "ok" | "retry" }>()
+expectTypeOf<f.InvokesOf<typeof largeMachine>>().toEqualTypeOf<{ readonly s25: "ok" | "retry" }>()
 verify(largeMachine, { events: ["go"], invokes: { s25: { done: ["ok", "retry"] } } })
 verify(largeMachine, {
   events: ["go"],
   // @ts-expect-error invalid result literal on 25th state
   invokes: { s25: { done: ["nope"] } },
 })
-machine<{ state: LargeState; event: { readonly _tag: "go" } }>()({
+f.machine<{ state: LargeState; event: { readonly _tag: "go" } }>()({
   initial: "s01",
   states: {
     s01: {},
@@ -1045,7 +1028,11 @@ if (cartReport._tag === "stranded") {
   expectTypeOf(cartReport.stranded[0]?.state).toEqualTypeOf<Cart | undefined>()
 }
 
-const paymentVerifyOpts: VerifyOptions<Payment, PaymentEvent, InvokesOf<typeof paymentMachine>> = {
+const paymentVerifyOpts: VerifyOptions<
+  Payment,
+  PaymentEvent,
+  f.InvokesOf<typeof paymentMachine>
+> = {
   events: [{ _tag: "pay", invoice: "1" }, "cancel"],
   invokes: {
     paying: { done: ["paid", "challenged"] },
@@ -1059,7 +1046,7 @@ void paymentReport
 const checkAdapters = () => {
   const reactView = useReact(cartMachine, { onOutput: () => {} })
   expectTypeOf(reactView.state).toEqualTypeOf<Cart>()
-  expectTypeOf(reactView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+  expectTypeOf(reactView.actor).toEqualTypeOf<f.Actor<Cart, CartEvent, CartOutput>>()
 
   const reactSelected = useReactActor(cartActor, (s) => s._tag)
   expectTypeOf(reactSelected.state).toEqualTypeOf<Cart["_tag"]>()
@@ -1068,7 +1055,7 @@ const checkAdapters = () => {
 
   const vueView = useVue(cartMachine, { onOutput: () => {} })
   expectTypeOf(vueView.state).toEqualTypeOf<Readonly<ShallowRef<Cart>>>()
-  expectTypeOf(vueView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+  expectTypeOf(vueView.actor).toEqualTypeOf<f.Actor<Cart, CartEvent, CartOutput>>()
 
   const vueSelected = useVueActor(cartActor, (s) => s._tag)
   expectTypeOf(vueSelected.state).toEqualTypeOf<Readonly<ShallowRef<Cart["_tag"]>>>()
@@ -1077,7 +1064,7 @@ const checkAdapters = () => {
 
   const solidView = createSolid(cartMachine, { onOutput: () => {} })
   expectTypeOf(solidView.state()).toEqualTypeOf<Cart>()
-  expectTypeOf(solidView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+  expectTypeOf(solidView.actor).toEqualTypeOf<f.Actor<Cart, CartEvent, CartOutput>>()
 
   const solidSelected = createSolidActor(cartActor, (s) => s._tag)
   expectTypeOf(solidSelected.state()).toEqualTypeOf<Cart["_tag"]>()
@@ -1086,7 +1073,7 @@ const checkAdapters = () => {
 
   const svelteView = createSvelte(cartMachine, { onOutput: () => {} })
   expectTypeOf(svelteView.state).toEqualTypeOf<Cart>()
-  expectTypeOf(svelteView.actor).toEqualTypeOf<Actor<Cart, CartEvent, CartOutput>>()
+  expectTypeOf(svelteView.actor).toEqualTypeOf<f.Actor<Cart, CartEvent, CartOutput>>()
 
   const svelteSelected = createSvelteActor(cartActor, (s) => s._tag)
   expectTypeOf(svelteSelected.state).toEqualTypeOf<Cart["_tag"]>()

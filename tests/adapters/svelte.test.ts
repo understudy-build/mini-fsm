@@ -5,12 +5,13 @@ import { fireEvent, screen } from "@testing-library/dom"
 import { flushSync, hydrate, mount, unmount, type Component } from "svelte"
 import { compile } from "svelte/compiler"
 import { render } from "svelte/server"
+import { get } from "svelte/store"
 import { afterEach, expect, test, vi } from "vitest"
 
 import { createActor, createMachine } from "../../src/adapters/svelte.ts"
-import { actor, machine } from "../../src/index.ts"
+import * as f from "../../src/index.ts"
 import { createPersister, type Persist } from "../../src/persist.ts"
-import { cartMachine } from "../shop.ts"
+import { cartMachine, shop } from "../shop.ts"
 import { fakeFetch } from "../utils.ts"
 import Badge from "./Badge.svelte"
 import Cart from "./Cart.svelte"
@@ -25,6 +26,17 @@ afterEach(() => {
 })
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test("A store read after stop returns the final payment without charging again", () => {
+  const charge = vi.fn<() => void>()
+  const shared = f.actor(shop(charge), { onOutput: () => {} }).start()
+  shared.send("add")
+  shared.send("pay")
+  shared.stop()
+
+  expect(get(shared)).toEqual({ _tag: "paying", items: 1 })
+  expect(charge).toHaveBeenCalledTimes(1)
+})
 
 test("shows results after a search", async () => {
   const requests = fakeFetch()
@@ -65,7 +77,7 @@ test("a control follows what the machine can take", () => {
 })
 
 test("`createActor` exposes reactive state, send, and can for a shared actor", () => {
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
   const view = createActor(shared)
 
   expect(view.state).toEqual({ _tag: "cart", items: 0 })
@@ -92,14 +104,11 @@ const renderCartOnServer = async (persist: Persist) => {
   }
 }
 
-// Svelte has no public way to tell hydration apart: it renders the saved state while hydrating and
-// repairs the server's text and attributes, and the first subscriber's update re-runs the template
-// once hydration is done, which fixes the `href` hydration kept. Svelte logs nothing either way, so
-// `recover: false` makes a mismatch that would remount throw instead.
+// A mismatch that would force a remount must throw instead of hiding a hydration failure.
 test("hydrating a server render keeps its nodes and ends on the saved state", async () => {
   localStorage.setItem("cart", JSON.stringify({ version: 0, state: { _tag: "cart", items: 2 } }))
-  // The server has no storage.
-  document.body.innerHTML = await renderCartOnServer(createPersister(undefined))
+  // The server must skip the incompatible checkpoint even when storage is available.
+  document.body.innerHTML = await renderCartOnServer(createPersister(localStorage, { version: 9 }))
   const rendered = screen.getByRole("paragraph")
   expect(rendered.textContent).toBe("cart: 0 items")
 
@@ -120,7 +129,7 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
   vi.useFakeTimers()
   const deferred = Promise.withResolvers<string>()
   const outputs: Array<string> = []
-  const m = machine<{
+  const m = f.machine<{
     state:
       | { readonly _tag: "idle" }
       | { readonly _tag: "loading" }
@@ -134,17 +143,16 @@ test("`createMachine` supports `deps` getter, `invoke`, `after`, and exhaustive 
       idle: { to: "loading", on: { go: "loading" } },
       loading: {
         to: "done",
-        invoke: (task) =>
-          task({
-            run: (_, { deps }) => deps.load(),
-            done: (_, text, emit) => {
-              emit({ _tag: "loaded", text })
-              return { _tag: "done", text }
-            },
-            fail: () => ({ _tag: "done", text: "err" }),
-          }),
+        use: f.invoke({
+          run: (_, { deps }) => deps.load(),
+          done: (_, text, emit) => {
+            emit({ _tag: "loaded", text })
+            return { _tag: "done", text }
+          },
+          fail: () => ({ _tag: "done", text: "err" }),
+        }),
       },
-      done: { to: "idle", after: { ms: 500, to: "idle" } },
+      done: { to: "idle", use: f.after(500, "idle") },
     },
   })
 
@@ -178,7 +186,7 @@ test("`createMachine` exposes `.actor` without breaking reactive `state` getter,
   expect(view.actor.get()).toEqual({ _tag: "paying", items: 1 })
 
   // `createActor` with `select` caches snapshots and skips unrelated subscriber notifications.
-  const shared = actor(cartMachine, { onOutput: () => {} })
+  const shared = f.actor(cartMachine, { onOutput: () => {} })
   const selectSpy = vi.fn<(s: { readonly _tag: string }) => string>((s) => s._tag)
   const selected = createActor(shared, selectSpy)
 
@@ -196,7 +204,7 @@ test("`createMachine` exposes `.actor` without breaking reactive `state` getter,
   expect(selectSpy).toHaveBeenCalledTimes(3)
 
   // Mounted Svelte 5 rune component skips `$effect` re-runs when selected slice is unchanged.
-  const reactiveShared = actor(cartMachine, { onOutput: () => {} })
+  const reactiveShared = f.actor(cartMachine, { onOutput: () => {} })
   const tracked: Array<string> = []
   const component = mount(Badge, {
     target: document.body,

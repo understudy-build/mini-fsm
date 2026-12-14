@@ -1,3 +1,5 @@
+import type { Features } from "./activities.ts"
+import { isTime } from "./clock.ts"
 import type { Tagged } from "./match.ts"
 import type {
   BareTag,
@@ -7,6 +9,7 @@ import type {
   OutputHandler,
   OutputMeta,
   Step,
+  Work,
 } from "./types.ts"
 
 export type LooseResetOn = string | ReadonlyArray<string>
@@ -26,7 +29,6 @@ export type LooseInvoke<S extends Tagged, O extends Tagged, R> = {
   readonly fail: string | ((state: S, error: unknown, emit: Emit<O>) => LooseStateResult<S>)
   readonly key?: (state: S) => unknown
   readonly resetOn?: LooseResetOn
-  readonly abortOnUnsubscribe?: boolean
 }
 
 export type LooseAfter<S extends Tagged, O extends Tagged> = {
@@ -56,14 +58,11 @@ export type LooseEffect<S extends Tagged, E extends Tagged, R> =
   | LooseEffectFn<S, E, R>
   | LooseEffectConfig<S, E, R>
 
-export type LooseNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+export type LooseNode<S extends Tagged, E extends Tagged, O extends Tagged> = {
+  readonly detached?: boolean | undefined
   readonly to?: string | ReadonlyArray<string>
   readonly on?: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
-  readonly invoke?: (
-    task: (cfg: LooseInvoke<S, O, R>) => LooseInvoke<S, O, R>,
-  ) => LooseInvoke<S, O, R>
-  readonly after?: LooseAfter<S, O>
-  readonly effect?: LooseEffect<S, E, R>
+  readonly use?: unknown
 }
 
 export type LooseScoped<S extends Tagged, E extends Tagged, O extends Tagged> = {
@@ -78,30 +77,23 @@ export type LooseScopedEffect<S extends Tagged, E extends Tagged, R> = {
   readonly key?: (state: S) => unknown
 }
 
-export type CompiledScopedEffect<S extends Tagged, E extends Tagged, R> = LooseScopedEffect<
-  S,
-  E,
-  R
-> & {
-  readonly name: string
-}
-
 export type CompiledNode<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+  readonly detached?: boolean | undefined
   readonly to: ReadonlyArray<string>
-  readonly on: Readonly<
-    Record<string, ((state: S, event: E, emit: Emit<O>) => LooseStateResult<S>) | undefined>
-  >
+  readonly on: Readonly<Record<string, LooseHandler<S, E, O> | undefined>>
   readonly invoke?: LooseInvoke<S, O, R> | undefined
   readonly after?: LooseAfter<S, O> | undefined
   readonly effect?: LooseEffectConfig<S, E, R> | undefined
 }
 
-export type CompiledMachine = {
-  readonly states: Readonly<Record<string, CompiledNode<Tagged, Tagged, Tagged, unknown>>>
-  readonly scopedEffects: ReadonlyArray<CompiledScopedEffect<Tagged, Tagged, unknown>>
+export type CompiledMachine<S extends Tagged, E extends Tagged, O extends Tagged, R> = {
+  readonly features: Features
+  readonly work: ((state: S, work: Work<E, R>) => void) | undefined
+  readonly states: Readonly<Record<string, CompiledNode<S, E, O, R>>>
+  readonly scopedEffects: ReadonlyArray<LooseScopedEffect<S, E, R>>
 }
 
-/** Symbol carrying compiled metadata on `Machine` instances (survives shallow `{ ...fsm }` copies). */
+/** The actor binds work through this symbol. A null value marks an event-only machine. Shallow copies retain it. */
 export const compiledSymbol: unique symbol = Symbol("mini-fsm.compiled")
 
 export const ignoredStep: Step<never> = { _tag: "ignored" }
@@ -112,11 +104,18 @@ export const keyChanged = <S>(
   next: S,
 ): boolean => Boolean(key && !Object.is(key(prev), key(next)))
 
-export const matchesResetOn = (resetOn: LooseResetOn | undefined, eventTag: string): boolean => {
+const matchesResetOn = (resetOn: LooseResetOn | undefined, eventTag: string): boolean => {
   if (resetOn === undefined) return false
   if (resetOn === "*") return true
   return typeof resetOn === "string" ? resetOn === eventTag : resetOn.includes(eventTag)
 }
+
+export type Change<S> = { prev: S; next: S; event: string }
+
+export const resets = <S>(
+  activity: { readonly resetOn?: LooseResetOn; readonly key?: (state: S) => unknown } | undefined,
+  { prev, next, event }: Change<S>,
+): boolean => matchesResetOn(activity?.resetOn, event) || keyChanged(activity?.key, prev, next)
 
 export const inFrom = (from: "*" | ReadonlyArray<string>, tag: string): boolean =>
   from === "*" || from.includes(tag)
@@ -127,7 +126,7 @@ export const resolveDelay = <S extends Tagged, O extends Tagged>(
 ): number | undefined => {
   const ms = typeof after.ms === "function" ? after.ms(state) : after.ms
   if (ms === undefined || ms === Infinity) return undefined
-  if (!Number.isFinite(ms) || ms < 0) throw new RangeError(`Invalid after delay: ${ms}`)
+  if (!isTime(ms) || ms < 0) throw new RangeError(`Invalid after delay: ${ms}`)
   return ms
 }
 
@@ -178,3 +177,16 @@ export const resolveDeps = <R>(input: DepsInput<R> | undefined): R | undefined =
   // `MachineSpec["deps"]` excludes callable types, so a function here is always a `() => R` getter.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion
   typeof input === "function" ? (input as () => R)() : input
+
+export const attempt = (errors: unknown[], action: () => void): void => {
+  try {
+    action()
+  } catch (error) {
+    errors.push(error)
+  }
+}
+
+export const raise = (errors: unknown[]): void => {
+  if (errors.length === 1) throw errors[0]
+  if (errors.length) throw new AggregateError(errors, "Multiple actor callbacks failed")
+}

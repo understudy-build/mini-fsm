@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
 
-import { machine } from "../../src/index.ts"
-import { verify } from "../../src/verify.ts"
+import * as f from "../../src/index.ts"
+import { replay, verify } from "../../src/verify.ts"
 import { searchMachine } from "../search.ts"
 
 type Job =
@@ -12,7 +12,7 @@ type Job =
 type JobEvent = { readonly _tag: "start" } | { readonly _tag: "fail" } | { readonly _tag: "retry" }
 
 const job = (limit: (attempt: number) => boolean) =>
-  machine<{ state: Job; event: JobEvent }>()({
+  f.machine<{ state: Job; event: JobEvent }>()({
     initial: { _tag: "queued" },
     states: {
       queued: { to: ["running"], on: { start: () => ({ _tag: "running", attempt: 1 }) } },
@@ -87,7 +87,7 @@ test("a search cut off by depth is partial, not verified", () => {
 
 test("a search cut off by maxStates is partial with reason maxStates", () => {
   type Counter = { readonly _tag: "counting"; readonly n: number }
-  const counter = machine<{ state: Counter; event: { readonly _tag: "inc" } }>()({
+  const counter = f.machine<{ state: Counter; event: { readonly _tag: "inc" } }>()({
     initial: { _tag: "counting", n: 0 },
     states: {
       counting: { to: [], on: { inc: (state) => ({ ...state, n: state.n + 1 }) } },
@@ -113,7 +113,7 @@ test("reports incomplete when sample events leave states unreached or stuck", ()
 
 test("reports incomplete for a state that lists a way out but no sample event takes", () => {
   type Order = { _tag: "cart" } | { _tag: "pending" } | { _tag: "done" }
-  const order = machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
+  const order = f.machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
     initial: { _tag: "cart" },
     states: {
       cart: { to: ["pending"], on: { pay: () => ({ _tag: "pending" }) } },
@@ -136,7 +136,7 @@ test("supports `from` to verify starting from a non-initial state", () => {
     | { _tag: "cart"; items: number }
     | { _tag: "pending"; paid: boolean }
     | { _tag: "done" }
-  const order = machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
+  const order = f.machine<{ state: Order; event: { _tag: "pay" } | { _tag: "confirm" } }>()({
     initial: { _tag: "cart", items: 0 },
     states: {
       // The guard says no to `pay` while the cart is empty, and the sample adds nothing.
@@ -178,7 +178,7 @@ test("supports state-dependent `events` function", () => {
   type ConfirmEvent =
     | { readonly _tag: "start" }
     | { readonly _tag: "confirm"; readonly token: string }
-  const confirm = machine<{ state: Confirm; event: ConfirmEvent }>()({
+  const confirm = f.machine<{ state: Confirm; event: ConfirmEvent }>()({
     initial: { _tag: "idle" },
     states: {
       idle: { to: ["pending"], on: { start: () => ({ _tag: "pending", token: "tok-42" }) } },
@@ -207,7 +207,7 @@ test("supports state-dependent `events` function", () => {
 
 test("counts states equal up to key order once", () => {
   type Dial = { _tag: "off" } | { _tag: "on"; level: number }
-  const dial = machine<{ state: Dial; event: { _tag: "turn" } | { _tag: "twist" } }>()({
+  const dial = f.machine<{ state: Dial; event: { _tag: "turn" } | { _tag: "twist" } }>()({
     initial: { _tag: "off" },
     states: {
       off: {
@@ -230,7 +230,7 @@ test("`transitions` catches violations on ignored, refused, and back-edge steps,
     | { readonly _tag: "push" }
     | { readonly _tag: "lock" }
     | { readonly _tag: "close" }
-  const door = machine<{
+  const door = f.machine<{
     state: Door
     event: DoorEvent
     output: { readonly _tag: "warn" }
@@ -315,16 +315,16 @@ test("`transitions` catches violations on ignored, refused, and back-edge steps,
 test("`transitions` omits synthetic `after` triggers for states without an active timer", () => {
   type StepState = { readonly _tag: "a"; readonly timed: boolean } | { readonly _tag: "b" }
   const seenTriggers: Array<string> = []
-  const m = machine<{ state: StepState; event: { readonly _tag: "toggle" } }>()({
+  const m = f.machine<{ state: StepState; event: { readonly _tag: "toggle" } }>()({
     initial: { _tag: "a", timed: false },
     states: {
       a: {
         to: ["b"],
         on: { toggle: (s) => ({ ...s, timed: !s.timed }) },
-        after: {
-          ms: (s) => (s.timed ? 100 : Infinity),
-          to: () => ({ _tag: "b" }),
-        },
+        use: f.after(
+          (s) => (s.timed ? 100 : Infinity),
+          () => ({ _tag: "b" }),
+        ),
       },
       b: { to: [] },
     },
@@ -358,7 +358,7 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
     | { readonly _tag: "boom" }
 
   const makePair = (a: unknown, b: unknown) =>
-    machine<{ state: Rich; event: RichEvent }>()({
+    f.machine<{ state: Rich; event: RichEvent }>()({
       initial: { _tag: "start" },
       states: {
         start: {
@@ -417,6 +417,12 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
     ],
     ["sparse Array(1) vs []", sparse, []],
     ["Set([undefined]) vs Set([null])", new Set([undefined]), new Set([null])],
+    ["present undefined vs absent", { a: undefined }, {}],
+    ["signed zero", -0, 0],
+    ["RegExp cursor", /x/g, Object.assign(/x/g, { lastIndex: 1 })],
+    ["byte ranges", Uint8Array.of(42).buffer, Uint8Array.of(43).buffer],
+    ["typed arrays", Uint8Array.of(1), Int8Array.of(1)],
+    ["fields omitted from toJSON", { n: 1, toJSON: () => 0 }, { n: 2, toJSON: () => 0 }],
     ["NaN vs null", Number.NaN, null],
     ["Infinity vs -Infinity", Infinity, -Infinity],
   ]
@@ -435,7 +441,7 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
   const objA = { id: 1 }
   const objB = { id: 2 }
   type CollState = { readonly _tag: "idle" } | { readonly _tag: "held"; readonly data: unknown }
-  const setOrderMachine = machine<{
+  const setOrderMachine = f.machine<{
     state: CollState
     event: { readonly _tag: "a" } | { readonly _tag: "b" }
   }>()({
@@ -453,7 +459,7 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
   })
   expect(verify(setOrderMachine, { events: ["a", "b"] })).toEqual({ _tag: "verified", states: 2 })
 
-  const mapOrderMachine = machine<{
+  const mapOrderMachine = f.machine<{
     state: CollState
     event: { readonly _tag: "a" } | { readonly _tag: "b" }
   }>()({
@@ -483,14 +489,18 @@ test("`canonicalKey` distinguishes rich JS values, ignores Set/Map insertion ord
   })
   expect(verify(mapOrderMachine, { events: ["a", "b"] })).toEqual({ _tag: "verified", states: 2 })
 
-  // Circular references throw TypeError with guidance.
+  // Circular references produce a broken report with guidance.
   const cyclic: { _tag: "loop"; self?: unknown } = { _tag: "loop" }
   cyclic.self = cyclic
-  const cyclicMachine = machine<{ state: typeof cyclic; event: { readonly _tag: "noop" } }>()({
+  const cyclicMachine = f.machine<{ state: typeof cyclic; event: { readonly _tag: "noop" } }>()({
     initial: cyclic,
     states: { loop: { to: [] } },
   })
-  expect(() => verify(cyclicMachine, { events: [] })).toThrow(TypeError)
+  expect(verify(cyclicMachine, { events: [] })).toMatchObject({
+    _tag: "broken",
+    error: expect.any(TypeError),
+    trace: [],
+  })
 })
 
 test("`goal` verifies when every reachable state has a path to a goal state (including via cross-edges and final frontier back-edges)", () => {
@@ -502,7 +512,7 @@ test("`goal` verifies when every reachable state has a path to a goal state (inc
   type FlowEvent = { readonly _tag: "go" } | { readonly _tag: "alt" } | { readonly _tag: "back" }
 
   // a -> b -> c (goal); a -> d -> b (cross-edge to already-seen b, reaching c).
-  const m = machine<{ state: Flow; event: FlowEvent }>()({
+  const m = f.machine<{ state: Flow; event: FlowEvent }>()({
     initial: "a",
     states: {
       a: { to: ["b", "d"], on: { go: "b", alt: "d" } },
@@ -519,7 +529,7 @@ test("`goal` verifies when every reachable state has a path to a goal state (inc
 
   // Depth 2 reaches `d` at depth 1 and `c` at depth 2; check frontier back-edge at exact depth 1 from `d`:
   type Cycle = { readonly _tag: "start" } | { readonly _tag: "mid" } | { readonly _tag: "end" }
-  const backEdgeMachine = machine<{
+  const backEdgeMachine = f.machine<{
     state: Cycle
     event: { readonly _tag: "next" } | { readonly _tag: "finish" } | { readonly _tag: "return" }
   }>()({
@@ -558,7 +568,7 @@ test("`goal` reports `stranded` with shortest traces for trap states, livelock c
     | { readonly _tag: "tick" }
     | { readonly _tag: "abandon" }
 
-  const m = machine<{ state: Pay; event: PayEvent }>()({
+  const m = f.machine<{ state: Pay; event: PayEvent }>()({
     initial: "idle",
     states: {
       idle: {
@@ -632,7 +642,7 @@ test("`goal` reports `stranded` with shortest traces for trap states, livelock c
 
   // 3. When all tags are reached and none are stuck, an unreachable goal reports `initial` stranded.
   type LoopOnly = { readonly _tag: "a"; readonly ok: boolean } | { readonly _tag: "b" }
-  const noGoalMachine = machine<{ state: LoopOnly; event: { readonly _tag: "step" } }>()({
+  const noGoalMachine = f.machine<{ state: LoopOnly; event: { readonly _tag: "step" } }>()({
     initial: { _tag: "a", ok: false },
     states: {
       a: { to: "b", on: { step: "b" } },
@@ -706,4 +716,220 @@ test("`goal` reports `stranded` with shortest traces for trap states, livelock c
       goal: (s) => s._tag === "paid",
     }),
   ).toMatchObject({ _tag: "broken", invariant: "no backoff" })
+})
+
+test("rejects opaque states unless the caller supplies a key", () => {
+  const m = f.machine<{ state: { _tag: "open"; owner: symbol }; event: { _tag: "close" } }>()({
+    initial: { _tag: "open", owner: Symbol("manager") },
+    states: { open: { to: [] } },
+  })
+  expect(verify(m, { events: [] })).toMatchObject({
+    _tag: "broken",
+    invariant: expect.stringMatching(/symbol.*key/),
+    error: expect.any(TypeError),
+  })
+  expect(verify(m, { events: [], key: ({ owner }) => String(owner) })).toEqual({
+    _tag: "verified",
+    states: 1,
+  })
+})
+
+test("custom keys cannot merge tags or hide a bad result on an already visited key", () => {
+  const report = verify(buggy, {
+    events,
+    key: () => "",
+    invariants: { "no retries": (state) => !("attempt" in state) || state.attempt === 1 },
+  })
+  expect(report).toMatchObject({ _tag: "broken", invariant: "no retries" })
+  expect(report._tag === "broken" && report.trace.map(({ state }) => state)).toEqual([
+    { _tag: "running", attempt: 1 },
+    { _tag: "failed", attempt: 1 },
+    { _tag: "running", attempt: 2 },
+  ])
+})
+
+test("rejects invalid search limits instead of reporting a vacuous success", () => {
+  for (const depth of [-1, Number.NaN, 0.1]) {
+    expect(() => verify(fixed, { events, depth })).toThrow(/depth/)
+  }
+  for (const maxStates of [0, Number.NaN, 0.1]) {
+    expect(() => verify(fixed, { events, maxStates })).toThrow(/maxStates/)
+  }
+})
+
+test("expands each reachable state once, including the final frontier", () => {
+  const expanded: Array<Job> = []
+  expect(
+    verify(fixed, {
+      events: (state) => {
+        expanded.push(state)
+        return events
+      },
+      depth: 7,
+    }),
+  ).toEqual({ _tag: "verified", states: 8 })
+  expect(expanded).toHaveLength(8)
+  expect(expanded.at(-1)).toEqual({ _tag: "dead" })
+})
+
+test("long counterexamples keep the first and last step", () => {
+  const attempts = 10_000
+  const report = verify(
+    job(() => false),
+    {
+      events,
+      depth: Infinity,
+      maxStates: 2 * attempts + 1,
+      invariants: { "stop on time": (s) => !("attempt" in s) || s.attempt <= attempts },
+    },
+  )
+  expect(report._tag).toBe("broken")
+  if (report._tag !== "broken") return
+  expect(report.trace).toHaveLength(2 * attempts + 1)
+  expect(report.trace[0]?.step).toEqual({
+    _tag: "entered",
+    state: { _tag: "running", attempt: 1 },
+    outputs: [],
+  })
+  expect(report.trace.at(-1)?.state).toEqual({ _tag: "running", attempt: attempts + 1 })
+})
+
+type Reading = { _tag: "scanning"; page: number } | { _tag: "complete" }
+type ReadEvent = { _tag: "next" } | { _tag: "submit" } | { _tag: "reset" }
+const scanner = f.machine<{ state: Reading; event: ReadEvent }>()({
+  initial: { _tag: "scanning", page: 0 },
+  states: {
+    scanning: {
+      to: ["complete"],
+      on: {
+        next: (s) => ({ ...s, page: s.page === 2 ? 1 : s.page + 1 }),
+        submit: (s) => (s.page === 0 ? { _tag: "complete" } : undefined),
+        reset: (s) => ({ ...s, page: 0 }),
+      },
+    },
+    complete: { to: [] },
+  },
+})
+
+test("A trapped same-tag cycle is stuck even when another instance of that tag can leave", () => {
+  expect(verify(scanner, { events: ["next", "submit"] })).toEqual({
+    _tag: "incomplete",
+    states: 4,
+    unreached: [],
+    stuck: ["scanning"],
+  })
+})
+
+test("Every state needs a path to the goal, including states reached after the first success", () => {
+  const eventually = { finish: (s: Reading) => s._tag === "complete" }
+  const broken = verify(scanner, { events: ["submit", "next"], eventually })
+  expect(broken).toMatchObject({ _tag: "broken", invariant: "finish" })
+  if (broken._tag !== "broken") return
+  expect(broken.trace).toHaveLength(1)
+  expect(replay(scanner, broken)).toMatchObject({
+    _tag: "replayed",
+    state: { _tag: "scanning", page: 1 },
+  })
+  // A back edge to the already discovered start restores a path, even if next can loop forever.
+  expect(verify(scanner, { events: ["next", "submit", "reset"], eventually })).toEqual({
+    _tag: "verified",
+    states: 4,
+  })
+})
+
+test("An incomplete search cannot disprove reachability and a final state still needs to satisfy the goal", () => {
+  const eventually = { scan: (s: Reading) => s._tag === "scanning" }
+  const inputs = ["next", "submit", "reset"] as const
+  expect(verify(scanner, { events: inputs, eventually, depth: 1 })).toMatchObject({
+    _tag: "partial",
+    reason: "depth",
+  })
+  expect(verify(scanner, { events: inputs, eventually, maxStates: 3 })).toMatchObject({
+    _tag: "partial",
+    reason: "maxStates",
+  })
+  expect(verify(scanner, { events: inputs, eventually })).toMatchObject({
+    _tag: "broken",
+    invariant: "scan",
+    trace: [{ state: { _tag: "complete" } }],
+  })
+})
+
+test("Multiple reachability goals return the shortest counterexample across goals", () => {
+  expect(
+    verify(scanner, {
+      events: ["submit", "next"],
+      eventually: {
+        finish: (s) => s._tag === "complete",
+        impossible: () => false,
+      },
+    }),
+  ).toMatchObject({ _tag: "broken", invariant: "impossible", trace: [] })
+})
+
+test("A throwing transition reports the failed trigger separately from the replayable prefix", () => {
+  const error = new Error("limit check failed")
+  const m = job(() => {
+    throw error
+  })
+  const report = verify(m, { events })
+  expect(report).toMatchObject({
+    _tag: "broken",
+    error,
+    trigger: { _tag: "event", event: { _tag: "retry" } },
+  })
+  if (report._tag !== "broken") return
+  expect(replay(m, report)).toMatchObject({
+    _tag: "replayed",
+    state: { _tag: "failed", attempt: 1 },
+  })
+})
+
+test("Work planning failures preserve the path to the invalid snapshot", () => {
+  const m = f.machine<{ state: Reading; event: ReadEvent }>()({
+    initial: { _tag: "scanning", page: 0 },
+    states: {
+      scanning: { to: ["complete"], on: { submit: () => ({ _tag: "complete" }) } },
+      complete: { to: [] },
+    },
+    use: f.work((s, { after }) => {
+      if (s._tag === "complete") after("cleanup", { ms: -1, event: "reset" })
+    }),
+  })
+  const report = verify(m, { events: ["submit"] })
+  expect(report).toMatchObject({
+    _tag: "broken",
+    error: expect.any(RangeError),
+    trace: [{ state: { _tag: "complete" } }],
+  })
+  expect(report).not.toHaveProperty("trigger")
+})
+
+test("Throwing input generators and goals identify the offending state", () => {
+  const error = new Error("no examples")
+  const inputs = (s: Reading) => {
+    if (s._tag === "complete") throw error
+    return ["submit"] as const
+  }
+  for (const report of [
+    verify(scanner, { events: inputs }),
+    verify(scanner, { events: ["submit"], eventually: { ready: (s) => inputs(s).length > 0 } }),
+  ])
+    expect(report).toMatchObject({
+      _tag: "broken",
+      error,
+      trace: [{ state: { _tag: "complete" } }],
+    })
+})
+
+test.each([
+  { error: new Error(), invariant: "Error" },
+  { error: "", invariant: "Exploration failed" },
+])("A failure without a message identifies itself as $invariant", ({ error, invariant }) => {
+  const report = verify(scanner, {
+    events: () => {
+      throw error
+    },
+  })
+  expect(report).toMatchObject({ _tag: "broken", invariant, error, trace: [] })
 })
